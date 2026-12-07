@@ -545,17 +545,31 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
   it('renders and toggles the 2 hybrid mix switches inside model selector, syncing bridge & trigger badge', () => {
     const env = createHarness()
     const blindToggle = env.panel.querySelector('[data-agy-supplier-mix-toggle="blindReviewMix"]')
+    const blindRow = env.panel.querySelector('[data-agy-supplier-mix-row="blindReviewMix"]')
     const swarmToggle = env.panel.querySelector('[data-agy-supplier-mix-toggle="swarmMix"]')
     assert.ok(blindToggle)
+    assert.ok(blindRow)
     assert.ok(swarmToggle)
+    assert.equal(blindToggle.querySelector('.agy-sup-mix-title'), null)
     assert.equal(blindToggle.getAttribute('aria-checked'), 'false')
     assert.equal(env.trigger.getAttribute('data-agy-supplier-mix-on'), null)
+
+    const item = env.panel.querySelector('[data-agy-supplier-item]')
+    assert.ok(item)
+    assert.equal(item.querySelector('.kind'), null)
+    assert.equal(item.children[0].className, 'model')
+    assert.equal(item.children.at(-1).className, 'tick')
 
     env.clickEl(blindToggle)
     assert.equal(env.panel.querySelector('[data-agy-supplier-mix-toggle="blindReviewMix"]').getAttribute('aria-checked'), 'true')
     assert.equal(env.trigger.getAttribute('data-agy-supplier-mix-on'), 'true')
     assert.deepEqual(env.bridgeCalls.at(-1), { type: 'setMixConfig', blindReviewMix: true, swarmMix: false, chatToolsMode: 'web_readonly' })
     assert.deepEqual(JSON.parse(env.localStorage.getItem('agySupplierMixConfig')), { blindReviewMix: true, swarmMix: false, chatToolsMode: 'web_readonly' })
+
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-mix-row="blindReviewMix"]'))
+    assert.equal(env.panel.querySelector('[data-agy-supplier-mix-toggle="blindReviewMix"]').getAttribute('aria-checked'), 'false')
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-mix-row="blindReviewMix"]'))
+    assert.equal(env.panel.querySelector('[data-agy-supplier-mix-toggle="blindReviewMix"]').getAttribute('aria-checked'), 'true')
 
     const fullBtn = env.panel.querySelector('[data-agy-supplier-chat-tools="full"]')
     assert.ok(fullBtn)
