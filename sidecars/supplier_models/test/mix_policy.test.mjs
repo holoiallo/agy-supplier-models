@@ -114,4 +114,51 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
 
     fs.rmSync(tmp, { recursive: true, force: true })
   })
+
+  it('respects blindReviewPreferred, swarmPreferred, excludeFromAutoMix, and re-injects when presets change', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-preset-'))
+    const mixStore = path.join(tmp, 'mix.json')
+    const hookState = path.join(tmp, 'hook-state.json')
+    const localCatalog = path.join(tmp, 'local.json')
+    const missingShared = path.join(tmp, 'shared-missing.json')
+
+    fs.writeFileSync(localCatalog, JSON.stringify({
+      providers: [{
+        id: 'gw', name: 'Gateway', protocol: 'openai',
+        baseUrl: 'http://127.0.0.1:9000/v1', apiKey: 'sk-preset-secret',
+        models: ['model-pro', 'model-fast', 'model-mid', 'model-lite'],
+      }],
+    }))
+
+    const env = {
+      AGY_SUPPLIER_MIX_STORE: mixStore,
+      AGY_SUPPLIER_HOOK_STATE: hookState,
+      AGY_SUPPLIER_LOCAL_STORE: localCatalog,
+      AGY_SUPPLIER_SHARED_STORE: missingShared,
+    }
+
+    saveMixConfig({
+      blindReviewMix: true,
+      swarmMix: true,
+      blindReviewPreferred: ['gw::model-pro', 'gw::model-mid'],
+      swarmPreferred: ['gw::model-fast', 'gw::model-mid'],
+      excludeFromAutoMix: ['gw::model-lite'],
+    }, mixStore)
+
+    const r1 = await runHook({ conversationId: 'conv-p', invocationNum: 1 }, env)
+    const msg1 = r1.output.injectSteps[0].systemMessage.systemMessage
+    assert.match(msg1, /盲评首选优先级.*1\) gw::model-pro → 2\) gw::model-mid/)
+    assert.match(msg1, /蜂群首选优先级.*1\) gw::model-fast → 2\) gw::model-mid/)
+    assert.match(msg1, /仅手动点名可用（已移出自动调度）：gw::model-lite/)
+    const catalogLine = msg1.split('\n').find(l => l.startsWith('- Gateway'))
+    assert.ok(catalogLine)
+    assert.equal(catalogLine.includes('gw::model-lite'), false)
+
+    saveMixConfig({ blindReviewPreferred: ['gw::model-mid', 'gw::model-pro'] }, mixStore)
+    const r2 = await runHook({ conversationId: 'conv-p', invocationNum: 2 }, env)
+    const msg2 = r2.output.injectSteps[0].systemMessage.systemMessage
+    assert.match(msg2, /1\) gw::model-mid → 2\) gw::model-pro/)
+
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
 })

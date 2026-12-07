@@ -11,13 +11,24 @@ export function defaultMixStore() {
 
 const CHAT_TOOLS_MODES = new Set(['off', 'web_readonly', 'full'])
 
+function cleanRefList(raw) {
+  if (!Array.isArray(raw)) return []
+  return [...new Set(raw.map(s => String(s || '').trim()).filter(Boolean))]
+}
+
 export function normalizeMixConfig(raw) {
   const mode = String(raw?.chatToolsMode || '').trim()
+  const blindReviewPreferred = cleanRefList(raw?.blindReviewPreferred)
+  const swarmPreferred = cleanRefList(raw?.swarmPreferred)
+  const excludeFromAutoMix = cleanRefList(raw?.excludeFromAutoMix)
   return {
     blindReviewMix: Boolean(raw?.blindReviewMix),
     swarmMix: Boolean(raw?.swarmMix),
     chatToolsMode: CHAT_TOOLS_MODES.has(mode) ? mode : 'web_readonly',
     updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : '',
+    ...(blindReviewPreferred.length ? { blindReviewPreferred } : {}),
+    ...(swarmPreferred.length ? { swarmPreferred } : {}),
+    ...(excludeFromAutoMix.length ? { excludeFromAutoMix } : {}),
   }
 }
 
@@ -57,6 +68,13 @@ export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), health
 
   const now = Date.now()
   const pub = publicCatalog(catalog)
+  const allRefs = new Set(pub.flatMap(p => p.models.map(m => m.ref)))
+  const excludedSet = new Set((cfg.excludeFromAutoMix || []).filter(r => allRefs.has(r)))
+  const autoPub = pub
+    .map(p => ({ ...p, models: p.models.filter(m => !excludedSet.has(m.ref)) }))
+    .filter(p => p.models.length > 0)
+  const manualOnlyRefs = (cfg.excludeFromAutoMix || []).filter(r => allRefs.has(r))
+
   const formatModel = m => {
     const h = healthData?.[m.ref]
     if (h?.cooldownUntil > now) {
@@ -68,9 +86,12 @@ export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), health
     }
     return `${m.model} (${m.ref})`
   }
-  const modelLines = pub.length
-    ? pub.map(p => `- ${p.name} [${p.protocol}]: ${p.models.map(formatModel).join(', ')}`).join('\n')
-    : '- 当前未检测到可用第三方模型（可先用 supplier_list_models 复查）。'
+  const modelLines = autoPub.length
+    ? autoPub.map(p => `- ${p.name} [${p.protocol}]: ${p.models.map(formatModel).join(', ')}`).join('\n')
+    : '- 当前未检测到可自动调度的第三方模型（可先用 supplier_list_models 复查）。'
+
+  const validBlind = (cfg.blindReviewPreferred || []).filter(r => allRefs.has(r) && !excludedSet.has(r))
+  const validSwarm = (cfg.swarmPreferred || []).filter(r => allRefs.has(r) && !excludedSet.has(r))
 
   const lines = [
     '[供应商混合协作策略已开启 — 主力模型自主调度指令]',
@@ -79,6 +100,7 @@ export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), health
     '',
     '可用第三方供应商模型清单：',
     modelLines,
+    ...(manualOnlyRefs.length ? [`仅手动点名可用（已移出自动调度）：${manualOnlyRefs.join(', ')}`] : []),
     '',
     '自主协作规则：',
   ]
@@ -87,11 +109,21 @@ export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), health
     lines.push(
       '1. 【并发盲评混合启用】面对复杂架构设计、Code Review、疑难排障、多方案权衡、高风险改动或对比评审类请求时，请主动从中挑选 2–3 个互补的第三方模型，调用 `supplier_parallel` 并发盲评（或 `supplier_ask` 专项对照），交叉去重后由你做最终裁决并落盘。简单事实问答或单行机械操作无需强行触发。',
     )
+    if (validBlind.length) {
+      lines.push(
+        `  - 【盲评首选优先级】优先按顺序选用健康未冷却模型：${validBlind.map((r, i) => `${i + 1}) ${r}`).join(' → ')}（遇冷却/故障顺延，数量不足再从其余可用池补位）。`,
+      )
+    }
   }
   if (cfg.swarmMix) {
     lines.push(
       `${cfg.blindReviewMix ? '2' : '1'}. 【蜂群模式混合启用】执行 /swarm（蜂群）、多智能体并行开发或 run_workflow 编排时，请主动采用「Gemini 原生智能体 + 第三方模型」混合编排：根据子任务性质自主将适合的模型分派给 \`supplier_agent_run\`（只读审计用 mode="read_only"，独立编码与单测用 mode="workspace_write" 并按需开启 allowCommands=true，严格避免与原生工人并发编辑同一批文件）或用 \`supplier_parallel\` 做阶段交叉验收，无需用户手动指定模型分工。`,
     )
+    if (validSwarm.length) {
+      lines.push(
+        `  - 【蜂群首选优先级】优先按顺序分派健康未冷却模型：${validSwarm.map((r, i) => `${i + 1}) ${r}`).join(' → ')}（遇冷却/故障顺延，按子任务复杂度按需补位）。`,
+      )
+    }
   }
   lines.push('防套娃约束：若当前你本身已处于单轮受委派子任务或无 MCP 工具的精简环境，请直接完成本职工作，勿做无意义递归调用。')
   return lines.join('\n')
