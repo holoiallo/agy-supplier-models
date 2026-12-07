@@ -25,7 +25,7 @@ export function parseWorkspaceUri(uriOrPath) {
 }
 
 export const SIDE_PANEL_HTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>供应商模型控制台</title><script src="/preload.js"></script><style>
+<title>外接模型</title><script src="/preload.js"></script><style>
 *{box-sizing:border-box}body{margin:0;padding:14px;background:var(--background,#141414);color:var(--foreground,#eaeaea);font:12px/1.5 "Google Sans Flex",system-ui,"Microsoft YaHei UI",sans-serif}
 .card{border:1px solid var(--border,rgba(128,128,128,.24));border-radius:12px;padding:12px;margin-bottom:10px;background:var(--card,rgba(255,255,255,.03))}
 .head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
@@ -47,9 +47,9 @@ code{font:11px ui-monospace,Consolas,monospace;color:var(--foreground,#eee);word
 .model-name{display:flex;align-items:center;min-width:0;flex:1}.model-name span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .badge{font-size:10px;color:var(--muted-foreground,#8d8d8d);white-space:nowrap}
 </style></head><body>
-<div class="card"><div class="head"><h1>供应商模型控制台</h1><span id="ver" class="muted"></span></div><div id="statusMain" class="muted">读取状态中…</div><div id="mixBox" style="margin-top:8px;border-top:1px solid var(--border,rgba(128,128,128,.16));padding-top:6px"></div></div>
-<div class="card"><div class="head"><h2>模型健康与测速</h2><div class="btns"><button id="probeAll" type="button" class="btn">全部测速</button><button id="resetHealth" type="button" class="btn">清除冷却</button></div></div><div id="probeNote" class="muted"></div><div id="healthList"></div></div>
-<div class="card"><div class="head"><h2>近期子 Agent 会话</h2></div><div id="sessionList" class="muted">暂无会话</div></div>
+<div class="card"><div class="head"><h1>外接模型</h1><span id="ver" class="muted"></span></div><div id="statusMain" class="muted">正在读取状态…</div><div id="mixBox" style="margin-top:8px;border-top:1px solid var(--border,rgba(128,128,128,.16));padding-top:6px"></div></div>
+<div class="card"><div class="head"><h2>模型状态</h2><div class="btns"><button id="probeAll" type="button" class="btn">全部测速</button><button id="resetHealth" type="button" class="btn">重置状态</button></div></div><div id="probeNote" class="muted"></div><div id="healthList"></div></div>
+<div class="card"><div class="head"><h2>协作记录</h2></div><div id="sessionList" class="muted">暂无记录</div></div>
 <script>
 const token = new URLSearchParams(location.search).get('token') || ''
 let probing = false
@@ -85,7 +85,7 @@ function makeSwitch(key, title, note, checked) {
   btn.addEventListener('click', async () => {
     btn.disabled = true
     try { await postApi('/api/mix', { [key]: !checked }); await tick() }
-    catch (e) { document.getElementById('probeNote').textContent = '开关更新失败：' + e.message }
+    catch (e) { document.getElementById('probeNote').textContent = '更新失败：' + e.message }
     finally { btn.disabled = false }
   })
   return btn
@@ -93,16 +93,17 @@ function makeSwitch(key, title, note, checked) {
 function makeToolsRow(currentMode) {
   const wrap = el('div', 'tools-seg')
   const left = el('div')
-  left.append(el('div', '', '直连工具能力'), el('div', 'muted', '聊天框选第三方模型时生效'))
+  left.append(el('div', '', '操作权限'), el('div', 'muted', '选用外接模型聊天时允许的操作'))
   const btns = el('div', 'btns')
   const modes = [
-    ['off', '关闭'],
-    ['web_readonly', '联网+只读'],
-    ['full', '联网+读写'],
+    ['off', '仅聊天', '纯文字对话，不联网不读文件'],
+    ['web_readonly', '可查阅', '允许联网搜索并读取当前目录文件'],
+    ['full', '可修改', '允许联网、读写文件并执行命令'],
   ]
-  for (const [val, label] of modes) {
+  for (const [val, label, hint] of modes) {
     const b = el('button', 'btn' + (currentMode === val ? ' active' : ''), label)
     b.type = 'button'
+    b.title = hint
     b.addEventListener('click', async () => {
       b.disabled = true
       try { await postApi('/api/mix', { chatToolsMode: val }); await tick() }
@@ -120,15 +121,15 @@ function renderHealth(d) {
   const now = Date.now()
   const nodes = []
   for (const p of (d.catalog || [])) {
-    nodes.push(el('div', 'prov-title', p.name + ' [' + p.protocol + ']'))
+    nodes.push(el('div', 'prov-title', p.name))
     for (const m of (p.models || [])) {
       const ref = p.id + '::' + m
       const h = health[ref]
       const cooling = h?.cooldownUntil > now
       const dotCls = cooling ? 'warn' : (h?.status === 'ok' ? 'ok' : (h?.status === 'error' ? 'bad' : ''))
       const statusText = cooling
-        ? ('冷却 ' + Math.max(1, Math.ceil((h.cooldownUntil - now) / 60000)) + 'm')
-        : (h?.ewmaMs ? (h.ewmaMs + 'ms') : (h?.status === 'error' ? '失败' : '未测'))
+        ? ('暂停 ' + Math.max(1, Math.ceil((h.cooldownUntil - now) / 60000)) + '分')
+        : (h?.ewmaMs ? (h.ewmaMs + 'ms') : (h?.status === 'error' ? '异常' : '未测'))
       const row = el('div', 'model-row')
       const nameWrap = el('div', 'model-name')
       nameWrap.append(el('span', 'dot ' + (dotCls || '')), el('span', '', m))
@@ -149,15 +150,16 @@ function renderHealth(d) {
       nodes.push(row)
     }
   }
-  box.replaceChildren(...(nodes.length ? nodes : [el('div', 'muted', '未加载到供应商模型')]))
+  box.replaceChildren(...(nodes.length ? nodes : [el('div', 'muted', '暂无外接模型')]))
 }
 function renderSessions(d) {
   const box = document.getElementById('sessionList')
   const list = d.sessions || []
-  if (!list.length) { box.replaceChildren(el('div', 'muted', '暂无第三方子 Agent 会话')); return }
+  if (!list.length) { box.replaceChildren(el('div', 'muted', '暂无记录')); return }
   const nodes = list.slice(0, 6).map(s => {
     const dotCls = s.status === 'completed' ? 'ok' : (s.status === 'error' ? 'bad' : 'warn')
-    const desc = (s.status || '') + ' · ' + (s.toolCalls || 0) + '步 · 改' + ((s.filesModified || []).length) + '文件'
+    const st = s.status === 'completed' ? '已完成' : (s.status === 'error' ? '失败' : '进行中')
+    const desc = st + ' · ' + (s.toolCalls || 0) + ' 步 · 改 ' + ((s.filesModified || []).length) + ' 文件'
     return makeRow(s.ref || s.sessionId, desc, dotCls)
   })
   box.replaceChildren(...nodes)
@@ -167,21 +169,24 @@ async function tick() {
     const d = await (await fetch('/api/status', { cache: 'no-store' })).json()
     document.getElementById('ver').textContent = 'v' + (d.version || '')
     const ok = d.cdpState === 'ok'
+    const lastReqText = d.lastRequest
+      ? ((d.lastRequest.status === 'ok' ? '成功' : '失败') + ' · ' + (d.lastRequest.ms || 0) + 'ms' + (d.lastRequest.ref ? ' (' + d.lastRequest.ref + ')' : ''))
+      : '暂无记录'
     const mainNodes = [
-      makeRow('调试端口', d.cdpState || 'unknown', ok ? 'ok' : 'bad'),
-      makeRow('已注入页面', d.installedPages ?? 0),
-      makeRow('当前工作区', d.activeWorkspace || '未打开文件夹（仅联网）'),
-      makeRow('供应商 / 模型', (d.providers?.length ?? 0) + ' / ' + (d.models ?? 0)),
-      makeRow('最近直连调用', d.lastRequest ? (d.lastRequest.status + ' · ' + (d.lastRequest.ms || 0) + 'ms' + (d.lastRequest.ref ? ' (' + d.lastRequest.ref + ')' : '')) : '尚未调用'),
+      makeRow('连接状态', ok ? '已连接' : '未连接', ok ? 'ok' : 'bad'),
+      makeRow('生效窗口', (d.installedPages ?? 0) + ' 个'),
+      makeRow('工作目录', d.activeWorkspace || '未打开目录'),
+      makeRow('可用模型', (d.models ?? 0) + ' 个'),
+      makeRow('最近一次', lastReqText),
     ]
-    if (d.lastRequest?.error) mainNodes.push(el('div', 'err', '最近请求错误：' + d.lastRequest.error))
+    if (d.lastRequest?.error) mainNodes.push(el('div', 'err', '请求出错：' + d.lastRequest.error))
     if (d.lastError) mainNodes.push(el('div', 'err', String(d.lastError)))
     document.getElementById('statusMain').replaceChildren(...mainNodes)
 
     const mix = d.mixConfig || {}
     document.getElementById('mixBox').replaceChildren(
-      makeSwitch('blindReviewMix', '多模型并发盲评混合第三方', '主力模型自主择机调用 supplier_parallel', Boolean(mix.blindReviewMix)),
-      makeSwitch('swarmMix', '蜂群模式混合启用第三方', '蜂群/多智能体自主混合分工', Boolean(mix.swarmMix)),
+      makeSwitch('blindReviewMix', '交叉复核', '复杂任务自动找其他模型一起把关', Boolean(mix.blindReviewMix)),
+      makeSwitch('swarmMix', '蜂群协作', '开蜂群时自动让外接模型参与分工', Boolean(mix.swarmMix)),
       makeToolsRow(mix.chatToolsMode || 'web_readonly'),
     )
     renderHealth(d)
@@ -196,11 +201,11 @@ document.getElementById('probeAll').addEventListener('click', async () => {
   const btn = document.getElementById('probeAll')
   const note = document.getElementById('probeNote')
   btn.disabled = true
-  note.textContent = '正在并发探测所有可用模型…'
+  note.textContent = '正在测速…'
   try {
     const res = await postApi('/api/probe', {})
     const okN = (res.results || []).filter(r => r.ok).length
-    note.textContent = '测速完成：' + okN + '/' + (res.results || []).length + ' 可用'
+    note.textContent = '测速完成，' + okN + '/' + (res.results || []).length + ' 可用'
     await tick()
   } catch (e) {
     note.textContent = '测速失败：' + e.message
@@ -211,7 +216,7 @@ document.getElementById('probeAll').addEventListener('click', async () => {
 })
 document.getElementById('resetHealth').addEventListener('click', async () => {
   await postApi('/api/health/reset', {})
-  document.getElementById('probeNote').textContent = '已清除全部冷却与健康缓存'
+  document.getElementById('probeNote').textContent = '已重置全部模型状态'
   await tick()
 })
 if (window.sidecar?.onWorkspaceChange) {

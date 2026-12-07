@@ -320,7 +320,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     const env = createHarness()
     env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
     assert.equal(env.trigger.getAttribute('data-agy-supplier-active'), 'true')
-    assert.match(env.trigger.title, /供应商模型/)
+    assert.match(env.trigger.title, /外接模型/)
 
     // Switch back to native model via effort option
     const nativeOpt = env.panel.appendChild(env.doc.createElement('button'))
@@ -385,7 +385,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     })
     const histA = JSON.parse(env.localStorage.getItem('agySupplierHistory:convA'))
     assert.equal(histA[0].pending, false)
-    assert.match(histA[0].error, /连接已中断/)
+    assert.match(histA[0].error, /连接中断/)
 
     env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
     assert.equal(env.sandbox.__agySupplier.state().selected?.ref, 'p1::glm-5.3')
@@ -530,7 +530,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     await env.sendText('with attachment')
     const statusBox = env.doc.querySelector('[data-agy-supplier-status]')
     assert.ok(statusBox)
-    assert.match(statusBox.textContent, /不支持转发图片或文件附件/)
+    assert.match(statusBox.textContent, /暂不支持图片和文件/)
     env.clickEl(statusBox.querySelector('[data-agy-supplier-close-status]'))
     assert.equal(env.doc.querySelector('[data-agy-supplier-status]'), null)
 

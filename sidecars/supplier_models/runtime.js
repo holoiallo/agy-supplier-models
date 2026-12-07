@@ -5,12 +5,12 @@
 
   const MIX_KEY = 'agySupplierMixConfig'
   const CHAT_TOOLS = [
-    { value: 'off', label: '关闭' },
-    { value: 'web_readonly', label: '联网+只读' },
-    { value: 'full', label: '联网+读写' },
+    { value: 'off', label: '仅聊天', hint: '纯文字对话，不联网不读文件' },
+    { value: 'web_readonly', label: '可查阅', hint: '允许联网搜索并读取当前目录文件' },
+    { value: 'full', label: '可修改', hint: '允许联网、读写文件并执行命令' },
   ]
   const EFFORTS = [
-    { value: '', label: '默认', hint: '供应商默认' },
+    { value: '', label: '默认', hint: '按模型默认设置' },
     { value: 'low', label: '低' },
     { value: 'medium', label: '中' },
     { value: 'high', label: '高' },
@@ -478,7 +478,7 @@
     labelSpan.textContent = ''
     labelSpan.setAttribute('data-agy-label', labelText)
     trigger.setAttribute('aria-label', `Select model, current: ${selected.label}${state.reasoning ? `, reasoning ${effortLabel(state.reasoning)}` : ''}`)
-    trigger.setAttribute('title', `供应商模型：${selected.label} · 推理强度：${effortLabel(state.reasoning)}`)
+    trigger.setAttribute('title', `外接模型：${selected.label} · 思考深度：${effortLabel(state.reasoning)}`)
   }
 
   function syncNativeModelMarks() {
@@ -513,7 +513,7 @@
     const heading = document.createElement('div')
     heading.setAttribute('data-agy-supplier-heading', '')
     const title = document.createElement('span')
-    title.textContent = '供应商模型'
+    title.textContent = '外接模型'
     const count = document.createElement('small')
     count.textContent = `${allModels().length} 个`
     heading.append(title, count)
@@ -522,8 +522,8 @@
     const mixBox = document.createElement('div')
     mixBox.setAttribute('data-agy-supplier-mix-box', '')
     const mixItems = [
-      { key: 'blindReviewMix', title: '多模型并发盲评混合第三方', note: '复杂方案/评审由主力模型自动并发盲评' },
-      { key: 'swarmMix', title: '蜂群模式混合启用第三方', note: '蜂群/多智能体由主力模型自主混合分工' },
+      { key: 'blindReviewMix', title: '交叉复核', note: '复杂任务自动找其他模型一起把关' },
+      { key: 'swarmMix', title: '蜂群协作', note: '开蜂群时自动让外接模型参与分工' },
     ]
     for (const item of mixItems) {
       const checked = Boolean(state.mixConfig?.[item.key])
@@ -549,7 +549,7 @@
     const toolsRow = document.createElement('div')
     toolsRow.setAttribute('data-agy-supplier-tools-row', '')
     const toolsLabel = document.createElement('span')
-    toolsLabel.textContent = '直连工具'
+    toolsLabel.textContent = '操作权限'
     const toolsSeg = document.createElement('div')
     toolsSeg.setAttribute('data-agy-supplier-tools-seg', '')
     const curToolsMode = state.mixConfig?.chatToolsMode || 'web_readonly'
@@ -559,6 +559,7 @@
       tb.setAttribute('data-agy-supplier-chat-tools', opt.value)
       if (curToolsMode === opt.value) tb.setAttribute('data-active', 'true')
       tb.textContent = opt.label
+      if (opt.hint) tb.title = opt.hint
       toolsSeg.appendChild(tb)
     }
     toolsRow.append(toolsLabel, toolsSeg)
@@ -567,16 +568,18 @@
 
     const effortRow = document.createElement('div')
     effortRow.setAttribute('data-agy-supplier-effort-row', '')
+    effortRow.title = '部分模型不支持调节，会自动按默认处理'
     const effortHead = document.createElement('div')
     effortHead.setAttribute('data-agy-supplier-effort-head', '')
     const effortTitle = document.createElement('span')
-    effortTitle.textContent = '推理强度'
-    const effortCurrent = document.createElement('em')
-    effortCurrent.textContent = state.selected
-      ? `当前：${effortLabel(state.reasoning)}`
-      : (state.pendingReasoning !== null ? `预选：${effortLabel(state.pendingReasoning)}` : '可选好后直接点模型')
-    effortCurrent.style.fontStyle = 'normal'
-    effortHead.append(effortTitle, effortCurrent)
+    effortTitle.textContent = '思考深度'
+    effortHead.appendChild(effortTitle)
+    if (!state.selected && state.pendingReasoning !== null && state.pendingReasoning !== '') {
+      const effortCurrent = document.createElement('em')
+      effortCurrent.textContent = '已预选'
+      effortCurrent.style.fontStyle = 'normal'
+      effortHead.appendChild(effortCurrent)
+    }
     effortRow.appendChild(effortHead)
     const segment = document.createElement('div')
     segment.setAttribute('data-agy-supplier-effort-segment', '')
@@ -589,16 +592,13 @@
       if (option.hint) button.title = option.hint
       segment.appendChild(button)
     }
-    const note = document.createElement('div')
-    note.setAttribute('data-agy-supplier-effort-note', '')
-    note.textContent = '按供应商协议映射；供应商不支持时可能忽略或报错。'
-    effortRow.append(segment, note)
+    effortRow.appendChild(segment)
     section.appendChild(effortRow)
 
     if (!state.catalog.length) {
       const empty = document.createElement('div')
       empty.setAttribute('data-agy-supplier-empty', '')
-      empty.textContent = '未读取到供应商。请先在 Powertools → 高级功能中添加供应商和模型，或编辑 ~/.gemini/antigravity/plugin_data/agy-supplier-models/config.json。'
+      empty.textContent = '暂无外接模型，请先添加配置'
       section.appendChild(empty)
       return
     }
@@ -935,18 +935,18 @@
     const name = document.createElement('span')
     name.textContent = turn.label
     const tag = document.createElement('span')
-    tag.textContent = '· 供应商直连'
+    tag.textContent = '· 外接'
     const time = document.createElement('span')
     time.textContent = new Date(turn.at || Date.now()).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
     meta.append(mark, name, tag, time)
     if (turn.effort) {
       const effort = document.createElement('span')
-      effort.textContent = `· 推理：${effortLabel(turn.effort)}`
+      effort.textContent = `· 思考：${effortLabel(turn.effort)}`
       meta.appendChild(effort)
       if (!turn.pending && !turn.trace && !turn.error && !turn.stopped) {
         const missing = document.createElement('span')
         missing.className = 'agy-supplier-effort-note'
-        missing.textContent = '· 未返回可见思考流'
+        missing.textContent = '· 无思考过程'
         meta.appendChild(missing)
       }
     }
@@ -1014,7 +1014,7 @@
     } else if (turn.pending && turn.trace) {
       body.textContent = '正在思考…'
     } else {
-      body.textContent = turn.pending ? '正在连接供应商…' : (turn.stopped ? '已停止生成' : '')
+      body.textContent = turn.pending ? '连接中…' : (turn.stopped ? '已停止' : '')
     }
     if (turn.pending && !turn.error) {
       const caret = document.createElement('span')
@@ -1071,7 +1071,7 @@
       if (turn.pending && !state.pending.has(turn.id)) {
         turn.pending = false
         if (!turn.error && !turn.stopped) {
-          turn.error = '连接已中断或页面已刷新，请求未完成'
+          turn.error = '连接中断，请点重试'
         }
         changed = true
       }
@@ -1243,7 +1243,7 @@
     const timer = setTimeout(() => {
       state.watchdogs.delete(requestId)
       if (!state.pending.has(requestId)) return
-      hostApi.error(requestId, '供应商响应长时间无活动，已自动中止', convId)
+      hostApi.error(requestId, '等待超时，已自动停止', convId)
     }, 190_000)
     timer.unref?.()
     state.watchdogs.set(requestId, timer)
@@ -1304,24 +1304,24 @@
     const composer = findComposer()
     const hasAttachment = Boolean(clearFromComposer && composer?.querySelector('img, [data-testid*="attachment"], [data-testid*="file-chip"]'))
     if (hasAttachment) {
-      showLandingStatus('注意：供应商直连暂不支持转发图片或文件附件，仅发送文本内容。', false, { timeoutMs: 4000 })
+      showLandingStatus('暂不支持图片和文件，已仅发文字', false, { timeoutMs: 4000 })
     }
 
     const landing = !hasConversationView()
     if (landing && !canCreateConversation()) {
-      showLandingStatus('当前页无法自动新建会话，请先点左侧「新建会话」并进入聊天页后再发送。', true)
+      showLandingStatus('请先在左侧新建对话，再发送消息', true)
       return
     }
     state.creating = true
     if (landing) {
-      showLandingStatus('正在创建新的供应商会话…', false, { timeoutMs: 0 })
+      showLandingStatus('正在新建对话…', false, { timeoutMs: 0 })
       try {
         await createLandingConversation(prompt)
         state.lastConversationId = conversationId()
-        showLandingStatus('已进入新会话，正在请求供应商…', false, { timeoutMs: 3000 })
+        showLandingStatus('已进入新对话，正在回复…', false, { timeoutMs: 3000 })
       } catch (error) {
         state.creating = false
-        showLandingStatus(`创建会话失败：${error?.message || error}`, true)
+        showLandingStatus(`新建对话失败：${error?.message || error}`, true)
         return
       }
     }
@@ -1373,7 +1373,7 @@
       state.requestConversations.delete(id)
       state.liveTurns.delete(id)
       clearRequestTimers(id)
-      updateTurn(id, { pending: false, answer: '', error: '供应商标记桥未连接，请重启 Antigravity 让插件 sidecar 完成注入。' }, targetConvId)
+      updateTurn(id, { pending: false, answer: '', error: '外接服务未就绪，请重启软件再试' }, targetConvId)
       return
     }
     const payload = {
@@ -1393,7 +1393,7 @@
       state.requestConversations.delete(id)
       state.liveTurns.delete(id)
       clearRequestTimers(id)
-      updateTurn(id, { pending: false, error: `无法调用供应商桥：${error?.message || error}` }, targetConvId)
+      updateTurn(id, { pending: false, error: `发送失败：${error?.message || error}` }, targetConvId)
     }
   }
 
@@ -1617,7 +1617,7 @@
       state.pending.delete(requestId)
       state.requestConversations.delete(requestId)
       clearRequestTimers(requestId)
-      const patch = { pending: false, error: String(message || '供应商调用失败'), stopped: false }
+      const patch = { pending: false, error: String(message || '请求失败'), stopped: false }
       if (live?.turn?.answer) patch.answer = live.turn.answer
       if (live?.turn?.trace) patch.trace = live.turn.trace
       updateTurn(requestId, patch, targetConvId)

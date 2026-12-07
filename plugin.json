@@ -1,13 +1,13 @@
 {
   "name": "agy-supplier-models",
-  "displayName": "供应商模型直连",
+  "displayName": "外接模型",
   "version": "1.6.1",
-  "description": "把 WorkBuddy、百度搭子等自定义供应商模型直接加入 Antigravity 聊天框，支持一键开关多模型并发盲评混合与蜂群模式混合启用第三方模型，由主力模型自主调度协作。",
+  "description": "在聊天框直用外接模型，支持自动复核与协作。",
   "logo": "assets/logo.svg",
   "author": { "name": "YG" },
   "suggestedPrompts": [
-    "打开模型选择列表，选用供应商模型回答",
-    "用 supplier_parallel 让多个第三方模型交叉评审当前代码",
-    "用 supplier_agent_run 委派第三方模型读代码并执行局部修改验证"
+    "打开模型列表，选用外接模型回答",
+    "让多个外接模型交叉复核当前方案",
+    "派外接模型检查代码并做局部验证"
   ]
 }
