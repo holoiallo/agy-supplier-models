@@ -54,14 +54,36 @@ export function loadCatalog({
 } = {}) {
   const shared = readJson(sharedStore)
   const local = readJson(localStore)
+  const excludeSharedAll = Boolean(local?.excludeSharedAll)
+  const excludeSharedIds = new Set(
+    (Array.isArray(local?.excludeSharedIds) ? local.excludeSharedIds : [])
+      .map(s => String(s || '').trim())
+      .filter(Boolean),
+  )
+  const excludeRefs = new Set(
+    (Array.isArray(local?.excludeRefs) ? local.excludeRefs : [])
+      .map(s => String(s || '').trim())
+      .filter(Boolean),
+  )
   const merged = new Map()
-  for (const raw of [...(shared?.providers || []), ...(local?.providers || [])]) {
+  if (!excludeSharedAll) {
+    for (const raw of shared?.providers || []) {
+      const provider = cleanProvider(raw)
+      if (!provider || excludeSharedIds.has(provider.id)) continue
+      merged.set(provider.id, provider)
+    }
+  }
+  for (const raw of local?.providers || []) {
     const provider = cleanProvider(raw)
     if (!provider) continue
     const previous = merged.get(provider.id)
     merged.set(provider.id, previous ? { ...previous, ...provider, models: provider.models } : provider)
   }
-  return [...merged.values()]
+  const list = [...merged.values()]
+  if (!excludeRefs.size) return list
+  return list
+    .map(p => ({ ...p, models: p.models.filter(m => !excludeRefs.has(`${p.id}::${m}`)) }))
+    .filter(p => p.models.length > 0)
 }
 
 export function publicCatalog(providers = loadCatalog()) {

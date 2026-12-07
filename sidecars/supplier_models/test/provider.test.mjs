@@ -106,6 +106,37 @@ describe('provider.mjs catalog and endpoint normalization', () => {
     assert.equal(m2.maxTokens, undefined)
     fs.rmSync(tmp, { recursive: true, force: true })
   })
+
+  it('filters shared providers and specific model refs via excludeSharedIds, excludeSharedAll, and excludeRefs', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-prov-filter-'))
+    const shared = path.join(tmp, 'shared.json')
+    const local = path.join(tmp, 'local.json')
+    fs.writeFileSync(shared, JSON.stringify({
+      providers: [
+        { id: 's1', name: 'S1', protocol: 'openai', baseUrl: 'https://s1.example/v1', apiKey: 'k1', models: ['m1', 'm2'] },
+        { id: 's2', name: 'S2', protocol: 'gemini', baseUrl: 'https://s2.example/v1beta', apiKey: 'k2', models: ['g1'] },
+      ],
+    }))
+    fs.writeFileSync(local, JSON.stringify({
+      excludeSharedIds: ['s2'],
+      excludeRefs: ['s1::m1', 'l1::drop'],
+      providers: [
+        { id: 'l1', name: 'L1', protocol: 'openai', baseUrl: 'https://l1.example/v1', apiKey: 'k3', models: ['keep', 'drop'] },
+      ],
+    }))
+    const filtered = loadCatalog({ localStore: local, sharedStore: shared })
+    assert.deepEqual(filtered.map(p => `${p.id}:${p.models.join(',')}`), ['s1:m2', 'l1:keep'])
+
+    fs.writeFileSync(local, JSON.stringify({
+      excludeSharedAll: true,
+      providers: [
+        { id: 'l1', name: 'L1', protocol: 'openai', baseUrl: 'https://l1.example/v1', apiKey: 'k3', models: ['keep'] },
+      ],
+    }))
+    const localOnly = loadCatalog({ localStore: local, sharedStore: shared })
+    assert.deepEqual(localOnly.map(p => `${p.id}:${p.models.join(',')}`), ['l1:keep'])
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
 })
 
 describe('provider.mjs request building and message normalization', () => {
