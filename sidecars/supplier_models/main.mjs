@@ -26,33 +26,102 @@ export function parseWorkspaceUri(uriOrPath) {
 
 export const SIDE_PANEL_HTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>供应商模型控制台</title><script src="/preload.js"></script><style>
-*{box-sizing:border-box}body{margin:0;padding:14px;background:var(--background,#141414);color:var(--foreground,#eaeaea);font:12px/1.5 "Google Sans Flex",system-ui,"Microsoft YaHei UI",sans-serif}
-.card{border:1px solid var(--border,rgba(128,128,128,.24));border-radius:12px;padding:12px;margin-bottom:10px;background:var(--card,rgba(255,255,255,.03))}
-.head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
-h1,h2{font-size:13px;margin:0;font-weight:600}.muted{color:var(--muted-foreground,#8d8d8d);font-size:11px}
-.row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:5px 0;border-bottom:1px solid var(--border,rgba(128,128,128,.12))}.row:last-child{border:0}
-.dot{width:7px;height:7px;border-radius:50%;display:inline-block;background:#8d8d8d;margin-right:6px;flex:none}.dot.ok{background:#22c55e}.dot.bad{background:#ef4444}.dot.warn{background:#f59e0b}
-code{font:11px ui-monospace,Consolas,monospace;color:var(--foreground,#eee);word-break:break-all}
-.err{color:#ef4444;margin-top:6px;white-space:pre-wrap;word-break:break-word;font-size:11px}
-.btn{appearance:none;border:1px solid var(--border,rgba(128,128,128,.3));background:var(--secondary,rgba(128,128,128,.12));color:var(--foreground,#eaeaea);border-radius:6px;padding:3px 8px;font-size:11px;cursor:pointer}
-.btn:hover{background:var(--secondary,rgba(128,128,128,.22))}.btn[disabled]{opacity:.55;cursor:default}.btn.active{border-color:#22c55e;color:#22c55e}
+:root{
+  color-scheme:light dark;
+  --ag-bg:var(--background,#f8fafc);
+  --ag-fg:var(--foreground,#0f172a);
+  --ag-muted:var(--muted-foreground,#64748b);
+  --ag-border:var(--border,color-mix(in srgb,var(--ag-fg) 10%,transparent));
+  --ag-surface:color-mix(in srgb,var(--ag-fg) 4%,transparent);
+  --ag-surface-hover:color-mix(in srgb,var(--ag-fg) 7.5%,transparent);
+  --ag-elevated:var(--card,var(--ag-bg));
+  --ag-ok:#16a34a;--ag-ok-fg:#15803d;
+  --ag-warn:#d97706;--ag-warn-fg:#b45309;
+  --ag-bad:#dc2626;--ag-bad-fg:#dc2626;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --ag-bg:var(--background,#111318);
+    --ag-fg:var(--foreground,#f1f5f9);
+    --ag-muted:var(--muted-foreground,#94a3b8);
+    --ag-ok-fg:#4ade80;--ag-warn-fg:#fbbf24;--ag-bad-fg:#f87171;
+  }
+}
+:root[data-theme="light"]{--ag-ok-fg:#15803d;--ag-warn-fg:#b45309;--ag-bad-fg:#dc2626}
+:root[data-theme="dark"]{--ag-ok-fg:#4ade80;--ag-warn-fg:#fbbf24;--ag-bad-fg:#f87171}
+*{box-sizing:border-box;margin:0;padding:0}
+body{padding:12px 14px 20px;background:var(--ag-bg);color:var(--ag-fg);font:12.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei UI",sans-serif;-webkit-font-smoothing:antialiased}
+.app{max-width:600px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:10px;border-bottom:1px solid var(--ag-border)}
+.brand{display:flex;align-items:center;gap:8px;min-width:0}
+h1{font-size:14px;line-height:20px;font-weight:600;letter-spacing:-.01em}
+.conn{font-size:11px;line-height:18px;padding:0 7px;border-radius:999px;background:var(--ag-surface);color:var(--ag-muted);font-weight:500}
+.conn.ok{color:var(--ag-ok-fg);background:color-mix(in srgb,var(--ag-ok) 12%,transparent)}
+.conn.bad{color:var(--ag-bad-fg);background:color-mix(in srgb,var(--ag-bad) 12%,transparent)}
+.sec{display:flex;flex-direction:column;gap:6px;padding-bottom:12px;border-bottom:1px solid var(--ag-border)}
+.sec:last-child{border-bottom:0;padding-bottom:0}
+.head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:24px}
+h2{font-size:11.5px;line-height:16px;font-weight:600;color:var(--ag-muted)}
+.muted{color:var(--ag-muted);font-size:11px;line-height:16px}
+.kv-list{display:flex;flex-direction:column}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:28px;padding:4px 0}
+.row-label{display:flex;align-items:center;gap:7px;color:var(--ag-muted);font-size:12px;flex:none}
+.row-val{font-size:12px;color:var(--ag-fg);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;font-variant-numeric:tabular-nums}
+code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-break:break-all}
+.dot{width:7px;height:7px;border-radius:50%;display:inline-block;background:color-mix(in srgb,var(--ag-muted) 60%,transparent);flex:none}
+.dot.ok{background:var(--ag-ok)}.dot.bad{background:var(--ag-bad)}.dot.warn{background:var(--ag-warn)}
+.err{margin-top:4px;padding:7px 10px;border-radius:8px;background:color-mix(in srgb,var(--ag-bad) 9%,transparent);color:var(--ag-bad-fg);white-space:pre-wrap;word-break:break-word;font-size:11.5px;line-height:17px}
 .btns{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-.switch{appearance:none;border:0;background:transparent;color:inherit;width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 2px;cursor:pointer;text-align:left}
-.pill{position:relative;width:28px;height:16px;border-radius:999px;background:var(--secondary,rgba(128,128,128,.35));flex:none;transition:background .15s}
-.pill::after{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff;transition:transform .15s}
-.switch[aria-checked="true"] .pill{background:#22c55e}.switch[aria-checked="true"] .pill::after{transform:translateX(12px)}
-.tools-seg{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 2px 2px}
-.prov-title{font-size:11px;font-weight:600;color:var(--muted-foreground,#999);margin:8px 0 3px}
-.model-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid var(--border,rgba(128,128,128,.1))}.model-row:last-child{border:0}
-.model-name{display:flex;align-items:center;min-width:0;flex:1}.model-name span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.badge{font-size:10px;color:var(--muted-foreground,#8d8d8d);white-space:nowrap}
-</style></head><body>
-<div class="card"><div class="head"><h1>供应商模型控制台</h1><span id="ver" class="muted"></span></div><div id="statusMain" class="muted">读取状态中…</div><div id="mixBox" style="margin-top:8px;border-top:1px solid var(--border,rgba(128,128,128,.16));padding-top:6px"></div></div>
-<div class="card"><div class="head"><h2>模型健康与测速</h2><div class="btns"><button id="probeAll" type="button" class="btn">全部测速</button><button id="resetHealth" type="button" class="btn">清除冷却</button></div></div><div id="probeNote" class="muted"></div><div id="healthList"></div></div>
-<div class="card"><div class="head"><h2>近期子 Agent 会话</h2></div><div id="sessionList" class="muted">暂无会话</div></div>
-<script>
+.btn{appearance:none;border:1px solid var(--ag-border);background:var(--ag-surface);color:var(--ag-fg);border-radius:6px;padding:3px 9px;font-size:11px;line-height:16px;cursor:pointer;transition:background-color .15s ease,border-color .15s ease}
+.btn:hover{background:var(--ag-surface-hover)}.btn[disabled]{opacity:.55;cursor:default}
+.seg{display:flex;gap:2px;padding:2px;border-radius:7px;background:var(--ag-surface);flex:none}
+.seg-btn{appearance:none;border:0;background:transparent;color:var(--ag-muted);border-radius:5px;padding:3px 8px;font-size:11px;line-height:16px;cursor:pointer;white-space:nowrap;transition:color .15s ease,background-color .15s ease}
+.seg-btn:hover{color:var(--ag-fg)}
+.seg-btn[disabled]{opacity:.55;cursor:default}
+.seg-btn.active{background:var(--ag-elevated);color:var(--ag-fg);font-weight:500;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.switch{appearance:none;border:0;background:transparent;color:inherit;width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 6px;margin:0 -6px;border-radius:8px;cursor:pointer;text-align:left;transition:background-color .15s ease}
+.switch:hover{background:var(--ag-surface)}
+.switch[disabled]{opacity:.6;cursor:default}
+.sw-title{font-size:12.5px;line-height:17px;font-weight:500;color:var(--ag-fg)}
+.pill{position:relative;width:30px;height:17px;border-radius:999px;background:color-mix(in srgb,var(--ag-fg) 20%,transparent);flex:none;transition:background-color .18s ease}
+.pill::after{content:'';position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .18s cubic-bezier(.2,.8,.2,1)}
+.switch[aria-checked="true"] .pill{background:var(--ag-ok)}.switch[aria-checked="true"] .pill::after{transform:translateX(13px)}
+.tools-seg{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:4px 0}
+.prov-title{font-size:11px;font-weight:500;color:var(--ag-muted);margin:6px 0 2px}
+.model-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0}
+.model-name{display:flex;align-items:center;gap:8px;min-width:0;flex:1;font-size:12.5px}
+.model-name span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.badge{font-size:11px;color:var(--ag-muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.badge.ok{color:var(--ag-ok-fg)}.badge.warn{color:var(--ag-warn-fg)}.badge.bad{color:var(--ag-bad-fg)}
+.note-line{min-height:16px}
+.note-line:empty{display:none}
+:is(button):focus-visible{outline:2px solid color-mix(in srgb,var(--ag-fg) 45%,transparent);outline-offset:1px}
+@media (prefers-reduced-motion: reduce){
+  .btn,.seg-btn,.switch,.pill,.pill::after{transition:none!important}
+}
+</style></head><body><main class="app">
+<header class="topbar"><div class="brand"><span id="connDot" class="dot"></span><h1>供应商模型控制台</h1><span id="connBadge" class="conn">…</span></div><span id="ver" class="muted"></span></header>
+<section class="sec"><div id="statusMain" class="kv-list muted">读取状态中…</div></section>
+<section class="sec"><div id="mixBox"></div></section>
+<section class="sec"><div class="head"><h2>模型健康与测速</h2><div class="btns"><button id="probeAll" type="button" class="btn">全部测速</button><button id="resetHealth" type="button" class="btn">清除冷却</button></div></div><div id="probeNote" class="muted note-line"></div><div id="healthList"></div></section>
+<section class="sec"><div class="head"><h2>近期子 Agent 会话</h2></div><div id="sessionList" class="muted">暂无会话</div></section>
+</main><script>
 const token = new URLSearchParams(location.search).get('token') || ''
 let probing = false
+let lastSig = ''
+function syncTheme() {
+  try {
+    const bg = getComputedStyle(document.body).backgroundColor
+    const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/)
+    if (!m) return
+    const [r, g, b] = [Number(m[1]), Number(m[2]), Number(m[3])].map(v => {
+      const c = v / 255
+      return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+    })
+    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    document.documentElement.dataset.theme = lum < 0.4 ? 'dark' : 'light'
+  } catch {}
+}
 async function postApi(path, body) {
   const headers = { 'content-type': 'application/json' }
   if (token) headers['x-sidecar-token'] = token
@@ -66,12 +135,14 @@ function el(tag, cls, text) {
   if (text !== undefined) node.textContent = String(text)
   return node
 }
-function makeRow(label, value, dotCls) {
+function makeRow(label, value, dotCls, titleText) {
   const row = el('div', 'row')
-  const left = el('span')
+  const left = el('span', 'row-label')
   if (dotCls) left.appendChild(el('span', 'dot ' + dotCls))
   left.appendChild(document.createTextNode(label))
-  row.append(left, el('code', '', value ?? ''))
+  const right = el('code', 'row-val', value ?? '')
+  if (titleText) right.title = titleText
+  row.append(left, right)
   return row
 }
 function makeSwitch(key, title, note, checked) {
@@ -80,11 +151,11 @@ function makeSwitch(key, title, note, checked) {
   btn.setAttribute('role', 'switch')
   btn.setAttribute('aria-checked', checked ? 'true' : 'false')
   const info = el('span')
-  info.append(el('div', '', title), el('div', 'muted', note))
+  info.append(el('div', 'sw-title', title), el('div', 'muted', note))
   btn.append(info, el('span', 'pill'))
   btn.addEventListener('click', async () => {
     btn.disabled = true
-    try { await postApi('/api/mix', { [key]: !checked }); await tick() }
+    try { await postApi('/api/mix', { [key]: !checked }); await tick(true) }
     catch (e) { document.getElementById('probeNote').textContent = '开关更新失败：' + e.message }
     finally { btn.disabled = false }
   })
@@ -93,25 +164,25 @@ function makeSwitch(key, title, note, checked) {
 function makeToolsRow(currentMode) {
   const wrap = el('div', 'tools-seg')
   const left = el('div')
-  left.append(el('div', '', '直连工具能力'), el('div', 'muted', '聊天框选第三方模型时生效'))
-  const btns = el('div', 'btns')
+  left.append(el('div', 'sw-title', '直连工具能力'), el('div', 'muted', '聊天框选第三方模型时生效'))
+  const seg = el('div', 'seg')
   const modes = [
     ['off', '关闭'],
     ['web_readonly', '联网+只读'],
     ['full', '联网+读写'],
   ]
   for (const [val, label] of modes) {
-    const b = el('button', 'btn' + (currentMode === val ? ' active' : ''), label)
+    const b = el('button', 'seg-btn' + (currentMode === val ? ' active' : ''), label)
     b.type = 'button'
     b.addEventListener('click', async () => {
       b.disabled = true
-      try { await postApi('/api/mix', { chatToolsMode: val }); await tick() }
+      try { await postApi('/api/mix', { chatToolsMode: val }); await tick(true) }
       catch (e) { document.getElementById('probeNote').textContent = '更新失败：' + e.message }
       finally { b.disabled = false }
     })
-    btns.appendChild(b)
+    seg.appendChild(b)
   }
-  wrap.append(left, btns)
+  wrap.append(left, seg)
   return wrap
 }
 function renderHealth(d) {
@@ -134,13 +205,13 @@ function renderHealth(d) {
       nameWrap.append(el('span', 'dot ' + (dotCls || '')), el('span', '', m))
       if (h?.lastError) row.title = h.lastError
       const right = el('div', 'btns')
-      right.appendChild(el('span', 'badge', statusText))
+      right.appendChild(el('span', 'badge' + (dotCls ? ' ' + dotCls : ''), statusText))
       const pBtn = el('button', 'btn', '测速')
       pBtn.type = 'button'
       pBtn.addEventListener('click', async () => {
         pBtn.disabled = true
         pBtn.textContent = '测速中'
-        try { await postApi('/api/probe', { ref }); await tick() }
+        try { await postApi('/api/probe', { ref }); await tick(true) }
         catch (e) { document.getElementById('probeNote').textContent = '测速失败：' + e.message }
         finally { pBtn.disabled = false; pBtn.textContent = '测速' }
       })
@@ -162,17 +233,29 @@ function renderSessions(d) {
   })
   box.replaceChildren(...nodes)
 }
-async function tick() {
+async function tick(force = false) {
+  syncTheme()
   try {
     const d = await (await fetch('/api/status', { cache: 'no-store' })).json()
+    const nowMin = Math.floor(Date.now() / 60000)
+    const sig = JSON.stringify([d.version, d.cdpState, d.installedPages, d.activeWorkspace, d.models, d.lastRequest, d.lastError, d.mixConfig, d.catalog, d.health, d.sessions, nowMin])
+    if (!force && sig === lastSig) return
+    lastSig = sig
+
     document.getElementById('ver').textContent = 'v' + (d.version || '')
     const ok = d.cdpState === 'ok'
+    const connDot = document.getElementById('connDot')
+    const connBadge = document.getElementById('connBadge')
+    connDot.className = 'dot ' + (ok ? 'ok' : 'bad')
+    connBadge.className = 'conn ' + (ok ? 'ok' : 'bad')
+    connBadge.textContent = d.cdpState || 'unknown'
+
     const mainNodes = [
       makeRow('调试端口', d.cdpState || 'unknown', ok ? 'ok' : 'bad'),
       makeRow('已注入页面', d.installedPages ?? 0),
-      makeRow('当前工作区', d.activeWorkspace || '未打开文件夹（仅联网）'),
+      makeRow('当前工作区', d.activeWorkspace || '未打开文件夹（仅联网）', '', d.activeWorkspace || ''),
       makeRow('供应商 / 模型', (d.providers?.length ?? 0) + ' / ' + (d.models ?? 0)),
-      makeRow('最近直连调用', d.lastRequest ? (d.lastRequest.status + ' · ' + (d.lastRequest.ms || 0) + 'ms' + (d.lastRequest.ref ? ' (' + d.lastRequest.ref + ')' : '')) : '尚未调用'),
+      makeRow('最近直连调用', d.lastRequest ? (d.lastRequest.status + ' · ' + (d.lastRequest.ms || 0) + 'ms' + (d.lastRequest.ref ? ' (' + d.lastRequest.ref + ')' : '')) : '尚未调用', d.lastRequest ? (d.lastRequest.status === 'ok' ? 'ok' : 'bad') : '', d.lastRequest?.ref || ''),
     ]
     if (d.lastRequest?.error) mainNodes.push(el('div', 'err', '最近请求错误：' + d.lastRequest.error))
     if (d.lastError) mainNodes.push(el('div', 'err', String(d.lastError)))
@@ -198,7 +281,10 @@ async function tick() {
     renderHealth(d)
     renderSessions(d)
   } catch (e) {
-    document.getElementById('statusMain').textContent = '状态读取失败：' + (e?.message || e)
+    document.getElementById('connDot').className = 'dot bad'
+    document.getElementById('connBadge').className = 'conn bad'
+    document.getElementById('connBadge').textContent = 'error'
+    document.getElementById('statusMain').replaceChildren(el('div', 'err', '状态读取失败：' + (e?.message || e)))
   }
 }
 document.getElementById('probeAll').addEventListener('click', async () => {
@@ -212,7 +298,7 @@ document.getElementById('probeAll').addEventListener('click', async () => {
     const res = await postApi('/api/probe', {})
     const okN = (res.results || []).filter(r => r.ok).length
     note.textContent = '测速完成：' + okN + '/' + (res.results || []).length + ' 可用'
-    await tick()
+    await tick(true)
   } catch (e) {
     note.textContent = '测速失败：' + e.message
   } finally {
@@ -223,15 +309,15 @@ document.getElementById('probeAll').addEventListener('click', async () => {
 document.getElementById('resetHealth').addEventListener('click', async () => {
   await postApi('/api/health/reset', {})
   document.getElementById('probeNote').textContent = '已清除全部冷却与健康缓存'
-  await tick()
+  await tick(true)
 })
 if (window.sidecar?.onWorkspaceChange) {
   window.sidecar.onWorkspaceChange(uris => {
     void postApi('/api/workspace', { workspaceUris: uris }).catch(() => {})
   })
 }
-tick()
-setInterval(tick, 3000)
+tick(true)
+setInterval(() => tick(false), 3000)
 </script></body></html>`
 
 async function probeAllCatalog(providers) {
