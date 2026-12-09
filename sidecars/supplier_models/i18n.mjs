@@ -1,9 +1,14 @@
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { EN, EN_DIAGNOSTICS } from './i18n-en.mjs'
 import { VI, VI_DIAGNOSTICS } from './i18n-vi.mjs'
 
 const RUNTIME = readFileSync(new URL('./runtime.js', import.meta.url), 'utf8')
+const CATALOGS = {
+  en: { messages: EN, diagnostics: EN_DIAGNOSTICS },
+  vi: { messages: VI, diagnostics: VI_DIAGNOSTICS },
+}
 
 export function defaultLocalConfigPath() {
   return process.env.AGY_SUPPLIER_LOCAL_STORE
@@ -18,17 +23,25 @@ export function readPreferredLocale(configPath = defaultLocalConfigPath()) {
 }
 
 // Serialized into the panel and injected renderer: keep this factory self-contained.
-export function createLocale(preferred, language, messages = VI, diagnostics = VI_DIAGNOSTICS) {
+export function createLocale(preferred, language, catalogs = CATALOGS) {
   const supported = value => {
     const tag = typeof value === 'string' ? value.trim().toLowerCase() : ''
-    if (tag === 'vi' || tag === 'vi-vn') return 'vi'
+    if (tag === 'en' || tag.startsWith('en-')) return 'en'
+    if (tag === 'vi' || tag === 'vi-vn' || tag.startsWith('vi-')) return 'vi'
     if (tag === 'zh' || tag === 'zh-cn' || tag === 'zh-hans' || tag === 'zh-hans-cn') return 'zh-CN'
     return ''
   }
   const setting = supported(preferred)
-  const locale = setting || supported(language) || 'zh-CN'
+  let uiLang = ''
+  if (!setting) {
+    try { uiLang = supported(globalThis.localStorage?.getItem?.('agy-powertools-language') || '') } catch {}
+  }
+  const locale = setting || uiLang || supported(language) || 'zh-CN'
+  const activeCatalog = catalogs && Object.hasOwn(catalogs, locale) ? catalogs[locale] : null
+  const messages = activeCatalog?.messages || {}
+  const diagnostics = activeCatalog?.diagnostics || {}
   const format = (template, value) => template.replace(/\{(\d+)\}/g, (_, i) => value(i))
-  const t = (key, ...values) => format(locale === 'vi' && Object.hasOwn(messages, key) ? messages[key] : key, i => values[i] ?? '')
+  const t = (key, ...values) => format(locale !== 'zh-CN' && Object.hasOwn(messages, key) ? messages[key] : key, i => values[i] ?? '')
   if (locale === 'zh-CN') return { locale, setting, t, diagnostic: String }
 
   const patterns = Object.entries(diagnostics).filter(([key]) => /\{\d+\}/.test(key)).map(([key, value]) => {
@@ -53,11 +66,11 @@ export function createLocale(preferred, language, messages = VI, diagnostics = V
 
 // Only the normalized setting and checked-in strings are passed to either browser surface.
 const scriptJson = value => JSON.stringify(value).replace(/</g, '\\u003c')
-export const normalizePreferredLocale = preferred => createLocale(preferred, '', {}, {}).setting
+export const normalizePreferredLocale = preferred => createLocale(preferred, '', {}).setting
 
 export function localeExpression(preferred) {
   const setting = normalizePreferredLocale(preferred)
-  return `(${createLocale.toString()})(${scriptJson(setting)}, globalThis.navigator?.language, ${scriptJson(VI)}, ${scriptJson(VI_DIAGNOSTICS)})`
+  return `(${createLocale.toString()})(${scriptJson(setting)}, globalThis.navigator?.language, ${scriptJson(CATALOGS)})`
 }
 
 export function renderSupplierRuntime(preferred) {

@@ -3,9 +3,11 @@ import { readFile } from 'node:fs/promises'
 import { createContext, runInContext } from 'node:vm'
 import { it } from 'node:test'
 import { createLocale, readPreferredLocale, renderSupplierRuntime } from '../i18n.mjs'
+import { EN, EN_DIAGNOSTICS } from '../i18n-en.mjs'
+import { VI, VI_DIAGNOSTICS } from '../i18n-vi.mjs'
 import { renderSidePanel } from '../main.mjs'
 
-function loadPanel(preference, browserLanguage) {
+function loadPanel(preference, browserLanguage, savedUiLang = '') {
   const html = renderSidePanel(preference)
   const nodes = new Map()
   const createElement = () => ({
@@ -23,16 +25,19 @@ function loadPanel(preference, browserLanguage) {
     },
     getElementById(id) { return this.querySelector('#' + id) },
   }
+  const localStorage = {
+    getItem: key => (key === 'agy-powertools-language' && savedUiLang ? savedUiLang : null),
+  }
   // Register the real panel controls without starting the polling loop.
   const script = /<script>\n([\s\S]*?)\n<\/script>/.exec(html)[1].split(/\ntick\(/)[0]
-  const context = createContext({ document, window: {}, navigator: { language: browserLanguage }, location: { search: '' }, URLSearchParams })
+  const context = createContext({ document, window: {}, navigator: { language: browserLanguage }, localStorage, location: { search: '' }, URLSearchParams })
   runInContext(script, context)
   const makeToolsRow = runInContext('makeToolsRow', context)
   return { html, document, nodes, makeToolsRow }
 }
 
-it('preserves exact upstream Simplified Chinese headings and controls', () => {
-  const { document, nodes } = loadPanel(undefined, 'en-US')
+it('preserves exact upstream Simplified Chinese headings and controls as default fallback', () => {
+  const { document, nodes } = loadPanel(undefined, 'de-DE')
   assert.equal(document.documentElement.lang, 'zh-CN')
   assert.equal(document.title, '供应商模型控制台')
   assert.equal(nodes.get('#panelTitle').textContent, '供应商模型控制台')
@@ -42,10 +47,23 @@ it('preserves exact upstream Simplified Chinese headings and controls', () => {
   assert.equal(nodes.get('#sessionList').textContent, '暂无会话')
 })
 
+it('renders English UI automatically when browser or config locale is en', () => {
+  const { document, nodes } = loadPanel(undefined, 'en-US')
+  assert.equal(document.documentElement.lang, 'en')
+  assert.equal(document.title, 'Supplier Models Console')
+  assert.equal(nodes.get('#panelTitle').textContent, 'Supplier Models Console')
+  assert.equal(nodes.get('#probeAll').textContent, 'Probe All')
+  assert.equal(nodes.get('#resetHealth').textContent, 'Clear Cooldown')
+  assert.equal(loadPanel('en', 'zh-CN').nodes.get('#panelTitle').textContent, 'Supplier Models Console')
+  assert.equal(loadPanel('zh-CN', 'en-US').nodes.get('#panelTitle').textContent, '供应商模型控制台')
+  assert.equal(loadPanel(undefined, 'zh-CN', 'en').document.documentElement.lang, 'en')
+})
+
 it('renders all three direct-tool modes in each locale and marks the selected mode', () => {
   const modes = ['off', 'web_readonly', 'full']
   const cases = [
     ['zh-CN', ['关闭', '联网+只读', '联网+读写']],
+    ['en', ['Off', 'Web + Read', 'Web + Write']],
     ['vi', ['Tắt', 'Web + chỉ đọc', 'Web + đọc/ghi']],
   ]
   for (const [locale, labels] of cases) {
@@ -73,15 +91,28 @@ it('uses the saved locale before the browser, and falls back safely', async () =
   assert.ok(!renderSupplierRuntime('</script><script>untrusted()</script>').includes('untrusted()'))
 })
 
-it('translates display diagnostics without changing opaque provider text or variable values', () => {
+it('translates display diagnostics cleanly in en and vi without placeholder typos or stray quotes', () => {
   const zh = createLocale('zh-CN')
+  const en = createLocale('en')
   const vi = createLocale('vi')
   const source = '供应商流式响应空闲超时（90 秒无新数据）'
   assert.equal(zh.diagnostic(source), source)
+  assert.equal(en.diagnostic(source), 'Supplier stream idle timeout (90s without new data)')
   assert.equal(vi.diagnostic(source), 'Luồng phản hồi của nhà cung cấp đã hết thời gian chờ (90 giây không có dữ liệu mới)')
+  assert.equal(en.diagnostic('12 条结果 (bing)'), '12 results (bing)')
   assert.equal(vi.diagnostic('12 条结果 (bing)'), '12 kết quả (bing)')
+  assert.equal(en.diagnostic('CDP 页面列表读取失败：HTTP 500'), 'Failed to read CDP page list: HTTP 500')
   assert.equal(vi.diagnostic('CDP 页面列表读取失败：HTTP 500'), 'Không đọc được danh sách trang CDP: HTTP 500')
-  assert.equal(vi.diagnostic('Unknown upstream error'), 'Unknown upstream error')
-  assert.equal(zh.t('供应商模型：{0} · 推理强度：{1}', 'Provider X', '低'), '供应商模型：Provider X · 推理强度：低')
-  assert.equal(vi.t('供应商模型：{0} · 推理强度：{1}', 'Provider X', 'Thấp'), 'Mô hình nhà cung cấp: Provider X · Mức suy luận: Thấp')
+  assert.equal(en.diagnostic('Unknown upstream error'), 'Unknown upstream error')
+  assert.equal(en.t('思考过程 · {0} · {1} 字', '3.2s', 120), 'Thought for 3.2s · 120 chars')
+  assert.equal(vi.t('{0} 个', 5), '5 mô hình')
+  assert.equal(vi.t('停止'), 'Dừng')
+  assert.equal(vi.t('复制'), 'Sao chép')
+
+  for (const [name, dict] of [['EN', EN], ['EN_DIAG', EN_DIAGNOSTICS], ['VI', VI], ['VI_DIAG', VI_DIAGNOSTICS]]) {
+    for (const [key, val] of Object.entries(dict)) {
+      assert.equal(val.includes('}}'), false, `${name}[${key}] has stray double brace: ${val}`)
+      assert.equal(/^'.*'$/.test(val), false, `${name}[${key}] has accidental wrapping quotes: ${val}`)
+    }
+  }
 })

@@ -892,4 +892,166 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
 
     env.cleanup()
   })
+
+  it('survives MutationObserver route race on landing send, keeps Turn 2 intercepted, and remembers sticky selection on new chat', async () => {
+    const env = createHarness({ initialPath: '/' })
+    env.view.remove()
+    let observerCb = null
+    env.sandbox.__agySupplier.dispose()
+    env.sandbox.MutationObserver = class { constructor(cb) { observerCb = cb } observe() {} disconnect() {} }
+    vm.runInContext(renderSupplierRuntime(), env.sandbox)
+    env.sandbox.__agySupplier.setCatalog([{
+      id: 'prov_opus', name: 'opus5.5', protocol: 'openai',
+      models: [{ ref: 'prov_opus::opus5.5', label: 'opus5.5 / opus5.5', provider: 'opus5.5', model: 'opus5.5' }],
+    }])
+    const origFiber = env.composer.__reactFiber$test
+    env.composer.__reactFiber$test = {
+      tag: 10,
+      memoizedProps: {
+        value: {
+          ...origFiber.memoizedProps.value,
+          navigate: async ({ to }) => {
+            env.location.pathname = to
+            env.doc.body.appendChild(env.view)
+            observerCb?.() // Simulate React mount triggering MutationObserver mid-navigation
+          },
+        },
+      },
+      return: null,
+    }
+
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    // Concise label deduplicates identical provider/model name while preserving chevron
+    assert.equal(env.trigger.querySelector('.agy-supplier-selected-label span').getAttribute('data-agy-label'), 'opus5.5')
+    assert.ok(env.trigger.querySelector('.agy-supplier-chevron'))
+
+    await env.sendText('turn 1 from landing')
+    await new Promise(resolve => setTimeout(resolve, 400))
+    assert.equal(env.location.pathname, '/c/uuid-test-1')
+    assert.equal(env.sandbox.__agySupplier.state().selected?.ref, 'prov_opus::opus5.5')
+    assert.equal(env.trigger.getAttribute('data-agy-supplier-active'), 'true')
+
+    // Turn 2 must still be intercepted by opus5.5 (not leaked to native Gemini!)
+    env.editor.textContent = 'turn 2 follow-up'
+    let p2 = false
+    env.listeners.doc.find(l => l.type === 'keydown').fn({
+      key: 'Enter', shiftKey: false, altKey: false, isComposing: false, target: env.editor,
+      preventDefault() { p2 = true }, stopImmediatePropagation() {},
+    })
+    assert.equal(p2, true)
+
+    // Navigating back to New Chat (/) keeps sticky selection just like native models
+    env.view.remove()
+    env.location.pathname = '/'
+    env.listeners.win.find(l => l.type === 'popstate').fn()
+    assert.equal(env.sandbox.__agySupplier.state().selected?.ref, 'prov_opus::opus5.5')
+
+    // Explicitly choosing a native model clears sticky selection
+    const nativeItem = env.panel.appendChild(env.doc.createElement('button'))
+    nativeItem.setAttribute('data-testid', 'model-selector-effort-option')
+    env.clickEl(nativeItem)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(env.localStorage.getItem('agySupplierLastSelection'), null)
+    env.cleanup()
+  })
+
+  it('never silently falls through to native model when landing cannot auto-create and targets active composer among multiples', async () => {
+    const env = createHarness({ initialPath: '/' })
+    env.view.remove()
+    env.composer.__reactFiber$test = null // Simulate unavailable startCascade/router
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+
+    env.editor.textContent = 'must not leak to gemini'
+    let prevented = false
+    env.listeners.doc.find(l => l.type === 'keydown').fn({
+      key: 'Enter', shiftKey: false, altKey: false, isComposing: false, target: env.editor,
+      preventDefault() { prevented = true }, stopImmediatePropagation() {},
+    })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(prevented, true, 'Enter must be intercepted rather than leaking to native Gemini')
+    assert.ok(env.doc.querySelector('[data-agy-supplier-status][data-error]'))
+
+    // Multi-composer isolation: add an earlier hidden composer in DOM and ensure active composer inside view still intercepts
+    const hiddenComposer = env.doc.createElement('div')
+    hiddenComposer.setAttribute('data-testid', 'agent-input-box')
+    env.doc.body.prepend(hiddenComposer)
+    env.doc.body.appendChild(env.view)
+    env.view.appendChild(env.composer)
+    env.location.pathname = '/c/conv-multi'
+    env.listeners.win.find(l => l.type === 'popstate').fn()
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    env.editor.textContent = 'second composer msg'
+    let preventedMulti = false
+    env.listeners.doc.find(l => l.type === 'keydown').fn({
+      key: 'Enter', shiftKey: false, altKey: false, isComposing: false, target: env.editor,
+      preventDefault() { preventedMulti = true }, stopImmediatePropagation() {},
+    })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(preventedMulti, true)
+    assert.equal(env.bridgeCalls.at(-1)?.messages?.at(-1)?.content, 'second composer msg')
+    env.cleanup()
+  })
+
+  it('mounts supplier menu inside native scrollable list container so it never overlaps footer (Issues #2/#3)', () => {
+    const env = createHarness()
+    env.panel.replaceChildren()
+    const outer = env.panel.appendChild(env.doc.createElement('div'))
+    outer.className = 'flex flex-col flex-grow min-h-0'
+    const nativeScroll = outer.appendChild(env.doc.createElement('div'))
+    nativeScroll.className = 'overflow-y-auto flex-1'
+    const nativeRow = nativeScroll.appendChild(env.doc.createElement('div'))
+    nativeRow.setAttribute('role', 'menuitem')
+    const footer = env.panel.appendChild(env.doc.createElement('div'))
+    footer.textContent = '查看用量 / Google AI Pro'
+
+    env.sandbox.__agySupplier.setCatalog([{
+      id: 'p1', name: 'workbuddy', protocol: 'openai',
+      models: [{ ref: 'p1::glm-5.3', label: 'workbuddy / glm-5.3', provider: 'workbuddy', model: 'glm-5.3' }],
+    }])
+    const menu = env.panel.querySelector('[data-agy-supplier-menu]')
+    assert.ok(menu)
+    assert.equal(menu.parentElement, nativeScroll, 'menu must mount inside native overflow-y-auto scroll container')
+    assert.equal(menu.getAttribute('data-agy-supplier-scroll'), 'host')
+    assert.equal(footer.parentElement, env.panel)
+    env.cleanup()
+  })
+
+  it('shows native composer Stop button while streaming, stops on Escape, forwards data:image attachments, and renders task checkboxes + durations', async () => {
+    const env = createHarness()
+    const sendBtn = env.composer.appendChild(env.doc.createElement('button'))
+    sendBtn.setAttribute('data-testid', 'send-button')
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+
+    const png = 'data:image/png;base64,iVBORw0KGgo='
+    const imgEl = env.composer.appendChild(env.doc.createElement('img'))
+    imgEl.setAttribute('src', png)
+    await env.sendText('check screenshot')
+    assert.equal(env.bridgeCalls.length, 1)
+    assert.deepEqual(env.bridgeCalls[0].images, [png])
+    const storedHist = JSON.parse(env.localStorage.getItem('agySupplierHistory:convA'))
+    assert.equal(storedHist[0].images, undefined, 'raw base64 images must not bloat localStorage')
+    assert.equal(storedHist[0].imageCount, 1)
+    assert.equal(env.doc.querySelector('[data-agy-supplier-status]'), null, 'valid data:image should not warn unsupported')
+    assert.equal(env.composer.getAttribute('data-agy-supplier-generating'), 'true')
+    const compStop = env.composer.querySelector('[data-agy-supplier-composer-stop]')
+    assert.ok(compStop)
+
+    // Press Escape to stop generation cleanly
+    env.panel.remove()
+    let escPrevented = false
+    env.listeners.doc.find(l => l.type === 'keydown').fn({
+      key: 'Escape', defaultPrevented: false, target: env.editor,
+      preventDefault() { escPrevented = true }, stopImmediatePropagation() {},
+    })
+    assert.equal(escPrevented, true)
+    assert.equal(env.bridgeCalls.at(-1).type, 'abort')
+    const reqId = env.bridgeCalls[0].requestId
+    env.sandbox.__agySupplierHost.complete(reqId, '- [x] Done\n- [ ] Todo\n***Both***', 'convA', 'thought')
+    assert.equal(env.composer.getAttribute('data-agy-supplier-generating'), null)
+    assert.equal(env.composer.querySelector('[data-agy-supplier-composer-stop]'), null)
+    const html = env.doc.querySelector('.agy-supplier-body').innerHTML
+    assert.ok(html.includes('type="checkbox" disabled checked'))
+    assert.ok(html.includes('<strong><em>Both</em></strong>'))
+    env.cleanup()
+  })
 })

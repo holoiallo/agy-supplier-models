@@ -10,7 +10,7 @@ import { localeExpression, readPreferredLocale } from './i18n.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
-const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|runtime\.js|i18n(?:-vi)?\.mjs|package\.json)$/i
+const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
 const isMain = (() => {
   try { return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)) }
   catch { return false }
@@ -257,7 +257,7 @@ async function tick(force = false) {
     const connBadge = document.getElementById('connBadge')
     connDot.className = 'dot ' + (ok ? 'ok' : 'bad')
     connBadge.className = 'conn ' + (ok ? 'ok' : 'bad')
-    connBadge.textContent = d.cdpState || 'unknown'
+    connBadge.textContent = statusLabel(d.cdpState || 'unknown')
 
     const mainNodes = [
       makeRow(t("调试端口"), statusLabel(d.cdpState || 'unknown'), ok ? 'ok' : 'bad'),
@@ -278,13 +278,13 @@ async function tick(force = false) {
     ]
     const shortRef = r => String(r || '').split('::').slice(1).join('::') || String(r || '')
     if (Array.isArray(mix.blindReviewPreferred) && mix.blindReviewPreferred.length) {
-      mixNodes.push(el('div', 'muted', '盲评优先: ' + mix.blindReviewPreferred.map(shortRef).join(' → ')))
+      mixNodes.push(el('div', 'muted', t("盲评优先: ") + mix.blindReviewPreferred.map(shortRef).join(' → ')))
     }
     if (Array.isArray(mix.swarmPreferred) && mix.swarmPreferred.length) {
-      mixNodes.push(el('div', 'muted', '蜂群优先: ' + mix.swarmPreferred.map(shortRef).join(' → ')))
+      mixNodes.push(el('div', 'muted', t("蜂群优先: ") + mix.swarmPreferred.map(shortRef).join(' → ')))
     }
     if (Array.isArray(mix.excludeFromAutoMix) && mix.excludeFromAutoMix.length) {
-      mixNodes.push(el('div', 'muted', '仅手选: ' + mix.excludeFromAutoMix.map(shortRef).join(', ')))
+      mixNodes.push(el('div', 'muted', t("仅手选: ") + mix.excludeFromAutoMix.map(shortRef).join(', ')))
     }
     document.getElementById('mixBox').replaceChildren(...mixNodes)
     renderHealth(d)

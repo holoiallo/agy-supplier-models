@@ -163,20 +163,98 @@ export function endpointFor(provider) {
   }
 }
 
+const DATA_IMAGE_PREFIX_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,/i
+const MAX_IMAGES_PER_MESSAGE = 4
+const MAX_IMAGE_DATA_URL_CHARS = 5_600_000
+const MAX_TOTAL_IMAGE_CHARS = 12_000_000
+
+export function cleanImages(images) {
+  if (!Array.isArray(images) || !images.length) return []
+  const out = []
+  let totalChars = 0
+  for (const item of images) {
+    if (out.length >= MAX_IMAGES_PER_MESSAGE) break
+    const rawUrl = typeof item === 'string' ? item : String(item?.dataUrl || item?.url || '')
+    const trimmed = rawUrl.trim()
+    if (!trimmed || trimmed.length > MAX_IMAGE_DATA_URL_CHARS) continue
+    const match = trimmed.match(DATA_IMAGE_PREFIX_RE)
+    if (!match) continue
+    const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase()
+    const base64 = trimmed.slice(match[0].length).replace(/\s+/g, '')
+    if (base64.length < 4 || /[^A-Za-z0-9+/=]/.test(base64)) continue
+    const padIdx = base64.indexOf('=')
+    if (padIdx !== -1 && /[^=]/.test(base64.slice(padIdx))) continue
+    const dataUrl = `data:${mimeType};base64,${base64}`
+    if (totalChars + dataUrl.length > MAX_TOTAL_IMAGE_CHARS) break
+    totalChars += dataUrl.length
+    out.push({ mimeType, base64, dataUrl })
+  }
+  return out
+}
+
+export function formatProtocolMessages(messages, protocol) {
+  const normalized = normalizeMessages(messages, protocol)
+  if (protocol === 'openai') {
+    return normalized.map(m => {
+      if (!m.images?.length) return { role: m.role, content: m.content }
+      const parts = []
+      if (m.content) parts.push({ type: 'text', text: m.content })
+      for (const img of m.images) parts.push({ type: 'image_url', image_url: { url: img.dataUrl } })
+      return { role: m.role, content: parts }
+    })
+  }
+  if (protocol === 'openai-responses') {
+    return normalized.map(m => {
+      if (!m.images?.length) return { role: m.role, content: m.content }
+      const parts = []
+      if (m.content) parts.push({ type: 'input_text', text: m.content })
+      for (const img of m.images) parts.push({ type: 'input_image', image_url: img.dataUrl })
+      return { role: m.role, content: parts }
+    })
+  }
+  if (protocol === 'anthropic') {
+    return normalized.map(m => {
+      if (!m.images?.length) return { role: m.role, content: m.content }
+      const parts = m.images.map(img => ({
+        type: 'image',
+        source: { type: 'base64', media_type: img.mimeType, data: img.base64 },
+      }))
+      if (m.content) parts.push({ type: 'text', text: m.content })
+      return { role: m.role, content: parts }
+    })
+  }
+  return normalized.map(m => {
+    const parts = []
+    if (m.images?.length) {
+      for (const img of m.images) parts.push({ inlineData: { mimeType: img.mimeType, data: img.base64 } })
+    }
+    if (m.content) parts.push({ text: m.content })
+    return { role: m.role === 'assistant' ? 'model' : 'user', parts }
+  })
+}
+
 export function normalizeMessages(messages, protocol) {
   const cleaned = (Array.isArray(messages) ? messages : [])
-    .map(m => ({
-      role: m?.role === 'assistant' ? 'assistant' : 'user',
-      content: String(m?.content || '').trim(),
-    }))
-    .filter(m => m.content)
+    .map(m => {
+      const images = cleanImages(m?.images)
+      return {
+        role: m?.role === 'assistant' ? 'assistant' : 'user',
+        content: String(m?.content || '').trim(),
+        ...(images.length ? { images } : {}),
+      }
+    })
+    .filter(m => m.content || m.images?.length)
   if (protocol !== 'anthropic' && protocol !== 'gemini') return cleaned
   const out = []
   for (const msg of cleaned) {
     if (!out.length && msg.role === 'assistant') continue
     const prev = out[out.length - 1]
-    if (prev && prev.role === msg.role) prev.content = `${prev.content}\n\n${msg.content}`
-    else out.push({ ...msg })
+    if (prev && prev.role === msg.role) {
+      if (msg.content) prev.content = prev.content ? `${prev.content}\n\n${msg.content}` : msg.content
+      if (msg.images?.length) prev.images = [...(prev.images || []), ...msg.images].slice(0, MAX_IMAGES_PER_MESSAGE)
+    } else {
+      out.push({ ...msg, ...(msg.images ? { images: [...msg.images] } : {}) })
+    }
   }
   return out
 }
@@ -184,11 +262,11 @@ export function normalizeMessages(messages, protocol) {
 function bodyFor(provider, messages, system, reasoning = '') {
   const effort = cleanReasoning(reasoning)
   const budget = reasoningBudget(effort)
-  const normalized = normalizeMessages(messages, provider.protocol)
+  const formatted = formatProtocolMessages(messages, provider.protocol)
   if (provider.protocol === 'openai') {
     return {
       model: provider.model,
-      messages: [...(system ? [{ role: 'system', content: system }] : []), ...normalized],
+      messages: [...(system ? [{ role: 'system', content: system }] : []), ...formatted],
       stream: true,
       ...(provider.maxTokens ? { max_tokens: provider.maxTokens } : {}),
       ...(effort ? { reasoning_effort: effort } : {}),
@@ -198,7 +276,7 @@ function bodyFor(provider, messages, system, reasoning = '') {
     return {
       model: provider.model,
       instructions: system || undefined,
-      input: normalized.map(m => ({ role: m.role, content: m.content })),
+      input: formatted,
       stream: true,
       max_output_tokens: provider.maxTokens || 8192,
       ...(effort ? { reasoning: { effort, summary: 'auto' } } : {}),
@@ -209,14 +287,14 @@ function bodyFor(provider, messages, system, reasoning = '') {
     return {
       model: provider.model,
       system: system || undefined,
-      messages: normalized,
+      messages: formatted,
       stream: true,
       max_tokens: budget ? Math.max(baseMax, budget + 4096) : baseMax,
       ...(budget ? { temperature: 1, thinking: { type: 'enabled', budget_tokens: budget } } : {}),
     }
   }
   return {
-    contents: normalized.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
+    contents: formatted,
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
     generationConfig: {
       maxOutputTokens: provider.maxTokens || 8192,

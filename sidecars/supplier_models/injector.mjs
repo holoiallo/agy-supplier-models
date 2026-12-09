@@ -5,7 +5,7 @@ import { appendToolRoundToProtocol } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import { defaultMixStore, loadMixConfig, saveMixConfig } from './mix_settings.mjs'
-import { loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
+import { cleanImages, formatProtocolMessages, loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
 
 import { normalizePreferredLocale, renderSupplierRuntime } from './i18n.mjs'
 
@@ -104,6 +104,10 @@ function connectCdp(url) {
 
 function isToolsUnsupportedError(errText) {
   return /\b(?:400|422)\b[\s\S]*(?:tool|function|function_declarations|tool_choice)|not\s+support(?:ed)?[\s\S]*tool|unsupported[\s\S]*tool/i.test(String(errText || ''))
+}
+
+function isImagesUnsupportedError(errText) {
+  return /\b(?:400|422)\b[\s\S]*(?:image|vision|multimodal|image_url|input_image|inlineData|content.*string)|not\s+support(?:ed)?[\s\S]*(?:image|vision|multimodal)|unsupported[\s\S]*(?:image|vision)/i.test(String(errText || ''))
 }
 
 export function compactProtocolToolOutputs(protocol, protocolMessages, { maxTotalChars = 100_000, keepRecent = 6, maxStaleChars = 600 } = {}) {
@@ -291,10 +295,23 @@ export function createSupplierInjector({
     if (payload.type !== 'complete') return
     const convId = String(payload.conversationId || '').slice(0, 120)
     const ref = String(payload.ref || '')
-    const messages = Array.isArray(payload.messages) ? payload.messages.slice(-MAX_MESSAGES).map(m => ({
-      role: m?.role === 'assistant' ? 'assistant' : 'user',
-      content: String(m?.content || '').slice(0, MAX_PROMPT),
-    })).filter(m => m.content) : []
+    const topImages = cleanImages(payload.images)
+    const messages = Array.isArray(payload.messages) ? payload.messages.slice(-MAX_MESSAGES).map(m => {
+      const imgs = cleanImages(m?.images)
+      return {
+        role: m?.role === 'assistant' ? 'assistant' : 'user',
+        content: String(m?.content || '').slice(0, MAX_PROMPT),
+        ...(imgs.length ? { images: imgs } : {}),
+      }
+    }).filter(m => m.content || m.images?.length) : []
+    if (topImages.length && messages.length) {
+      const last = messages[messages.length - 1]
+      if (last.role === 'user' && !last.images?.length) last.images = topImages
+    }
+    const hasImages = messages.some(m => m.images?.length)
+    const textOnlyMessages = () => messages
+      .map(m => ({ role: m.role, content: m.content || (m.images?.length ? '[Image attached]' : '') }))
+      .filter(m => m.content)
     if (!messages.length) {
       await evaluate(entry, `globalThis.__agySupplierHost?.error(${JSON.stringify(id)}, "空消息", ${JSON.stringify(convId)})`).catch(() => {})
       return
@@ -374,16 +391,34 @@ export function createSupplierInjector({
       const baseSystem = String(payload.system || '').slice(0, 4000)
 
       if (toolsMode === 'off') {
-        await streamCompletion({
-          ref,
-          messages,
-          system: baseSystem,
-          reasoning: String(payload.reasoning || '').slice(0, 16),
-          signal: controller.signal,
-          providers,
-          onDelta: pushDelta,
-          onReasoning: pushReasoning,
-        })
+        try {
+          await streamCompletion({
+            ref,
+            messages,
+            system: baseSystem,
+            reasoning: String(payload.reasoning || '').slice(0, 16),
+            signal: controller.signal,
+            providers,
+            onDelta: pushDelta,
+            onReasoning: pushReasoning,
+          })
+        } catch (err) {
+          if (hasImages && !answer && isImagesUnsupportedError(err?.message || err)) {
+            pushDelta('> 当前模型不支持图片输入，已自动回退为纯文本回答。\n\n')
+            await streamCompletion({
+              ref,
+              messages: textOnlyMessages(),
+              system: baseSystem,
+              reasoning: String(payload.reasoning || '').slice(0, 16),
+              signal: controller.signal,
+              providers,
+              onDelta: pushDelta,
+              onReasoning: pushReasoning,
+            })
+          } else {
+            throw err
+          }
+        }
       } else {
         const cwd = String(payload.cwd || activeWorkspace || '').trim()
         let executor = null
@@ -401,9 +436,8 @@ export function createSupplierInjector({
         }
 
         const provider = resolveModelRef(ref, providers)
-        const protocolMessages = provider.protocol === 'gemini'
-          ? messages.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }))
-          : messages.map(m => ({ ...m }))
+        let protocolMessages = formatProtocolMessages(messages, provider.protocol)
+        let imagesStripped = false
         const systemPrompt = buildChatSystem(baseSystem, executor)
         let retryEmpty = false
         let canRetryEmpty = true
@@ -440,10 +474,18 @@ export function createSupplierInjector({
               onReasoning: pushReasoning,
             })
           } catch (err) {
+            if (turn === 1 && !answer && hasImages && !imagesStripped && isImagesUnsupportedError(err?.message || err)) {
+              imagesStripped = true
+              protocolMessages = formatProtocolMessages(textOnlyMessages(), provider.protocol)
+              pushDelta('> 当前模型不支持图片输入，已自动回退为纯文本回答。\n\n')
+              turn -= 1
+              continue
+            }
             if (turn === 1 && !answer && isToolsUnsupportedError(err?.message || err)) {
+              const fallbackMsgs = imagesStripped ? textOnlyMessages() : messages
               await streamCompletion({
                 ref,
-                messages,
+                messages: fallbackMsgs,
                 system: baseSystem,
                 reasoning: String(payload.reasoning || '').slice(0, 16),
                 signal: controller.signal,

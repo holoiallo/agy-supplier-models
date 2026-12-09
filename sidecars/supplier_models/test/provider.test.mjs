@@ -6,11 +6,13 @@ import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import {
   buildRequestBody,
+  cleanImages,
   endpointFor,
   extractDelta,
   extractError,
   extractReasoning,
   findModel,
+  formatProtocolMessages,
   loadCatalog,
   normalizeMessages,
   publicCatalog,
@@ -465,5 +467,35 @@ describe('provider.mjs streaming, reasoning, and error handling', () => {
     })
     assert.equal(gem.reasoning, 'gp')
     assert.deepEqual(gem.toolCalls, [{ id: 'gem_fc_0', name: 'web_search', arguments: { query: 'gem' } }])
+  })
+
+  it('serializes multimodal image attachments cleanly across all 4 protocols and filters invalid URLs', () => {
+    const png = 'data:image/png;base64,iVBORw0KGgo='
+    assert.equal(cleanImages([png, 'data:image/png;base64,   ', 'javascript:alert(1)', 'https://evil.test/x.png']).length, 1)
+    const msgs = [{ role: 'user', content: 'describe this', images: [png] }]
+
+    const oai = formatProtocolMessages(msgs, 'openai')
+    assert.deepEqual(oai[0].content, [
+      { type: 'text', text: 'describe this' },
+      { type: 'image_url', image_url: { url: png } },
+    ])
+
+    const resp = formatProtocolMessages(msgs, 'openai-responses')
+    assert.deepEqual(resp[0].content, [
+      { type: 'input_text', text: 'describe this' },
+      { type: 'input_image', image_url: png },
+    ])
+
+    const anth = formatProtocolMessages(msgs, 'anthropic')
+    assert.deepEqual(anth[0].content, [
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+      { type: 'text', text: 'describe this' },
+    ])
+
+    const gem = formatProtocolMessages(msgs, 'gemini')
+    assert.deepEqual(gem[0].parts, [
+      { inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } },
+      { text: 'describe this' },
+    ])
   })
 })

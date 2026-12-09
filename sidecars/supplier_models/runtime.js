@@ -1,9 +1,12 @@
 (({ locale, setting, t, diagnostic }) => {
-  const VERSION = '1.6.1'
+  const VERSION = '1.7.0'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
   const MIX_KEY = 'agySupplierMixConfig'
+  const LAST_SELECTION_KEY = 'agySupplierLastSelection'
+  const MAX_ATTACH_IMAGES = 4
+  const MAX_ATTACH_IMAGE_BYTES = 4 * 1024 * 1024
   const CHAT_TOOLS = [
     { value: 'off', label: t("关闭") },
     { value: 'web_readonly', label: t("联网+只读") },
@@ -41,18 +44,35 @@
     const match = location.pathname.match(/\/c\/([a-zA-Z0-9_-]+)/)
     return match ? match[1] : location.pathname
   }
+  const isLandingRoute = (convId = conversationId()) => {
+    if (hasConversationView()) return false
+    const p = String(location.pathname || '')
+    if (/\/c\/([a-zA-Z0-9_-]+)/.test(p)) return false
+    return convId === '/' || convId === '' || /^\/(?:new|home)?\/?$/i.test(String(convId || ''))
+  }
   const selectionKeyFor = (convId = conversationId()) => `agySupplierSelection:${convId}`
   const historyKeyFor = (convId = conversationId()) => `agySupplierHistory:${convId}`
   const selectionKey = () => selectionKeyFor(conversationId())
   const historyKey = () => historyKeyFor(conversationId())
   const reasoningKey = ref => `agySupplierReasoning:${ref}`
-  const findTrigger = () => document.querySelector('[data-testid="model-selector-trigger"]')
-  const findComposer = () => document.querySelector('[data-testid="agent-input-box"]')
-  const findEditor = () => findComposer()?.querySelector('[contenteditable="true"][data-lexical-editor="true"]')
+  const findComposer = anchor => (
+    anchor?.closest?.('[data-testid="agent-input-box"]')
+    || document.querySelector('[data-testid="conversation-view"] [data-testid="agent-input-box"]')
+    || document.querySelector('[data-testid="agent-input-box"]')
+  )
+  const findTrigger = anchor => (
+    findComposer(anchor)?.querySelector?.('[data-testid="model-selector-trigger"]')
+    || document.querySelector('[data-testid="model-selector-trigger"]')
+  )
+  const findEditor = anchor => findComposer(anchor)?.querySelector('[contenteditable="true"][data-lexical-editor="true"]')
   const hasConversationView = () => Boolean(document.querySelector('[data-testid="conversation-view"]'))
   const allModels = () => state.catalog.flatMap(p => (p.models || []).map(m => ({ ...m, providerId: p.id, providerName: p.name })))
   const modelByRef = ref => allModels().find(m => m.ref === ref) || null
   const effortLabel = value => EFFORTS.find(option => option.value === (value || ''))?.label || t("默认")
+  const formatSeconds = ms => {
+    const sec = Math.max(0.1, Number(ms || 0) / 1000)
+    return sec >= 10 ? `${Math.round(sec)}s` : `${sec.toFixed(1)}s`
+  }
   const safeEscape = s => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') ? CSS.escape(String(s)) : String(s).replace(/["\\]/g, '\\$&')
 
   function fiberValue(anchor, predicate) {
@@ -63,14 +83,29 @@
     }
     return null
   }
-  function nativeService() {
-    return fiberValue(findComposer(), value => typeof value.startCascade === 'function' && typeof value.sendUserCascadeMessage === 'function')
+  function fiberFallbackAnchor(anchor) {
+    return anchor || findComposer() || document.querySelector('#root')?.firstElementChild || document.body?.firstElementChild
   }
-  function nativeRouter() {
-    return fiberValue(findComposer(), value => typeof value.navigate === 'function' && typeof value.buildRouteTree === 'function')
+  function nativeService(anchor) {
+    const fromFiber = fiberValue(fiberFallbackAnchor(anchor), value => typeof value.startCascade === 'function' && typeof value.sendUserCascadeMessage === 'function')
+    if (fromFiber) return fromFiber
+    try {
+      const fromAdapter = globalThis.__agyNativeAdapter?.service?.()
+      if (typeof fromAdapter?.startCascade === 'function') return fromAdapter
+    } catch {}
+    return null
   }
-  function canCreateConversation() {
-    return Boolean(nativeService()?.startCascade && nativeRouter()?.navigate)
+  function nativeRouter(anchor) {
+    const fromFiber = fiberValue(fiberFallbackAnchor(anchor), value => typeof value.navigate === 'function' && typeof value.buildRouteTree === 'function')
+    if (fromFiber) return fromFiber
+    try {
+      const fromAdapter = globalThis.__agyNativeAdapter?.router?.()
+      if (typeof fromAdapter?.navigate === 'function') return fromAdapter
+    } catch {}
+    return null
+  }
+  function canCreateConversation(anchor) {
+    return Boolean(nativeService(anchor)?.startCascade && nativeRouter(anchor)?.navigate)
   }
 
   function clearLandingStatus() {
@@ -244,8 +279,20 @@
   function loadSelection(convId = conversationId()) {
     try {
       const ref = localStorage.getItem(selectionKeyFor(convId))
-      if (!ref) return null
-      return modelByRef(ref) || { ref, label: ref.replace('::', ' / '), providerId: ref.split('::')[0], model: ref.split('::')[1] }
+      if (ref) {
+        const sep = ref.indexOf('::')
+        return modelByRef(ref) || {
+          ref,
+          label: sep >= 0 ? `${ref.slice(0, sep)} / ${ref.slice(sep + 2)}` : ref,
+          providerId: sep >= 0 ? ref.slice(0, sep) : '',
+          model: sep >= 0 ? ref.slice(sep + 2) : ref,
+        }
+      }
+      if (isLandingRoute(convId)) {
+        const sticky = localStorage.getItem(LAST_SELECTION_KEY)
+        if (sticky) return modelByRef(sticky) || null
+      }
+      return null
     } catch { return null }
   }
   function loadReasoning(ref) {
@@ -269,8 +316,13 @@
       state.reasoning = loadReasoning(selection?.ref)
     }
     try {
-      if (selection) localStorage.setItem(selectionKey(), selection.ref)
-      else localStorage.removeItem(selectionKey())
+      if (selection) {
+        localStorage.setItem(selectionKey(), selection.ref)
+        localStorage.setItem(LAST_SELECTION_KEY, selection.ref)
+      } else {
+        localStorage.removeItem(selectionKey())
+        localStorage.removeItem(LAST_SELECTION_KEY)
+      }
     } catch {}
     applyTrigger()
     refreshMenu(true)
@@ -296,7 +348,10 @@
     state.selected = null
     state.reasoning = ''
     state.pendingReasoning = null
-    try { localStorage.removeItem(selectionKey()) } catch {}
+    try {
+      localStorage.removeItem(selectionKey())
+      localStorage.removeItem(LAST_SELECTION_KEY)
+    } catch {}
     setTimeout(() => {
       applyTrigger()
       refreshMenu(true)
@@ -309,7 +364,16 @@
     } catch { return [] }
   }
   function writeHistory(history, key = historyKey()) {
-    try { localStorage.setItem(key, JSON.stringify(history.slice(-80))) } catch {}
+    const compact = history.slice(-80).map(turn => {
+      if (!turn || typeof turn !== 'object' || !Array.isArray(turn.images) || !turn.images.length) return turn
+      const { images, ...rest } = turn
+      return { ...rest, imageCount: images.length }
+    })
+    try {
+      localStorage.setItem(key, JSON.stringify(compact))
+    } catch {
+      try { localStorage.setItem(key, JSON.stringify(compact.slice(-20))) } catch {}
+    }
   }
   function loadMixConfigLocal() {
     try {
@@ -351,11 +415,29 @@
       [data-agy-supplier-active="true"] > *:not(.agy-supplier-selected-label){display:none!important}
       [data-agy-supplier-mix-on="true"]:not([data-agy-supplier-active="true"]){position:relative}
       [data-agy-supplier-mix-on="true"]:not([data-agy-supplier-active="true"])::after{content:'';position:absolute;top:2px;right:2px;width:6px;height:6px;border-radius:50%;background:#16a34a;border:1px solid var(--card,var(--background,#fff));pointer-events:none}
-      .agy-supplier-selected-label{display:flex;align-items:center;gap:6px;min-width:0;max-width:240px;font-size:13px!important;line-height:18px!important}
+      .agy-supplier-selected-label{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:260px;font-size:13px!important;line-height:18px!important;font-weight:500}
       .agy-supplier-selected-label b{width:6px;height:6px;border-radius:50%;background:#16a34a;flex:none}
       .agy-supplier-selected-label span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
       .agy-supplier-selected-label span::after{content:attr(data-agy-label)}
+      .agy-supplier-selected-label em{font-style:normal;font-weight:400;font-size:12px;color:var(--muted-foreground,#71717a);white-space:nowrap;flex:none}
+      .agy-supplier-selected-label em:not([data-agy-effort]){display:none}
+      .agy-supplier-selected-label em::after{content:attr(data-agy-effort)}
+      .agy-supplier-chevron{display:inline-block;width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(45deg) translateY(-1.5px);opacity:.65;flex:none;margin-left:1px}
       [data-agy-supplier-menu]{border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));margin-top:4px;padding:6px 4px 8px;display:flex;flex-direction:column;gap:2px;min-height:0}
+      [data-agy-supplier-menu][data-agy-supplier-scroll="self"]{overflow-y:auto;max-height:min(44vh,340px);overscroll-behavior:contain;flex:0 1 auto}
+      [data-agy-supplier-generating="true"] [data-testid="send-button"],[data-agy-supplier-generating="true"] button[aria-label="Send message"],[data-agy-supplier-generating="true"] button[aria-label="发送消息"],[data-agy-supplier-generating="true"] button[aria-label="傳送訊息"],[data-agy-supplier-generating="true"] button[data-agy-original-aria-label="Send message"]{display:none!important}
+      .agy-supplier-composer-stop{appearance:none;width:28px;height:28px;border-radius:999px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 20%,transparent));background:var(--foreground,#18181b);color:var(--background,#fff);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none;transition:opacity .15s ease,transform .12s ease}
+      .agy-supplier-composer-stop:hover{opacity:.88}
+      .agy-supplier-composer-stop:active{transform:scale(.95)}
+      .agy-supplier-composer-stop[disabled]{opacity:.5;cursor:default}
+      .agy-supplier-composer-stop span{display:block;width:9px;height:9px;border-radius:2px;background:currentColor}
+      .agy-supplier-user{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+      .agy-supplier-user-images{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;margin-bottom:4px}
+      .agy-supplier-user-images img{max-width:160px;max-height:120px;border-radius:8px;border:1px solid var(--border,rgba(128,128,128,.22));object-fit:cover}
+      .agy-supplier-user-actions{display:flex;gap:4px;opacity:0;transition:opacity .14s ease}
+      .agy-supplier-user:hover .agy-supplier-user-actions,.agy-supplier-user:focus-within .agy-supplier-user-actions{opacity:1}
+      .agy-supplier-task{list-style:none;margin-left:-1.1em}
+      .agy-supplier-task input{margin-right:6px;vertical-align:middle;pointer-events:none}
       [data-agy-supplier-heading]{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 8px 4px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a);font-weight:500}
       [data-agy-supplier-heading] small{font-size:11px;font-weight:400;font-variant-numeric:tabular-nums;opacity:.85}
       [data-agy-supplier-mix-box]{display:flex;flex-direction:column;gap:4px;padding:0 0 8px;border-bottom:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));margin-bottom:4px}
@@ -404,8 +486,7 @@
       [data-agy-supplier-hide-empty="true"]{display:none!important}
       [data-agy-supplier-thread]{width:min(100%,768px);margin:0 auto;display:flex;flex-direction:column;gap:12px;padding:16px 0 24px;flex-shrink:0}
       .agy-supplier-turn{width:100%;display:flex;flex-direction:column;gap:10px;padding-top:20px;flex-shrink:0}
-      .agy-supplier-user{display:flex;justify-content:flex-end}
-      .agy-supplier-user>div{max-width:min(82%,760px);border-radius:14px;padding:9px 13px;background:var(--secondary,rgba(128,128,128,.14));white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:21px;user-select:text}
+      .agy-supplier-user>div:not(.agy-supplier-user-images):not(.agy-supplier-user-actions){max-width:min(82%,760px);border-radius:14px;padding:9px 13px;background:var(--secondary,rgba(128,128,128,.14));white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:21px;user-select:text}
       .agy-supplier-assistant{max-width:min(100%,900px);display:flex;flex-direction:column;gap:7px}
       .agy-supplier-meta{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--muted-foreground,#71717a);line-height:18px;flex-wrap:wrap}
       .agy-supplier-meta b{color:var(--foreground,inherit);opacity:.75;font-size:11px}
@@ -504,13 +585,27 @@
       label.className = 'agy-supplier-selected-label'
       label.setAttribute('data-agy-ext-root', 'true')
       label.setAttribute('translate', 'no')
-      label.append(document.createElement('b'), document.createElement('span'))
+      const dot = document.createElement('b')
+      const nameSpan = document.createElement('span')
+      const effortEl = document.createElement('em')
+      const chevron = document.createElement('i')
+      chevron.className = 'agy-supplier-chevron'
+      chevron.setAttribute('aria-hidden', 'true')
+      label.append(dot, nameSpan, effortEl, chevron)
       trigger.appendChild(label)
     }
-    const labelText = selected.label + (state.reasoning ? ` · ${effortLabel(state.reasoning)}` : '')
+    const conciseLabel = (selected.providerName && selected.model && selected.providerName.toLowerCase() === selected.model.toLowerCase())
+      ? selected.model
+      : selected.label
     const labelSpan = label.querySelector('span')
     labelSpan.textContent = ''
-    labelSpan.setAttribute('data-agy-label', labelText)
+    labelSpan.setAttribute('data-agy-label', conciseLabel)
+    const effortEl = label.querySelector('em')
+    if (effortEl) {
+      effortEl.textContent = ''
+      if (state.reasoning) effortEl.setAttribute('data-agy-effort', effortLabel(state.reasoning))
+      else effortEl.removeAttribute('data-agy-effort')
+    }
     trigger.setAttribute('aria-label', t("Select model, current: {0}{1}", selected.label, state.reasoning ? t(", reasoning {0}", effortLabel(state.reasoning)) : ''))
     trigger.setAttribute('title', t("供应商模型：{0} · 推理强度：{1}", selected.label, effortLabel(state.reasoning)))
   }
@@ -527,19 +622,42 @@
     }
   }
 
+  function findMenuMount(panel) {
+    const nativeItem = [...panel.querySelectorAll('[role="menuitem"]:not([data-agy-supplier-item]), [role="menuitemradio"]:not([data-agy-supplier-item])')]
+      .find(el => !el.closest?.('[data-agy-supplier-menu]'))
+    for (let node = nativeItem?.parentElement; node && node !== panel; node = node.parentElement) {
+      const cls = String(node.className || '')
+      const ov = typeof getComputedStyle === 'function' ? getComputedStyle(node).overflowY : ''
+      if (/\boverflow-(?:y-)?auto\b|\boverflow-(?:y-)?scroll\b/.test(cls) || ov === 'auto' || ov === 'scroll') {
+        return { container: node, selfScroll: false }
+      }
+    }
+    const scrollBox = [...panel.querySelectorAll('[class*="overflow-y-auto"], [class*="overflow-auto"]')]
+      .find(el => !el.closest?.('[data-agy-supplier-menu]'))
+    if (scrollBox) return { container: scrollBox, selfScroll: false }
+    return { container: panel.querySelector('.flex.flex-col.flex-grow.min-h-0') || panel, selfScroll: true }
+  }
+
   function refreshMenu(force = false) {
     const panel = document.querySelector('[data-testid="model-selector-panel"]')
     if (!panel) return
-    const scroll = panel.querySelector('.flex.flex-col.flex-grow.min-h-0') || panel
+    const { container: scroll, selfScroll } = findMenuMount(panel)
     let section = panel.querySelector('[data-agy-supplier-menu]')
     const activeEffort = state.selected ? (state.reasoning || '') : (state.pendingReasoning ?? '')
     const signature = JSON.stringify([state.catalog, state.selected?.ref || '', activeEffort, state.pendingReasoning, state.mixConfig])
+    if (section && section.parentElement !== scroll) {
+      scroll.appendChild(section)
+    }
+    if (section) {
+      section.setAttribute('data-agy-supplier-scroll', selfScroll ? 'self' : 'host')
+    }
     if (section && !force && section.getAttribute('data-signature') === signature) return
     if (!section) {
       section = document.createElement('div')
       section.setAttribute('data-agy-supplier-menu', '')
       section.setAttribute('data-agy-ext-root', 'true')
       section.setAttribute('translate', 'no')
+      section.setAttribute('data-agy-supplier-scroll', selfScroll ? 'self' : 'host')
       scroll.appendChild(section)
     }
     section.setAttribute('data-signature', signature)
@@ -724,12 +842,14 @@
     work = work.replace(/(`+)([^`\n]+?)\1/g, (_, _ticks, code) => hold(`<code>${escapeHtml(code)}</code>`))
     work = work.replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, label, url) => {
       const safeLabel = escapeHtml(label)
+        .replace(/\*\*\*([^*\n]+)\*\*\*/g, '<strong><em>$1</em></strong>')
         .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
         .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
         .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
       return hold(`<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${safeLabel}</a>`)
     })
     work = escapeHtml(work)
+      .replace(/\*\*\*([^*\n]+)\*\*\*/g, '<strong><em>$1</em></strong>')
       .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
       .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
       .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
@@ -858,7 +978,13 @@
       if (bullet) {
         flushParagraph()
         if (list !== 'ul') { closeList(); html.push('<ul>'); list = 'ul' }
-        html.push(`<li>${inlineMarkdown(bullet[1])}</li>`)
+        const task = bullet[1].match(/^\[([ xX])\]\s+(.+)$/)
+        if (task) {
+          const checked = task[1].toLowerCase() === 'x' ? ' checked' : ''
+          html.push(`<li class="agy-supplier-task"><input type="checkbox" disabled${checked}>${inlineMarkdown(task[2])}</li>`)
+        } else {
+          html.push(`<li>${inlineMarkdown(bullet[1])}</li>`)
+        }
         continue
       }
       const ordered = line.match(/^\s*\d+\.\s+(.+)$/)
@@ -964,9 +1090,37 @@
     if (turn.pending) section.setAttribute('data-agy-supplier-pending', 'true')
     const user = document.createElement('div')
     user.className = 'agy-supplier-user'
-    const bubble = document.createElement('div')
-    bubble.textContent = turn.prompt
-    user.appendChild(bubble)
+    if (Array.isArray(turn.images) && turn.images.length) {
+      const imgWrap = document.createElement('div')
+      imgWrap.className = 'agy-supplier-user-images'
+      for (const src of turn.images) {
+        if (typeof src !== 'string' || !src.startsWith('data:image/')) continue
+        const img = document.createElement('img')
+        img.setAttribute('src', src)
+        img.setAttribute('alt', '')
+        imgWrap.appendChild(img)
+      }
+      if (imgWrap.children.length) user.appendChild(imgWrap)
+    } else if (turn.imageCount > 0) {
+      const tagImg = document.createElement('div')
+      tagImg.className = 'agy-supplier-effort-note'
+      tagImg.textContent = turn.imageCount > 1 ? `${t("[图片]")} ×${turn.imageCount}` : t("[图片]")
+      user.appendChild(tagImg)
+    }
+    if (turn.prompt) {
+      const bubble = document.createElement('div')
+      bubble.textContent = turn.prompt
+      user.appendChild(bubble)
+      const uActions = document.createElement('div')
+      uActions.className = 'agy-supplier-user-actions'
+      const copyUser = document.createElement('button')
+      copyUser.type = 'button'
+      copyUser.className = 'agy-supplier-action'
+      copyUser.setAttribute('data-agy-supplier-copy-user', turn.id)
+      copyUser.textContent = t("复制")
+      uActions.appendChild(copyUser)
+      user.appendChild(uActions)
+    }
     const assistant = document.createElement('div')
     assistant.className = 'agy-supplier-assistant'
     const meta = document.createElement('div')
@@ -980,6 +1134,12 @@
     const time = document.createElement('span')
     time.textContent = new Date(turn.at || Date.now()).toLocaleTimeString(locale === 'vi' ? 'vi-VN' : locale, { hour: '2-digit', minute: '2-digit' })
     meta.append(mark, name, tag, time)
+    if (!turn.pending && turn.durationMs >= 200) {
+      const dur = document.createElement('span')
+      dur.className = 'agy-supplier-effort-note'
+      dur.textContent = `· ${formatSeconds(turn.durationMs)}`
+      meta.appendChild(dur)
+    }
     if (turn.effort) {
       const effort = document.createElement('span')
       effort.textContent = t("· 推理：{0}", effortLabel(turn.effort))
@@ -1004,7 +1164,9 @@
       const summary = document.createElement('summary')
       const sLabel = document.createElement('span')
       sLabel.className = 'agy-supplier-thinking-label'
-      sLabel.textContent = t("思考过程 · {0} 字", String(turn.trace).length)
+      sLabel.textContent = turn.thinkMs >= 500
+        ? t("思考过程 · {0} · {1} 字", formatSeconds(turn.thinkMs), String(turn.trace).length)
+        : t("思考过程 · {0} 字", String(turn.trace).length)
       const copyTrace = document.createElement('button')
       copyTrace.type = 'button'
       copyTrace.className = 'agy-supplier-action'
@@ -1120,7 +1282,90 @@
     if (changed) writeHistory(history, key)
   }
 
+  function activePendingForConversation(convId = conversationId()) {
+    let found = ''
+    for (const id of state.pending) {
+      if ((state.requestConversations.get(id) || conversationId()) === convId) found = id
+    }
+    return found
+  }
+
+  function findSendButton(composer) {
+    if (!composer) return null
+    const explicit = composer.querySelector('[data-testid="send-button"]')
+    if (explicit) return explicit
+    for (const btn of composer.querySelectorAll('button')) {
+      if (btn.hasAttribute('data-agy-supplier-composer-stop')) continue
+      const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('data-agy-original-aria-label') || ''} ${btn.title || ''} ${btn.getAttribute('data-testid') || ''}`
+      if (/send|submit|发送|傳送|gửi|送信|전송/i.test(label) && !/record|voice|attach|upload|stop|cancel|停止|取消/i.test(label)) {
+        return btn
+      }
+    }
+    return null
+  }
+
+  function syncComposerGenerating() {
+    const activeId = activePendingForConversation()
+    const composers = [...document.querySelectorAll('[data-testid="agent-input-box"]')]
+    const primary = findComposer()
+    for (const composer of composers) {
+      const existingStop = composer.querySelector('[data-agy-supplier-composer-stop]')
+      if (!activeId || (primary && composer !== primary)) {
+        composer.removeAttribute('data-agy-supplier-generating')
+        existingStop?.remove()
+        continue
+      }
+      composer.setAttribute('data-agy-supplier-generating', 'true')
+      let stopBtn = existingStop
+      if (!stopBtn) {
+        stopBtn = document.createElement('button')
+        stopBtn.type = 'button'
+        stopBtn.className = 'agy-supplier-composer-stop'
+        stopBtn.setAttribute('data-agy-ext-root', 'true')
+        stopBtn.setAttribute('translate', 'no')
+        stopBtn.setAttribute('aria-label', t("停止"))
+        stopBtn.setAttribute('title', t("停止生成 (Esc)"))
+        const sq = document.createElement('span')
+        sq.setAttribute('aria-hidden', 'true')
+        stopBtn.appendChild(sq)
+        const sendBtn = findSendButton(composer)
+        if (sendBtn?.parentElement) {
+          sendBtn.parentElement.insertBefore(stopBtn, sendBtn.nextSibling || null)
+        } else {
+          composer.appendChild(stopBtn)
+        }
+      }
+      stopBtn.setAttribute('data-agy-supplier-composer-stop', activeId)
+    }
+  }
+
+  function stopRequest(id, buttonEl = null) {
+    if (!id) return
+    const convId = state.requestConversations.get(id) || conversationId()
+    if (buttonEl) {
+      buttonEl.disabled = true
+      if (buttonEl.hasAttribute('data-agy-supplier-stop')) buttonEl.textContent = t("正在停止…")
+    }
+    const turnStop = document.querySelector(`[data-agy-supplier-stop="${safeEscape(id)}"]`)
+    if (turnStop) {
+      turnStop.disabled = true
+      turnStop.textContent = t("正在停止…")
+    }
+    const compStop = document.querySelector(`[data-agy-supplier-composer-stop="${safeEscape(id)}"]`)
+    if (compStop) compStop.disabled = true
+    try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'abort', requestId: id })) } catch {}
+    if (!state.stopTimers.has(id)) {
+      const timer = setTimeout(() => {
+        state.stopTimers.delete(id)
+        if (state.pending.has(id)) hostApi.stopped(id, convId)
+      }, 2500)
+      timer.unref?.()
+      state.stopTimers.set(id, timer)
+    }
+  }
+
   function syncConversationChange() {
+    if (state.creating) return false
     const current = conversationId()
     if (current === state.lastConversationId) return false
     state.lastConversationId = current
@@ -1133,6 +1378,7 @@
     refreshMenu(true)
     syncNativeModelMarks()
     syncTurns()
+    syncComposerGenerating()
     return true
   }
 
@@ -1362,75 +1608,146 @@
     if (wasNearBottom) scrollConversationToBottom()
   }
 
-  async function dispatchPrompt(prompt, selected, reasoning, { clearFromComposer = false } = {}) {
-    if (!prompt || !selected) return
+  async function blobUrlToDataUrl(url) {
+    if (typeof fetch !== 'function' || typeof FileReader !== 'function') return ''
+    try {
+      const res = await fetch(url)
+      if (!res.ok) return ''
+      const blob = await res.blob()
+      if (!blob || blob.size <= 0 || blob.size > MAX_ATTACH_IMAGE_BYTES) return ''
+      if (!/^image\/(?:png|jpeg|jpg|webp|gif)$/i.test(blob.type || '')) return ''
+      return await new Promise(resolve => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+        reader.onerror = () => resolve('')
+        reader.readAsDataURL(blob)
+      })
+    } catch { return '' }
+  }
+
+  async function extractComposerAttachments(composer) {
+    if (!composer) return { images: [], hasUnsupported: false }
+    const images = []
+    let hasUnsupported = false
+    const imgNodes = [...composer.querySelectorAll('img')]
+      .filter(img => !img.closest?.('[data-agy-ext-root], [data-agy-powertools-root]'))
+    for (const img of imgNodes) {
+      const w = Number(img.width || 0)
+      const h = Number(img.height || 0)
+      if (w > 0 && w < 24 && h > 0 && h < 24) continue
+      const src = String(img.getAttribute('src') || '').trim()
+      if (!src) continue
+      if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(src)) {
+        const normalizedSrc = src.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,')
+        if (images.length < MAX_ATTACH_IMAGES && normalizedSrc.length <= 5_600_000) images.push(normalizedSrc)
+        else hasUnsupported = true
+      } else if (src.startsWith('blob:')) {
+        const dataUrl = images.length < MAX_ATTACH_IMAGES ? await blobUrlToDataUrl(src) : ''
+        if (dataUrl) images.push(dataUrl.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,'))
+        else hasUnsupported = true
+      } else {
+        hasUnsupported = true
+      }
+    }
+    const chipNodes = [...composer.querySelectorAll('[data-testid*="attachment"], [data-testid*="file-chip"]')]
+      .filter(node => !node.closest?.('[data-agy-ext-root], [data-agy-powertools-root]'))
+    for (const chip of chipNodes) {
+      const insideImg = chip.querySelector?.('img')
+      if (!insideImg) hasUnsupported = true
+    }
+    return { images, hasUnsupported }
+  }
+
+  async function dispatchPrompt(prompt, selected, reasoning, { clearFromComposer = false, composer: explicitComposer = null, images: presetImages = null } = {}) {
+    const composer = explicitComposer || findComposer()
+    const extracted = Array.isArray(presetImages)
+      ? { images: presetImages, hasUnsupported: false }
+      : (clearFromComposer ? await extractComposerAttachments(composer) : { images: [], hasUnsupported: false })
+    const images = extracted.images
+    if ((!prompt && !images.length) || !selected) return
     if (state.pending.size >= 2 || state.creating) return
 
-    const composer = findComposer()
-    const hasAttachment = Boolean(clearFromComposer && composer?.querySelector('img, [data-testid*="attachment"], [data-testid*="file-chip"]'))
+    const hasAttachment = extracted.hasUnsupported
     if (hasAttachment) {
       showLandingStatus(t("注意：供应商直连暂不支持转发图片或文件附件，仅发送文本内容。"), false, { timeoutMs: 4000 })
     }
 
     const landing = !hasConversationView()
-    if (landing && !canCreateConversation()) {
+    if (landing && !canCreateConversation(composer)) {
       showLandingStatus(t("当前页无法自动新建会话，请先点左侧「新建会话」并进入聊天页后再发送。"), true)
       return
     }
     state.creating = true
-    if (landing) {
-      showLandingStatus(t("正在创建新的供应商会话…"), false, { timeoutMs: 0 })
-      try {
-        await createLandingConversation(prompt, selected.ref)
-        state.lastConversationId = conversationId()
-        showLandingStatus(t("已进入新会话，正在请求供应商…"), false, { timeoutMs: 3000 })
-      } catch (error) {
-        state.creating = false
-        showLandingStatus(t("创建会话失败：{0}", error?.message || error), true)
-        return
+    let targetConvId = conversationId()
+    try {
+      if (landing) {
+        showLandingStatus(t("正在创建新的供应商会话…"), false, { timeoutMs: 0 })
+        try {
+          await createLandingConversation(prompt || t("[图片]"), selected.ref)
+          showLandingStatus(t("已进入新会话，正在请求供应商…"), false, { timeoutMs: 3000 })
+        } catch (error) {
+          showLandingStatus(t("创建会话失败：{0}", error?.message || error), true)
+          return
+        }
       }
-    }
-    if (clearFromComposer) {
-      const ed = findEditor()
-      if (ed) clearEditor(ed)
-    }
-    state.creating = false
-
-    const targetConvId = conversationId()
-    if (landing) {
-      const previous = readHistory('agySupplierHistory:/')
-      if (previous.length) writeHistory(previous, historyKeyFor(targetConvId))
-      try {
-        localStorage.removeItem('agySupplierHistory:/')
-        localStorage.removeItem('agySupplierSelection:/')
-        localStorage.setItem(selectionKeyFor(targetConvId), selected.ref)
-      } catch {}
+      if (clearFromComposer) {
+        const ed = findEditor(composer) || findEditor()
+        if (ed) clearEditor(ed)
+      }
+      targetConvId = conversationId()
+      if (landing) {
+        const previous = readHistory('agySupplierHistory:/')
+        if (previous.length) writeHistory(previous, historyKeyFor(targetConvId))
+        try {
+          localStorage.removeItem('agySupplierHistory:/')
+          localStorage.removeItem('agySupplierSelection:/')
+          localStorage.setItem(selectionKeyFor(targetConvId), selected.ref)
+          localStorage.setItem(LAST_SELECTION_KEY, selected.ref)
+        } catch {}
+        state.lastConversationId = targetConvId
+        state.selected = modelByRef(selected.ref) || selected
+        state.reasoning = reasoning
+        applyTrigger()
+        refreshMenu(true)
+      }
+    } finally {
+      state.creating = false
     }
 
     const nativeSnapshot = await nativeDialogMessages()
+    const key = historyKeyFor(targetConvId)
+    const history = readHistory(key)
+    if (!landing && nativeSnapshot.length === 0 && history.length === 0 && !isLandingRoute(targetConvId)) {
+      const title = String(prompt || '').replace(/\s+/g, ' ').trim().slice(0, 60)
+      const svc = nativeService(composer)
+      if (title && typeof svc?.updateConversationAnnotations === 'function') {
+        try { void svc.updateConversationAnnotations([targetConvId], { title }, true) } catch {}
+      }
+    }
     const id = uid()
+    const now = Date.now()
     const turn = {
       id,
       prompt,
+      ...(images.length ? { images } : {}),
       label: selected.label,
       ref: selected.ref,
       effort: reasoning,
       trace: '',
       answer: '',
-      at: Date.now(),
+      at: now,
       nativeCountAtSend: nativeSnapshot.length,
       pending: true,
     }
-    const key = historyKeyFor(targetConvId)
-    const history = readHistory(key)
     history.push(turn)
     writeHistory(history, key)
 
     state.pending.add(id)
     state.requestConversations.set(id, targetConvId)
-    state.liveTurns.set(id, { convId: targetConvId, turn: { ...turn }, lastWrite: Date.now() })
+    state.liveTurns.set(id, { convId: targetConvId, turn: { ...turn }, startedAt: now, thinkStartAt: 0, lastWrite: now })
     touchWatchdog(id, targetConvId)
     renderTurn(turn, { live: true, convId: targetConvId })
+    syncComposerGenerating()
     if (!landing && !hasAttachment) clearLandingStatus()
 
     if (!ensureBindings()) {
@@ -1438,8 +1755,15 @@
       state.requestConversations.delete(id)
       state.liveTurns.delete(id)
       clearRequestTimers(id)
+      syncComposerGenerating()
       updateTurn(id, { pending: false, answer: '', error: '供应商标记桥未连接，请重启 Antigravity 让插件 sidecar 完成注入。' }, targetConvId)
       return
+    }
+    const contextMessages = await collectContext(prompt)
+    if (images.length && !prompt) {
+      contextMessages.push({ role: 'user', content: '', images })
+    } else if (images.length && contextMessages.length) {
+      contextMessages[contextMessages.length - 1] = { ...contextMessages[contextMessages.length - 1], images }
     }
     const payload = {
       type: 'complete',
@@ -1448,7 +1772,8 @@
       ref: selected.ref,
       reasoning,
       toolsMode: state.mixConfig?.chatToolsMode || 'web_readonly',
-      messages: await collectContext(prompt),
+      messages: contextMessages,
+      ...(images.length ? { images } : {}),
       system: 'You are a helpful assistant answering inside the Antigravity chat box through a custom supplier model. Be concise, accurate, and format code in Markdown fenced blocks.',
     }
     try {
@@ -1458,17 +1783,20 @@
       state.requestConversations.delete(id)
       state.liveTurns.delete(id)
       clearRequestTimers(id)
+      syncComposerGenerating()
       updateTurn(id, { pending: false, error: `无法调用供应商桥：${error?.message || error}` }, targetConvId)
     }
   }
 
-  async function submitCustom() {
-    const editor = findEditor()
+  async function submitCustom(composer = null) {
+    const activeComposer = composer || findComposer()
+    const editor = findEditor(activeComposer)
     const selected = state.selected
     if (!editor || !selected) return
     const prompt = (editor.innerText || '').trim()
-    if (!prompt) return
-    await dispatchPrompt(prompt, selected, state.reasoning, { clearFromComposer: true })
+    const hasImg = Boolean(activeComposer?.querySelector?.('img:not([data-agy-ext-root] img)'))
+    if (!prompt && !hasImg) return
+    await dispatchPrompt(prompt, selected, state.reasoning, { clearFromComposer: true, composer: activeComposer })
   }
 
   async function copyTextWithFallback(text) {
@@ -1526,6 +1854,9 @@
         live = { convId: targetConvId, turn: { ...stored }, lastWrite: 0 }
         state.liveTurns.set(requestId, live)
       }
+      if (live.thinkStartAt && !live.turn.thinkMs) {
+        live.turn.thinkMs = Math.max(1, Date.now() - live.thinkStartAt)
+      }
       live.turn.answer = `${live.turn.answer || ''}${text || ''}`
       touchWatchdog(requestId, targetConvId)
       if (Date.now() - live.lastWrite >= 400) flushLiveTurn(requestId)
@@ -1552,6 +1883,7 @@
         live = { convId: targetConvId, turn: { ...stored }, lastWrite: 0 }
         state.liveTurns.set(requestId, live)
       }
+      if (!live.thinkStartAt) live.thinkStartAt = Date.now()
       live.turn.trace = `${live.turn.trace || ''}${text}`
       touchWatchdog(requestId, targetConvId)
       if (Date.now() - live.lastWrite >= 400) flushLiveTurn(requestId)
@@ -1658,11 +1990,15 @@
       state.pending.delete(requestId)
       state.requestConversations.delete(requestId)
       clearRequestTimers(requestId)
-      const patch = { answer: text || '', pending: false, error: null, stopped: false }
+      const now = Date.now()
+      const patch = { answer: text || '', pending: false, error: null, stopped: false, durationMs: Math.max(0, now - (live?.startedAt || live?.turn?.at || now)) }
       if (trace) patch.trace = trace
       else if (live?.turn?.trace) patch.trace = live.turn.trace
+      if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
+      else if (live?.thinkStartAt) patch.thinkMs = Math.max(1, now - live.thinkStartAt)
       updateTurn(requestId, patch, targetConvId)
       state.liveTurns.delete(requestId)
+      syncComposerGenerating()
       return true
     },
     stopped(requestId, convId) {
@@ -1671,11 +2007,15 @@
       state.pending.delete(requestId)
       state.requestConversations.delete(requestId)
       clearRequestTimers(requestId)
-      const patch = { pending: false, error: null, stopped: true }
+      const now = Date.now()
+      const patch = { pending: false, error: null, stopped: true, durationMs: Math.max(0, now - (live?.startedAt || live?.turn?.at || now)) }
       if (live?.turn?.answer) patch.answer = live.turn.answer
       if (live?.turn?.trace) patch.trace = live.turn.trace
+      if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
+      else if (live?.thinkStartAt) patch.thinkMs = Math.max(1, now - live.thinkStartAt)
       updateTurn(requestId, patch, targetConvId)
       state.liveTurns.delete(requestId)
+      syncComposerGenerating()
       return true
     },
     error(requestId, message, convId) {
@@ -1684,11 +2024,14 @@
       state.pending.delete(requestId)
       state.requestConversations.delete(requestId)
       clearRequestTimers(requestId)
-      const patch = { pending: false, error: String(message || "供应商调用失败"), stopped: false }
+      const now = Date.now()
+      const patch = { pending: false, error: String(message || "供应商调用失败"), stopped: false, durationMs: Math.max(0, now - (live?.startedAt || live?.turn?.at || now)) }
       if (live?.turn?.answer) patch.answer = live.turn.answer
       if (live?.turn?.trace) patch.trace = live.turn.trace
+      if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
       updateTurn(requestId, patch, targetConvId)
       state.liveTurns.delete(requestId)
+      syncComposerGenerating()
       return true
     },
     setMixConfig(cfg) {
@@ -1723,7 +2066,10 @@
       document.querySelectorAll('[data-agy-supplier-hide-empty]').forEach(el => {
         el.removeAttribute('data-agy-supplier-hide-empty')
       })
-      document.querySelectorAll('[data-agy-supplier-menu],[data-agy-supplier-thread],[data-agy-supplier-turn],[data-agy-supplier-status],#agy-supplier-style').forEach(el => el.remove())
+      document.querySelectorAll('[data-agy-supplier-generating]').forEach(el => {
+        el.removeAttribute('data-agy-supplier-generating')
+      })
+      document.querySelectorAll('[data-agy-supplier-menu],[data-agy-supplier-thread],[data-agy-supplier-turn],[data-agy-supplier-status],[data-agy-supplier-composer-stop],#agy-supplier-style').forEach(el => el.remove())
       delete globalThis.__agySupplier
       delete globalThis.__agySupplierHost
     },
@@ -1786,14 +2132,33 @@
       clearSupplierSelection()
       return
     }
+    if (
+      event.key === 'Escape'
+      && !event.defaultPrevented
+      && !event.isComposing
+      && event.keyCode !== 229
+      && !isOpenListbox()
+      && !isInlineMessageEdit(event.target)
+      && !document.querySelector('[data-testid="model-selector-panel"], [role="dialog"], [role="menu"], [aria-modal="true"]')
+    ) {
+      const tag = String(event.target?.tagName || '').toUpperCase()
+      const inOtherInput = (tag === 'INPUT' || tag === 'TEXTAREA') && !findComposer(event.target)?.contains(event.target)
+      const activeId = inOtherInput ? '' : activePendingForConversation()
+      if (activeId) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        stopRequest(activeId)
+        return
+      }
+    }
     if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.isComposing || event.keyCode === 229 || event.key === 'Process') return
     if (isOpenListbox() || isInlineMessageEdit(event.target)) return
     if (isSendWithModEnterEnabled() && !(event.ctrlKey || event.metaKey)) return
-    if (!state.selected || !findComposer()?.contains(event.target)) return
-    if (!hasConversationView() && !canCreateConversation()) return
+    const composer = findComposer(event.target)
+    if (!state.selected || !composer?.contains(event.target)) return
     event.preventDefault()
     event.stopImmediatePropagation()
-    void submitCustom()
+    void submitCustom(composer)
   }
 
   function onClick(event) {
@@ -1804,22 +2169,28 @@
       clearLandingStatus()
       return
     }
+    const composerStop = event.target.closest?.('[data-agy-supplier-composer-stop]')
+    if (composerStop) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      stopRequest(composerStop.getAttribute('data-agy-supplier-composer-stop'), composerStop)
+      return
+    }
     const stop = event.target.closest?.('[data-agy-supplier-stop]')
     if (stop) {
       event.preventDefault()
       event.stopImmediatePropagation()
-      const id = stop.getAttribute('data-agy-supplier-stop')
-      const convId = state.requestConversations.get(id) || conversationId()
-      stop.disabled = true
-      stop.textContent = t("正在停止…")
-      try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'abort', requestId: id })) } catch {}
-      if (!state.stopTimers.has(id)) {
-        const timer = setTimeout(() => {
-          state.stopTimers.delete(id)
-          if (state.pending.has(id)) hostApi.stopped(id, convId)
-        }, 2500)
-        timer.unref?.()
-        state.stopTimers.set(id, timer)
+      stopRequest(stop.getAttribute('data-agy-supplier-stop'), stop)
+      return
+    }
+    const copyUser = event.target.closest?.('[data-agy-supplier-copy-user]')
+    if (copyUser) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      const id = copyUser.getAttribute('data-agy-supplier-copy-user')
+      const turn = readHistory().find(item => item.id === id)
+      if (turn?.prompt) {
+        void copyTextWithFallback(turn.prompt).then(ok => flashButtonLabel(copyUser, t("已复制"), t("复制失败"), t("复制"), ok))
       }
       return
     }
@@ -1863,10 +2234,10 @@
       event.stopImmediatePropagation()
       const id = retry.getAttribute('data-agy-supplier-retry')
       const turn = readHistory().find(item => item.id === id)
-      if (turn?.prompt) {
+      if (turn && (turn.prompt || turn.images?.length)) {
         const model = modelByRef(turn.ref) || state.selected || { ref: turn.ref, label: turn.label }
         const effort = turn.effort ?? state.reasoning ?? ''
-        void dispatchPrompt(turn.prompt, model, effort, { clearFromComposer: false })
+        void dispatchPrompt(turn.prompt || '', model, effort, { clearFromComposer: false, images: turn.images || [] })
       }
       return
     }
@@ -1916,13 +2287,16 @@
     }
     if (!state.selected) return
     const button = event.target.closest?.('button')
-    if (!button || !findComposer()?.contains(button)) return
-    const label = `${button.getAttribute('aria-label') || ''} ${button.title || ''} ${button.getAttribute('data-testid') || ''}`
-    if (/send|submit|发送/i.test(label) && !/record|voice|attach|upload|stop|cancel/i.test(label)) {
-      if (!hasConversationView() && !canCreateConversation()) return
+    const composer = findComposer(button || event.target)
+    if (!button || !composer?.contains(button)) return
+    const testId = button.getAttribute('data-testid') || ''
+    if (button.hasAttribute('data-agy-supplier-composer-stop') || /cancel|stop|voice|record|attach/i.test(testId)) return
+    const isExplicitSend = testId === 'send-button' || button.getAttribute('type') === 'submit'
+    const label = `${button.getAttribute('aria-label') || ''} ${button.getAttribute('data-agy-original-aria-label') || ''} ${button.title || ''} ${testId}`
+    if (isExplicitSend || (/send|submit|发送|傳送|gửi|送信|전송/i.test(label) && !/record|voice|mic|dictate|attach|upload|stop|cancel|feedback|queue|schedule|retry|停止|取消|中止|중지|dừng/i.test(label))) {
       event.preventDefault()
       event.stopImmediatePropagation()
-      void submitCustom()
+      void submitCustom(composer)
     }
   }
 
@@ -1938,6 +2312,7 @@
     refreshMenu(false)
     syncNativeModelMarks()
     syncTurns()
+    syncComposerGenerating()
   }
 
   document.addEventListener('keydown', onKeyDown, true)

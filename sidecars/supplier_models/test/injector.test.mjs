@@ -83,7 +83,29 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
       req.on('data', c => { body += c })
       req.on('end', () => {
         const parsed = JSON.parse(body || '{}')
-        const text = parsed.messages?.find(m => m.role === 'user')?.content || ''
+        const firstUser = parsed.messages?.find(m => m.role === 'user')
+        const text = typeof firstUser?.content === 'string'
+          ? firstUser.content
+          : (Array.isArray(firstUser?.content) ? firstUser.content.find(p => p.type === 'text')?.text || '' : '')
+        if (text === 'vision-ok') {
+          const hasImg = Array.isArray(firstUser?.content) && firstUser.content.some(p => p.type === 'image_url')
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.write(`data: {"choices":[{"delta":{"content":"vision:${hasImg}"}}]}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        if (text === 'vision-fallback') {
+          const hasImg = Array.isArray(firstUser?.content) && firstUser.content.some(p => p.type === 'image_url')
+          if (hasImg) {
+            res.writeHead(400, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: { message: 'This model does not support image_url vision input' } }))
+            return
+          }
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.write('data: {"choices":[{"delta":{"content":"vision-text-fallback-ok"}}]}\n\n')
+          res.end('data: [DONE]\n\n')
+          return
+        }
         if (text === 'tools-chat') {
           res.writeHead(200, { 'content-type': 'text/event-stream' })
           if (!parsed.messages.some(m => m.role === 'tool')) {
@@ -494,5 +516,44 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     assert.match(msgs[1].content, /tool output truncated/)
     assert.equal(msgs[1].content.length, 400)
     assert.equal(msgs.at(-1).content, 'FILE_7_CONTENT_' + 'x'.repeat(2000))
+  })
+
+  it('forwards image attachments and falls back cleanly to text-only if gateway rejects vision', async () => {
+    const png = 'data:image/png;base64,iVBORw0KGgo='
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete', requestId: 'r_vision_ok', conversationId: 'convVis',
+          ref: 'p1::m1', toolsMode: 'web_readonly',
+          messages: [{ role: 'user', content: 'vision-ok', images: [png] }],
+        }),
+      },
+    })
+    for (let i = 0; i < 100 && !evalLog.some(x => x.kind === 'complete' && x.expr.includes('"r_vision_ok"')); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    const okEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r_vision_ok"'))
+    assert.ok(okEv && okEv.expr.includes('vision:true'))
+
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete', requestId: 'r_vision_fb', conversationId: 'convVis',
+          ref: 'p1::m1', toolsMode: 'web_readonly',
+          messages: [{ role: 'user', content: 'vision-fallback', images: [png] }],
+        }),
+      },
+    })
+    for (let i = 0; i < 100 && !evalLog.some(x => x.kind === 'complete' && x.expr.includes('"r_vision_fb"')); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    const fbEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r_vision_fb"'))
+    assert.ok(fbEv && fbEv.expr.includes('vision-text-fallback-ok'))
   })
 })
