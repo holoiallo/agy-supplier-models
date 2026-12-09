@@ -69,6 +69,11 @@ git clone https://github.com/holoiallo/agy-supplier-models.git "$HOME/.gemini/co
 - `~/.gemini/antigravity/plugin_data/agy-powertools/ai-providers.json`
 - `~/.gemini/antigravity/plugin_data/agy-supplier-models/config.json`
 
+可在 `config.json` 中通过可选字段屏蔽共享配置中的冗余供应商或单条模型，而无需修改 Powertools 共享文件：
+- `excludeSharedAll`: 设为 `true` 时忽略所有来自 Powertools 的共享供应商；
+- `excludeSharedIds`: 字符串数组，按供应商 `id` 屏蔽指定的共享供应商；
+- `excludeRefs`: 字符串数组（格式 `providerId::model`），隐藏指定的模型条目（若某供应商下所有模型均被排除，则不展示该分组）。
+
 在 `sidecars/supplier_models` 目录执行自动化测试：
 
 ```bash
