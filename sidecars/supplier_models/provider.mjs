@@ -500,9 +500,23 @@ function createThinkSplitter(emitReasoning, emitDelta) {
   }
 }
 
-export async function streamCompletion({ ref, messages, system, reasoning = '', onDelta, onReasoning, onActivity, signal, providers = loadCatalog() }) {
+export async function streamCompletion({
+  ref,
+  messages,
+  system,
+  reasoning = '',
+  onDelta,
+  onReasoning,
+  onActivity,
+  onConnected,
+  onKeepalive,
+  keepaliveTimeoutMs = 420_000,
+  signal,
+  providers = loadCatalog(),
+}) {
   const provider = findModel(ref, providers)
   const { url, headers } = endpointFor(provider)
+  const startedAt = Date.now()
   const res = await fetch(url, {
     method: 'POST',
     headers,
@@ -513,11 +527,14 @@ export async function streamCompletion({ ref, messages, system, reasoning = '', 
     const body = await res.text().catch(() => '')
     throw new Error(`HTTP ${res.status}: ${body.slice(0, 500)}`)
   }
+  onConnected?.()
   const contentType = (res.headers.get('content-type') || '').toLowerCase()
   let full = ''
   let reasoningFull = ''
-  const emit = text => { if (text) { full += text; onDelta?.(text, full) } }
-  const emitReasoning = text => { if (text) { reasoningFull += text; onReasoning?.(text, reasoningFull) } }
+  let receivedPayload = false
+  let keepaliveCount = 0
+  const emit = text => { if (text) { receivedPayload = true; full += text; onDelta?.(text, full) } }
+  const emitReasoning = text => { if (text) { receivedPayload = true; reasoningFull += text; onReasoning?.(text, reasoningFull) } }
 
   if (!contentType.includes('text/event-stream')) {
     const data = await res.json()
@@ -569,6 +586,15 @@ export async function streamCompletion({ ref, messages, system, reasoning = '', 
 
   const processLine = line => {
     if (line === '') { flush(); return }
+    if (line.startsWith(':')) {
+      keepaliveCount += 1
+      const elapsedMs = Date.now() - startedAt
+      onKeepalive?.({ count: keepaliveCount, elapsedMs })
+      if (!receivedPayload && keepaliveTimeoutMs > 0 && elapsedMs >= keepaliveTimeoutMs) {
+        throw new Error('上游长时间仅返回保活心跳，未输出有效内容，请重试或降低推理强度。')
+      }
+      return
+    }
     if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''))
   }
 
@@ -860,13 +886,17 @@ export async function streamTurnWithTools({
   onReasoning,
   onToolDelta,
   onActivity,
+  onConnected,
+  onKeepalive,
   signal,
   idleTimeoutMs = 240_000,
+  keepaliveTimeoutMs = 420_000,
   providers = loadCatalog(),
 }) {
   const provider = typeof ref === 'object' && ref?.protocol ? ref : resolveModelRef(ref, providers)
   const { url, headers } = endpointFor(provider)
   const body = turnBodyFor(provider, messages, system, reasoning, tools, true)
+  const startedAt = Date.now()
 
   const idleAc = new AbortController()
   const combinedSignal = signal ? AbortSignal.any([signal, idleAc.signal]) : idleAc.signal
@@ -890,6 +920,7 @@ export async function streamTurnWithTools({
       const errText = await res.text().catch(() => '')
       throw new Error(redactText(`HTTP ${res.status}: ${errText.slice(0, 500)}`, providers))
     }
+    onConnected?.()
     const contentType = (res.headers.get('content-type') || '').toLowerCase()
     if (!contentType.includes('text/event-stream')) {
       const data = await res.json()
@@ -901,8 +932,10 @@ export async function streamTurnWithTools({
 
     let full = ''
     let reasoningFull = ''
-    const emit = text => { if (text) { full += text; onDelta?.(text, full) } }
-    const emitReasoning = text => { if (text) { reasoningFull += text; onReasoning?.(text, reasoningFull) } }
+    let receivedPayload = false
+    let keepaliveCount = 0
+    const emit = text => { if (text) { receivedPayload = true; full += text; onDelta?.(text, full) } }
+    const emitReasoning = text => { if (text) { receivedPayload = true; reasoningFull += text; onReasoning?.(text, reasoningFull) } }
     const splitter = provider.protocol === 'openai' ? createThinkSplitter(emitReasoning, emit) : null
 
     const oaiToolMap = new Map()
@@ -948,7 +981,7 @@ export async function streamTurnWithTools({
           if (typeof tc?.function?.arguments === 'string') cur.args += tc.function.arguments
           else if (tc?.function?.arguments && typeof tc.function.arguments === 'object') cur.args = JSON.stringify(tc.function.arguments)
           oaiToolMap.set(idx, cur)
-          if (cur.name) onToolDelta?.({ index: idx, id: cur.id, name: cur.name, argsChars: cur.args.length })
+          if (cur.name) { receivedPayload = true; onToolDelta?.({ index: idx, id: cur.id, name: cur.name, argsChars: cur.args.length }) }
         }
         return
       }
@@ -964,13 +997,14 @@ export async function streamTurnWithTools({
           const item = { ...payload.item, arguments: payload.item.arguments || '' }
           respItemsById.set(payload.item.id, item)
           if (item.type === 'function_call' && item.name) {
+            receivedPayload = true
             onToolDelta?.({ index: respItemsById.size - 1, id: item.call_id || item.id, name: item.name, argsChars: String(item.arguments || '').length })
           }
         } else if (payload?.type === 'response.function_call_arguments.delta' && payload?.item_id) {
           const cur = respItemsById.get(payload.item_id) || { type: 'function_call', id: payload.item_id, call_id: payload.item_id, name: '', arguments: '' }
           cur.arguments = `${cur.arguments || ''}${payload.delta || ''}`
           respItemsById.set(payload.item_id, cur)
-          if (cur.name) onToolDelta?.({ index: 0, id: cur.call_id || cur.id, name: cur.name, argsChars: cur.arguments.length })
+          if (cur.name) { receivedPayload = true; onToolDelta?.({ index: 0, id: cur.call_id || cur.id, name: cur.name, argsChars: cur.arguments.length }) }
         } else if (payload?.type === 'response.output_item.done' && payload?.item?.id) {
           respItemsById.set(payload.item.id, payload.item)
         } else if (['response.completed', 'response.incomplete'].includes(payload?.type) && Array.isArray(payload?.response?.output)) {
@@ -987,6 +1021,7 @@ export async function streamTurnWithTools({
           const block = { ...payload.content_block, _json: '' }
           anthBlocks.set(idx, block)
           if (block.type === 'tool_use' && block.name) {
+            receivedPayload = true
             onToolDelta?.({ index: idx, id: block.id || '', name: block.name, argsChars: 0 })
           }
         } else if (payload?.type === 'content_block_delta') {
@@ -1003,6 +1038,7 @@ export async function streamTurnWithTools({
           } else if (payload?.delta?.type === 'input_json_delta' && block) {
             block._json = `${block._json || ''}${payload.delta.partial_json || ''}`
             if (block.type === 'tool_use' && block.name) {
+              receivedPayload = true
               onToolDelta?.({ index: idx, id: block.id || '', name: block.name, argsChars: block._json.length })
             }
           }
@@ -1030,6 +1066,15 @@ export async function streamTurnWithTools({
 
     const processLine = line => {
       if (line === '') { flush(); return }
+      if (line.startsWith(':')) {
+        keepaliveCount += 1
+        const elapsedMs = Date.now() - startedAt
+        onKeepalive?.({ count: keepaliveCount, elapsedMs })
+        if (!receivedPayload && keepaliveTimeoutMs > 0 && elapsedMs >= keepaliveTimeoutMs) {
+          throw new Error('上游长时间仅返回保活心跳，未输出有效内容，请重试或降低推理强度。')
+        }
+        return
+      }
       if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''))
     }
 

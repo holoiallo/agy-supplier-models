@@ -1,5 +1,5 @@
 (({ locale, setting, t, diagnostic }) => {
-  const VERSION = '1.7.2'
+  const VERSION = '1.7.3'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
@@ -56,15 +56,28 @@
   const historyKey = () => historyKeyFor(conversationId())
   const reasoningKey = ref => `agySupplierReasoning:${ref}`
   const findComposer = anchor => (
-    anchor?.closest?.('[data-testid="agent-input-box"]')
+    anchor?.closest?.('[data-testid="agent-input-box"], .surface-composer-card')
     || document.querySelector('[data-testid="conversation-view"] [data-testid="agent-input-box"]')
     || document.querySelector('[data-testid="agent-input-box"]')
+    || document.querySelector('[data-testid="conversation-view"] .surface-composer-card')
+    || document.querySelector('.surface-composer-card')
   )
   const findTrigger = anchor => (
     findComposer(anchor)?.querySelector?.('[data-testid="model-selector-trigger"]')
     || document.querySelector('[data-testid="model-selector-trigger"]')
   )
-  const findEditor = anchor => findComposer(anchor)?.querySelector('[contenteditable="true"][data-lexical-editor="true"]')
+  const findEditor = anchor => {
+    const c = findComposer(anchor)
+    return c?.querySelector?.('[contenteditable="true"][data-lexical-editor="true"]')
+      || c?.querySelector?.('[contenteditable="true"]')
+      || c?.querySelector?.('textarea')
+      || null
+  }
+  const readEditorText = editor => {
+    if (!editor) return ''
+    if (String(editor.tagName || '').toUpperCase() === 'TEXTAREA') return String(editor.value || '')
+    return String(editor.innerText || editor.textContent || '')
+  }
   const hasConversationView = () => Boolean(document.querySelector('[data-testid="conversation-view"]'))
   const allModels = () => state.catalog.flatMap(p => (p.models || []).map(m => ({ ...m, providerId: p.id, providerName: p.name })))
   const modelByRef = ref => allModels().find(m => m.ref === ref) || null
@@ -326,6 +339,7 @@
     } catch {}
     applyTrigger()
     refreshMenu(true)
+    syncComposerGenerating()
   }
   function setReasoning(value) {
     const normalized = EFFORTS.some(option => option.value === value) ? value : ''
@@ -342,6 +356,7 @@
     } catch {}
     applyTrigger()
     refreshMenu(true)
+    syncComposerGenerating()
   }
   function clearSupplierSelection() {
     if (!state.selected && state.pendingReasoning === null) return
@@ -355,6 +370,7 @@
     setTimeout(() => {
       applyTrigger()
       refreshMenu(true)
+      syncComposerGenerating()
     }, 0)
   }
   function readHistory(key = historyKey()) {
@@ -397,6 +413,7 @@
     try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'setMixConfig', ...next })) } catch {}
     applyTrigger()
     refreshMenu(true)
+    syncComposerGenerating()
   }
   function setChatToolsMode(mode) {
     if (!CHAT_TOOLS.some(t => t.value === mode)) return
@@ -425,12 +442,13 @@
       .agy-supplier-chevron{display:inline-block;width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(45deg) translateY(-1.5px);opacity:.65;flex:none;margin-left:1px}
       [data-agy-supplier-menu]{border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));margin-top:4px;padding:6px 4px 8px;display:flex;flex-direction:column;gap:2px;min-height:0}
       [data-agy-supplier-menu][data-agy-supplier-scroll="self"]{overflow-y:auto;max-height:min(44vh,340px);overscroll-behavior:contain;flex:0 1 auto}
-      [data-agy-supplier-generating="true"] [data-testid="send-button"],[data-agy-supplier-generating="true"] button[aria-label="Send message"],[data-agy-supplier-generating="true"] button[aria-label="发送消息"],[data-agy-supplier-generating="true"] button[aria-label="傳送訊息"],[data-agy-supplier-generating="true"] button[data-agy-original-aria-label="Send message"]{display:none!important}
-      .agy-supplier-composer-stop{appearance:none;width:28px;height:28px;border-radius:999px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 20%,transparent));background:var(--foreground,#18181b);color:var(--background,#fff);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none;transition:opacity .15s ease,transform .12s ease}
-      .agy-supplier-composer-stop:hover{opacity:.88}
-      .agy-supplier-composer-stop:active{transform:scale(.95)}
-      .agy-supplier-composer-stop[disabled]{opacity:.5;cursor:default}
+      [data-agy-supplier-generating="true"] [data-testid="send-button"],[data-agy-supplier-generating="true"] button[aria-label="Send message"],[data-agy-supplier-generating="true"] button[aria-label="发送消息"],[data-agy-supplier-generating="true"] button[aria-label="傳送訊息"],[data-agy-supplier-generating="true"] button[data-agy-original-aria-label="Send message"],[data-agy-supplier-override-send="true"] [data-testid="send-button"],[data-agy-supplier-override-send="true"] button[aria-label="Send message"],[data-agy-supplier-override-send="true"] button[aria-label="发送消息"],[data-agy-supplier-override-send="true"] button[aria-label="傳送訊息"],[data-agy-supplier-override-send="true"] button[data-agy-original-aria-label="Send message"]{display:none!important}
+      .agy-supplier-composer-stop,.agy-supplier-composer-send{appearance:none;width:28px;height:28px;border-radius:999px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 20%,transparent));background:var(--foreground,#18181b);color:var(--background,#fff);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none;transition:opacity .15s ease,transform .12s ease}
+      .agy-supplier-composer-stop:hover,.agy-supplier-composer-send:hover{opacity:.88}
+      .agy-supplier-composer-stop:active,.agy-supplier-composer-send:active{transform:scale(.95)}
+      .agy-supplier-composer-stop[disabled],.agy-supplier-composer-send[disabled]{opacity:.5;cursor:default}
       .agy-supplier-composer-stop span{display:block;width:9px;height:9px;border-radius:2px;background:currentColor}
+      .agy-supplier-composer-send span{display:block;font-size:15px;line-height:1;font-weight:600}
       .agy-supplier-user{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
       .agy-supplier-user-images{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;margin-bottom:4px}
       .agy-supplier-user-images img{max-width:160px;max-height:120px;border-radius:8px;border:1px solid var(--border,rgba(128,128,128,.22));object-fit:cover}
@@ -1295,7 +1313,7 @@
     const explicit = composer.querySelector('[data-testid="send-button"]')
     if (explicit) return explicit
     for (const btn of composer.querySelectorAll('button')) {
-      if (btn.hasAttribute('data-agy-supplier-composer-stop')) continue
+      if (btn.hasAttribute('data-agy-supplier-composer-stop') || btn.hasAttribute('data-agy-supplier-send')) continue
       const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('data-agy-original-aria-label') || ''} ${btn.title || ''} ${btn.getAttribute('data-testid') || ''}`
       if (/send|submit|发送|傳送|gửi|送信|전송/i.test(label) && !/record|voice|attach|upload|stop|cancel|停止|取消/i.test(label)) {
         return btn
@@ -1304,38 +1322,77 @@
     return null
   }
 
+  function hasComposerInput(composer) {
+    const ed = findEditor(composer)
+    if (readEditorText(ed).trim()) return true
+    try { if ((nativeInputBox(composer)?.getMediaAttachments?.()?.length || 0) > 0) return true } catch {}
+    return Boolean(composer?.querySelector?.('img:not([data-agy-ext-root] img)'))
+  }
+
   function syncComposerGenerating() {
     const activeId = activePendingForConversation()
-    const composers = [...document.querySelectorAll('[data-testid="agent-input-box"]')]
+    const composers = [...document.querySelectorAll('[data-testid="agent-input-box"], .surface-composer-card')]
+      .filter((el, idx, arr) => !arr.some((other, j) => j !== idx && other.contains?.(el)))
     const primary = findComposer()
     for (const composer of composers) {
       const existingStop = composer.querySelector('[data-agy-supplier-composer-stop]')
-      if (!activeId || (primary && composer !== primary)) {
-        composer.removeAttribute('data-agy-supplier-generating')
-        existingStop?.remove()
+      const existingSend = composer.querySelector('[data-agy-supplier-send]')
+      const isPrimary = !primary || composer === primary
+      if (activeId && isPrimary) {
+        composer.removeAttribute('data-agy-supplier-override-send')
+        existingSend?.remove()
+        composer.setAttribute('data-agy-supplier-generating', 'true')
+        let stopBtn = existingStop
+        if (!stopBtn) {
+          stopBtn = document.createElement('button')
+          stopBtn.type = 'button'
+          stopBtn.className = 'agy-supplier-composer-stop'
+          stopBtn.setAttribute('data-agy-ext-root', 'true')
+          stopBtn.setAttribute('translate', 'no')
+          stopBtn.setAttribute('aria-label', t("停止"))
+          stopBtn.setAttribute('title', t("停止生成 (Esc)"))
+          const sq = document.createElement('span')
+          sq.setAttribute('aria-hidden', 'true')
+          stopBtn.appendChild(sq)
+          const sendBtn = findSendButton(composer)
+          if (sendBtn?.parentElement) {
+            sendBtn.parentElement.insertBefore(stopBtn, sendBtn.nextSibling || null)
+          } else {
+            composer.appendChild(stopBtn)
+          }
+        }
+        stopBtn.setAttribute('data-agy-supplier-composer-stop', activeId)
         continue
       }
-      composer.setAttribute('data-agy-supplier-generating', 'true')
-      let stopBtn = existingStop
-      if (!stopBtn) {
-        stopBtn = document.createElement('button')
-        stopBtn.type = 'button'
-        stopBtn.className = 'agy-supplier-composer-stop'
-        stopBtn.setAttribute('data-agy-ext-root', 'true')
-        stopBtn.setAttribute('translate', 'no')
-        stopBtn.setAttribute('aria-label', t("停止"))
-        stopBtn.setAttribute('title', t("停止生成 (Esc)"))
-        const sq = document.createElement('span')
-        sq.setAttribute('aria-hidden', 'true')
-        stopBtn.appendChild(sq)
-        const sendBtn = findSendButton(composer)
-        if (sendBtn?.parentElement) {
-          sendBtn.parentElement.insertBefore(stopBtn, sendBtn.nextSibling || null)
-        } else {
-          composer.appendChild(stopBtn)
+      composer.removeAttribute('data-agy-supplier-generating')
+      existingStop?.remove()
+      const nativeSend = findSendButton(composer)
+      const nativeDisabled = Boolean(nativeSend && (nativeSend.disabled || nativeSend.getAttribute('aria-disabled') === 'true'))
+      if (state.selected && isPrimary && nativeDisabled && hasComposerInput(composer)) {
+        composer.setAttribute('data-agy-supplier-override-send', 'true')
+        if (!existingSend) {
+          const supSend = document.createElement('button')
+          supSend.type = 'button'
+          supSend.className = 'agy-supplier-composer-send'
+          supSend.setAttribute('data-agy-supplier-send', 'true')
+          supSend.setAttribute('data-agy-ext-root', 'true')
+          supSend.setAttribute('translate', 'no')
+          supSend.setAttribute('aria-label', t("发送消息"))
+          supSend.setAttribute('title', t("发送给外接模型 (Enter)"))
+          const arrow = document.createElement('span')
+          arrow.setAttribute('aria-hidden', 'true')
+          arrow.textContent = '→'
+          supSend.appendChild(arrow)
+          if (nativeSend?.parentElement) {
+            nativeSend.parentElement.insertBefore(supSend, nativeSend.nextSibling || null)
+          } else {
+            composer.appendChild(supSend)
+          }
         }
+      } else {
+        composer.removeAttribute('data-agy-supplier-override-send')
+        existingSend?.remove()
       }
-      stopBtn.setAttribute('data-agy-supplier-composer-stop', activeId)
     }
   }
 
@@ -1454,6 +1511,11 @@
 
   function clearEditor(editor) {
     try {
+      if (String(editor?.tagName || '').toUpperCase() === 'TEXTAREA') {
+        editor.value = ''
+        editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }))
+        return
+      }
       if (clearLexicalEditor(editor)) return
       editor.focus?.()
       if (typeof document.execCommand === 'function') {
@@ -1702,7 +1764,11 @@
       : (clearFromComposer ? await extractComposerAttachments(composer) : { images: [], hasUnsupported: false })
     const images = extracted.images
     if ((!prompt && !images.length) || !selected) return
-    if (state.pending.size >= 2 || state.creating) return
+    if (state.creating) return
+    if (state.pending.size >= 2) {
+      showLandingStatus(t("已有多个进行中的外接请求，请等待完成或先停止其中一个。"), true, { timeoutMs: 4000 })
+      return
+    }
 
     const hasAttachment = extracted.hasUnsupported
     if (hasAttachment) {
@@ -1832,7 +1898,7 @@
     const editor = findEditor(activeComposer)
     const selected = state.selected
     if (!editor || !selected) return
-    const prompt = (editor.innerText || '').trim()
+    const prompt = readEditorText(editor).trim()
     const hasNativeMedia = (() => { try { return (nativeInputBox(activeComposer)?.getMediaAttachments?.()?.length || 0) > 0 } catch { return false } })()
     const hasImg = hasNativeMedia || Boolean(activeComposer?.querySelector?.('img:not([data-agy-ext-root] img)'))
     if (!prompt && !hasImg) return
@@ -2114,6 +2180,7 @@
       for (const id of [...state.stopTimers.keys()]) clearRequestTimers(id)
       for (const observer of state.observers) observer.disconnect()
       document.removeEventListener('keydown', onKeyDown, true)
+      document.removeEventListener('input', onInput, true)
       window.removeEventListener('click', onClick, true)
       window.removeEventListener?.('popstate', onPopState)
       document.querySelectorAll('[data-agy-supplier-active]').forEach(el => {
@@ -2133,7 +2200,10 @@
       document.querySelectorAll('[data-agy-supplier-generating]').forEach(el => {
         el.removeAttribute('data-agy-supplier-generating')
       })
-      document.querySelectorAll('[data-agy-supplier-menu],[data-agy-supplier-thread],[data-agy-supplier-turn],[data-agy-supplier-status],[data-agy-supplier-composer-stop],#agy-supplier-style').forEach(el => el.remove())
+      document.querySelectorAll('[data-agy-supplier-override-send]').forEach(el => {
+        el.removeAttribute('data-agy-supplier-override-send')
+      })
+      document.querySelectorAll('[data-agy-supplier-menu],[data-agy-supplier-thread],[data-agy-supplier-turn],[data-agy-supplier-status],[data-agy-supplier-composer-stop],[data-agy-supplier-send],#agy-supplier-style').forEach(el => el.remove())
       delete globalThis.__agySupplier
       delete globalThis.__agySupplierHost
     },
@@ -2231,6 +2301,13 @@
       event.preventDefault()
       event.stopImmediatePropagation()
       clearLandingStatus()
+      return
+    }
+    const composerSend = event.target.closest?.('[data-agy-supplier-send]')
+    if (composerSend) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      void submitCustom(findComposer(composerSend))
       return
     }
     const composerStop = event.target.closest?.('[data-agy-supplier-composer-stop]')
@@ -2364,6 +2441,11 @@
     }
   }
 
+  function onInput(event) {
+    if (!state.selected) return
+    if (findComposer(event.target)?.contains?.(event.target)) syncComposerGenerating()
+  }
+
   function onPopState() {
     syncConversationChange()
   }
@@ -2380,6 +2462,7 @@
   }
 
   document.addEventListener('keydown', onKeyDown, true)
+  document.addEventListener('input', onInput, true)
   window.addEventListener('click', onClick, true)
   window.addEventListener?.('popstate', onPopState)
   let menuScheduled = false

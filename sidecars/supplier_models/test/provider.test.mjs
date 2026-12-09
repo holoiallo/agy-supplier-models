@@ -518,4 +518,44 @@ describe('provider.mjs streaming, reasoning, and error handling', () => {
     assert.equal(progress.length, 2)
     assert.ok(progress[1].argsChars > progress[0].argsChars)
   })
+
+  it('detects SSE : keepalive comments and enforces keepaliveTimeoutMs when upstream sends only keepalives', async () => {
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(': keepalive\n\n')
+      res.write(': keepalive\n\n')
+      res.write('data: {"choices":[{"delta":{"content":"finally"}}]}\n\n')
+      res.end('data: [DONE]\n\n')
+    }
+    let connected = 0
+    const keepalives = []
+    const res = await streamTurnWithTools({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('openai'),
+      onConnected: () => { connected++ },
+      onKeepalive: info => keepalives.push(info),
+    })
+    assert.equal(connected, 1)
+    assert.equal(keepalives.length, 2)
+    assert.equal(res.text, 'finally')
+
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(': keepalive\n\n')
+      setTimeout(() => {
+        res.write(': keepalive\n\n')
+        res.end()
+      }, 30)
+    }
+    await assert.rejects(
+      streamTurnWithTools({
+        ref: 'p1::m1',
+        messages: [{ role: 'user', content: 'hi' }],
+        providers: mkProviders('openai'),
+        keepaliveTimeoutMs: 10,
+      }),
+      /保活心跳/,
+    )
+  })
 })

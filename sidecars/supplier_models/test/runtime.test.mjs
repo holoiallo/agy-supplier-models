@@ -1069,4 +1069,29 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.ok(html.includes('<strong><em>Both</em></strong>'))
     env.cleanup()
   })
+
+  it('injects an enabled supplier Send button when native Send is disabled (e.g. zero native quota) and shows keepalive heartbeat text', async () => {
+    const env = createHarness()
+    const nativeSend = env.composer.appendChild(env.doc.createElement('button'))
+    nativeSend.setAttribute('data-testid', 'send-button')
+    nativeSend.disabled = true
+    env.editor.textContent = 'send while native quota is zero'
+
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    assert.equal(env.composer.getAttribute('data-agy-supplier-override-send'), 'true')
+    const supSend = env.composer.querySelector('[data-agy-supplier-send]')
+    assert.ok(supSend, 'enabled supplier send button must appear when native send button is disabled')
+
+    env.clickEl(supSend)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(env.bridgeCalls.length, 1)
+    assert.equal(env.bridgeCalls[0].messages.at(-1).content, 'send while native quota is zero')
+    assert.equal(env.composer.getAttribute('data-agy-supplier-override-send'), null)
+    assert.equal(env.composer.querySelector('[data-agy-supplier-send]'), null)
+
+    const reqId = env.bridgeCalls[0].requestId
+    env.sandbox.__agySupplierHost.heartbeat(reqId, 'convA', '已连接上游，等待首字（中转站保活中 · 已等待 30s）')
+    assert.match(env.doc.querySelector('.agy-supplier-body').textContent, /中转站保活中 · 已等待 30s/)
+    env.cleanup()
+  })
 })

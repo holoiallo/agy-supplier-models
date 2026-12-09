@@ -320,10 +320,42 @@ export function createSupplierInjector({
 
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(new Error('供应商调用超时（20 分钟）')), 1_200_000)
+    const reqLocale = createLocale(payload.locale || preferredLocale)
+    const noticeText = msg => reqLocale.diagnostic(msg)
+    const fmtElapsed = ms => {
+      const sec = Math.max(1, Math.round(Number(ms || 0) / 1000))
+      return sec >= 60 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${sec}s`
+    }
+    let connected = false
+    let keepaliveSeen = false
+    let hasToolStream = false
+    const sendWaitStatus = () => {
+      if (finished || controller.signal.aborted || answer || reasoningFull || hasToolStream) return
+      const elapsed = fmtElapsed(Date.now() - reqState.startedAt)
+      const raw = keepaliveSeen
+        ? `已连接上游，等待首字（中转站保活中 · 已等待 ${elapsed}）`
+        : (connected ? `已连接上游，等待模型输出首字… (${elapsed})` : '')
+      const statusText = raw ? noticeText(raw) : ''
+      void evaluate(entry, `globalThis.__agySupplierHost?.heartbeat?.(${JSON.stringify(id)}, ${JSON.stringify(convId)}, ${JSON.stringify(statusText)}) ? 1 : 0`).catch(() => {})
+    }
+    const onConnected = () => {
+      if (connected) return
+      connected = true
+      sendWaitStatus()
+    }
+    const onKeepalive = () => {
+      connected = true
+      keepaliveSeen = true
+      sendWaitStatus()
+    }
     const heartbeatTimer = setInterval(() => {
       if (finished || controller.signal.aborted) return
-      void evaluate(entry, `globalThis.__agySupplierHost?.heartbeat?.(${JSON.stringify(id)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
-    }, 15_000)
+      if (!answer && !reasoningFull && !hasToolStream && (connected || Date.now() - reqState.startedAt >= 12_000)) {
+        sendWaitStatus()
+      } else {
+        void evaluate(entry, `globalThis.__agySupplierHost?.heartbeat?.(${JSON.stringify(id)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
+      }
+    }, 10_000)
     heartbeatTimer.unref?.()
     entry.aborts.set(id, controller)
     entry.requestMeta.set(id, { convId })
@@ -394,8 +426,6 @@ export function createSupplierInjector({
       const mixCfg = loadMixConfig(mixStore)
       const toolsMode = String(payload.toolsMode || mixCfg.chatToolsMode || 'web_readonly')
       const baseSystem = String(payload.system || '').slice(0, 4000)
-      const reqLocale = createLocale(payload.locale || preferredLocale)
-      const noticeText = msg => reqLocale.diagnostic(msg)
 
       if (toolsMode === 'off') {
         try {
@@ -408,6 +438,8 @@ export function createSupplierInjector({
             providers,
             onDelta: pushDelta,
             onReasoning: pushReasoning,
+            onConnected,
+            onKeepalive,
           })
         } catch (err) {
           if (hasImages && !answer && isImagesUnsupportedError(err?.message || err)) {
@@ -421,6 +453,8 @@ export function createSupplierInjector({
               providers,
               onDelta: pushDelta,
               onReasoning: pushReasoning,
+              onConnected,
+              onKeepalive,
             })
           } else {
             throw err
@@ -467,6 +501,7 @@ export function createSupplierInjector({
           }
           const onToolDelta = info => {
             if (finished || controller.signal.aborted || !info?.name || !(info.argsChars > 0)) return
+            hasToolStream = true
             const now = Date.now()
             if (now - lastToolProgressAt < 700) return
             lastToolProgressAt = now
@@ -489,6 +524,8 @@ export function createSupplierInjector({
               onDelta: onTurnDelta,
               onReasoning: pushReasoning,
               onToolDelta,
+              onConnected,
+              onKeepalive,
             })
           } catch (err) {
             if (turn === 1 && !answer && hasImages && !imagesStripped && isImagesUnsupportedError(err?.message || err)) {
