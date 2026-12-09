@@ -16,6 +16,11 @@ description: 通过 supplier_models MCP 工具让 Gemini 原生模型（主代�
      - 委派给 `supplier_agent_run`（默认开放 `web_search` / `web_fetch` 联网工具 + `list_dir` / `find_files` / `search_files` / `read_file`；`mode: "workspace_write"` 开放 `write_file` / `edit_file` / `delete_file`；按需传 `allowCommands: true` 开放 `run_command`）；
      - 若只需纯联网检索/调研，可不传 `cwd` 直接调用 `supplier_agent_run`。
 
+## 优先级预设与自动调度排除
+
+- 当 `mix-settings.json` 配置了 `blindReviewPreferred` 或 `swarmPreferred` 时，并发盲评与蜂群自动派单优先按预设顺序挑选健康未冷却的模型，遇冷却或故障自动顺延。
+- 列入 `excludeFromAutoMix` 的轻量模型仅保留给用户手动点名使用，自动盲评与蜂群调度不得擅自派发。
+
 ## 工具清单
 
 | 工具 | 用途 | 适用场景 |

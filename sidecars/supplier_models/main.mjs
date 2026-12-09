@@ -179,11 +179,22 @@ async function tick() {
     document.getElementById('statusMain').replaceChildren(...mainNodes)
 
     const mix = d.mixConfig || {}
-    document.getElementById('mixBox').replaceChildren(
+    const mixNodes = [
       makeSwitch('blindReviewMix', '多模型并发盲评混合第三方', '主力模型自主择机调用 supplier_parallel', Boolean(mix.blindReviewMix)),
       makeSwitch('swarmMix', '蜂群模式混合启用第三方', '蜂群/多智能体自主混合分工', Boolean(mix.swarmMix)),
       makeToolsRow(mix.chatToolsMode || 'web_readonly'),
-    )
+    ]
+    const shortRef = r => String(r || '').split('::').slice(1).join('::') || String(r || '')
+    if (Array.isArray(mix.blindReviewPreferred) && mix.blindReviewPreferred.length) {
+      mixNodes.push(el('div', 'muted', '盲评优先: ' + mix.blindReviewPreferred.map(shortRef).join(' → ')))
+    }
+    if (Array.isArray(mix.swarmPreferred) && mix.swarmPreferred.length) {
+      mixNodes.push(el('div', 'muted', '蜂群优先: ' + mix.swarmPreferred.map(shortRef).join(' → ')))
+    }
+    if (Array.isArray(mix.excludeFromAutoMix) && mix.excludeFromAutoMix.length) {
+      mixNodes.push(el('div', 'muted', '仅手选: ' + mix.excludeFromAutoMix.map(shortRef).join(', ')))
+    }
+    document.getElementById('mixBox').replaceChildren(...mixNodes)
     renderHealth(d)
     renderSessions(d)
   } catch (e) {
@@ -271,6 +282,9 @@ if (isMain) {
           ...(typeof data?.blindReviewMix === 'boolean' ? { blindReviewMix: data.blindReviewMix } : {}),
           ...(typeof data?.swarmMix === 'boolean' ? { swarmMix: data.swarmMix } : {}),
           ...(data?.chatToolsMode ? { chatToolsMode: String(data.chatToolsMode) } : {}),
+          ...(Array.isArray(data?.blindReviewPreferred) ? { blindReviewPreferred: data.blindReviewPreferred } : {}),
+          ...(Array.isArray(data?.swarmPreferred) ? { swarmPreferred: data.swarmPreferred } : {}),
+          ...(Array.isArray(data?.excludeFromAutoMix) ? { excludeFromAutoMix: data.excludeFromAutoMix } : {}),
         })
         injector.syncMixConfig()
         return { ok: true, mixConfig }

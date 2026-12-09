@@ -66,7 +66,14 @@ async function main() {
   const catalog = loadCatalog()
   const active = Boolean(mix.blindReviewMix || mix.swarmMix)
   const sig = active
-    ? JSON.stringify({ b: mix.blindReviewMix, s: mix.swarmMix, m: catalog.map(p => `${p.id}:${p.models.join(',')}`) })
+    ? JSON.stringify({
+      b: mix.blindReviewMix,
+      s: mix.swarmMix,
+      bp: mix.blindReviewPreferred || [],
+      sp: mix.swarmPreferred || [],
+      ex: mix.excludeFromAutoMix || [],
+      m: catalog.map(p => `${p.id}:${p.models.join(',')}`),
+    })
     : 'off'
 
   const stateFile = hookStatePath()
