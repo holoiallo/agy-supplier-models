@@ -7,6 +7,8 @@ import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import { defaultMixStore, loadMixConfig, saveMixConfig } from './mix_settings.mjs'
 import { loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
 
+import { normalizePreferredLocale, renderSupplierRuntime } from './i18n.mjs'
+
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
 
 export function resolvePortFile({
@@ -40,7 +42,6 @@ export function resolvePortFile({
 }
 
 const defaultPortFile = () => resolvePortFile()
-const RUNTIME = readFileSync(new URL('./runtime.js', import.meta.url), 'utf8')
 const MAX_PROMPT = 200_000
 const MAX_MESSAGES = 50
 const MAX_CHAT_TOOL_TURNS = 10
@@ -173,6 +174,7 @@ function buildChatSystem(baseSystem, executor) {
 
 export function createSupplierInjector({
   getCatalog = loadCatalog,
+  preferredLocale,
   log = console.error,
   flushIntervalMs = 45,
   portFile = defaultPortFile(),
@@ -235,12 +237,16 @@ export function createSupplierInjector({
     mixSignature.set(entry.id, signature)
   }
 
+  const runtime = renderSupplierRuntime(preferredLocale)
+  const expectedSetting = JSON.stringify(normalizePreferredLocale(preferredLocale))
+  const runtimeMarker = `globalThis.__agySupplier?.localeSetting === ${expectedSetting} ? globalThis.__agySupplier.version : null`
+
   async function install(entry) {
     await entry.cdp.send('Runtime.enable', {}).catch(() => {})
     await entry.cdp.send('Runtime.addBinding', { name: '__agySupplierBridge' }).catch(() => {})
-    const marker = await evaluate(entry, 'globalThis.__agySupplier?.version ?? null').catch(() => null)
+    const marker = await evaluate(entry, runtimeMarker).catch(() => null)
     if (marker !== VERSION) {
-      await evaluate(entry, RUNTIME)
+      await evaluate(entry, runtime)
     }
     await pushCatalog(entry, true)
     await pushMixConfig(entry, true)
@@ -600,7 +606,7 @@ export function createSupplierInjector({
           }
           entry.title = target.title || entry.title
           entry.url = target.url || entry.url
-          const marker = await evaluate(entry, 'globalThis.__agySupplier?.version ?? null').catch(() => null)
+          const marker = await evaluate(entry, runtimeMarker).catch(() => null)
           if (marker !== VERSION) {
             entry.injected = false
             catalogSignature.delete(entry.id)

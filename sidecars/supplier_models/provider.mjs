@@ -2,9 +2,9 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
+import { defaultLocalConfigPath } from './i18n.mjs'
 
 const SHARED_STORE = join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools', 'ai-providers.json')
-const LOCAL_STORE = join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'config.json')
 const PROTOCOLS = new Set(['openai', 'openai-responses', 'anthropic', 'gemini'])
 const REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh'])
 const REASONING_BUDGETS = { low: 2048, medium: 8192, high: 16384, xhigh: 24576 }
@@ -49,7 +49,7 @@ function cleanProvider(raw) {
 }
 
 export function loadCatalog({
-  localStore = process.env.AGY_SUPPLIER_LOCAL_STORE || LOCAL_STORE,
+  localStore = defaultLocalConfigPath(),
   sharedStore = process.env.AGY_SUPPLIER_SHARED_STORE || SHARED_STORE,
 } = {}) {
   const shared = readJson(sharedStore)

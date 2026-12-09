@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import { describe, it } from 'node:test'
 import vm from 'node:vm'
 
-const runtimeSrc = fs.readFileSync(new URL('../runtime.js', import.meta.url), 'utf8')
+import { renderSupplierRuntime } from '../i18n.mjs'
 
 class FakeElement {
   constructor(tag, doc) {
@@ -192,7 +191,7 @@ function matchSelector(el, sel, scope) {
   })
 }
 
-function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA' } = {}) {
+function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA', preferredLocale, browserLocale } = {}) {
   const store = new Map(Object.entries(seedLocalStorage))
   let setItemCount = 0
   const localStorage = {
@@ -257,7 +256,7 @@ function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA' } = {})
     KeyboardEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o) } },
     InputEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o) } },
     getComputedStyle: () => ({ overflowY: 'auto' }),
-    navigator: { clipboard: { writeText: () => Promise.resolve() } },
+    navigator: { language: browserLocale, clipboard: { writeText: () => Promise.resolve() } },
     crypto: { randomUUID: () => 'uuid-test-1' },
     setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); timers.push(t); return t },
     clearTimeout,
@@ -289,7 +288,7 @@ function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA' } = {})
   }
   sandbox.globalThis = sandbox
   vm.createContext(sandbox)
-  vm.runInContext(runtimeSrc, sandbox)
+  vm.runInContext(renderSupplierRuntime(preferredLocale), sandbox)
   sandbox.__agySupplier.setCatalog([{
     id: 'p1', name: 'workbuddy', protocol: 'openai',
     models: [{ ref: 'p1::glm-5.3', label: 'workbuddy / glm-5.3', provider: 'workbuddy', model: 'glm-5.3' }],
@@ -317,6 +316,19 @@ function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA' } = {})
 }
 
 describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
+  it('uses the saved locale or browser language in the same picker without changing selection', () => {
+    for (const [options, title] of [
+      [{ preferredLocale: 'zh-CN', browserLocale: 'vi-VN' }, '供应商模型：workbuddy / glm-5.3 · 推理强度：默认'],
+      [{ browserLocale: 'vi-VN' }, 'Mô hình nhà cung cấp: workbuddy / glm-5.3 · Mức suy luận: Mặc định'],
+    ]) {
+      const env = createHarness(options)
+      try {
+        env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+        assert.equal(env.trigger.title, title)
+      } finally { env.cleanup() }
+    }
+  })
+
   it('preserves native trigger and restores original attributes on dispose() and native model switch', async () => {
     const env = createHarness()
     env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))

@@ -1,20 +1,20 @@
-(() => {
+(({ locale, setting, t, diagnostic }) => {
   const VERSION = '1.6.1'
-  if (globalThis.__agySupplier?.version === VERSION) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
+  if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
   const MIX_KEY = 'agySupplierMixConfig'
   const CHAT_TOOLS = [
-    { value: 'off', label: '关闭' },
-    { value: 'web_readonly', label: '联网+只读' },
-    { value: 'full', label: '联网+读写' },
+    { value: 'off', label: t("关闭") },
+    { value: 'web_readonly', label: t("联网+只读") },
+    { value: 'full', label: t("联网+读写") },
   ]
   const EFFORTS = [
-    { value: '', label: '默认', hint: '供应商默认' },
-    { value: 'low', label: '低' },
-    { value: 'medium', label: '中' },
-    { value: 'high', label: '高' },
-    { value: 'xhigh', label: '最高' },
+    { value: '', label: t("默认"), hint: t("供应商默认") },
+    { value: 'low', label: t("低") },
+    { value: 'medium', label: t("中") },
+    { value: 'high', label: t("高") },
+    { value: 'xhigh', label: t("最高") },
   ]
 
   const state = {
@@ -52,7 +52,7 @@
   const hasConversationView = () => Boolean(document.querySelector('[data-testid="conversation-view"]'))
   const allModels = () => state.catalog.flatMap(p => (p.models || []).map(m => ({ ...m, providerId: p.id, providerName: p.name })))
   const modelByRef = ref => allModels().find(m => m.ref === ref) || null
-  const effortLabel = value => EFFORTS.find(option => option.value === (value || ''))?.label || '默认'
+  const effortLabel = value => EFFORTS.find(option => option.value === (value || ''))?.label || t("默认")
   const safeEscape = s => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') ? CSS.escape(String(s)) : String(s).replace(/["\\]/g, '\\$&')
 
   function fiberValue(anchor, predicate) {
@@ -95,7 +95,7 @@
     close.type = 'button'
     close.className = 'agy-supplier-status-close'
     close.setAttribute('data-agy-supplier-close-status', '')
-    close.setAttribute('aria-label', '关闭提示')
+    close.setAttribute('aria-label', t("关闭提示"))
     close.textContent = '×'
     node.append(msg, close)
     if (error) node.setAttribute('data-error', '')
@@ -214,7 +214,7 @@
   async function createLandingConversation(prompt = '', selectionRef = '') {
     const service = nativeService()
     const router = nativeRouter()
-    if (!service?.startCascade || !router?.navigate) throw new Error('当前页面无法自动创建会话')
+    if (!service?.startCascade || !router?.navigate) throw new Error(t("当前页面无法自动创建会话"))
     const id = crypto.randomUUID()
     if (selectionRef) {
       try { localStorage.setItem(selectionKeyFor(id), selectionRef) } catch {}
@@ -238,7 +238,7 @@
       }
       await new Promise(resolve => setTimeout(resolve, 100))
     }
-    throw new Error('会话已创建，但聊天界面未加载')
+    throw new Error(t("会话已创建，但聊天界面未加载"))
   }
 
   function loadSelection(convId = conversationId()) {
@@ -511,8 +511,8 @@
     const labelSpan = label.querySelector('span')
     labelSpan.textContent = ''
     labelSpan.setAttribute('data-agy-label', labelText)
-    trigger.setAttribute('aria-label', `Select model, current: ${selected.label}${state.reasoning ? `, reasoning ${effortLabel(state.reasoning)}` : ''}`)
-    trigger.setAttribute('title', `供应商模型：${selected.label} · 推理强度：${effortLabel(state.reasoning)}`)
+    trigger.setAttribute('aria-label', t("Select model, current: {0}{1}", selected.label, state.reasoning ? t(", reasoning {0}", effortLabel(state.reasoning)) : ''))
+    trigger.setAttribute('title', t("供应商模型：{0} · 推理强度：{1}", selected.label, effortLabel(state.reasoning)))
   }
 
   function syncNativeModelMarks() {
@@ -547,17 +547,17 @@
     const heading = document.createElement('div')
     heading.setAttribute('data-agy-supplier-heading', '')
     const title = document.createElement('span')
-    title.textContent = '供应商模型'
+    title.textContent = t("供应商模型")
     const count = document.createElement('small')
-    count.textContent = `${allModels().length} 个`
+    count.textContent = t("{0} 个", allModels().length)
     heading.append(title, count)
     section.appendChild(heading)
 
     const mixBox = document.createElement('div')
     mixBox.setAttribute('data-agy-supplier-mix-box', '')
     const mixItems = [
-      { key: 'blindReviewMix', title: '多模型并发盲评混合第三方', note: '复杂方案/评审由主力模型自动并发盲评' },
-      { key: 'swarmMix', title: '蜂群模式混合启用第三方', note: '蜂群/多智能体由主力模型自主混合分工' },
+      { key: 'blindReviewMix', title: t("多模型并发盲评混合第三方"), note: t("复杂方案/评审由主力模型自动并发盲评") },
+      { key: 'swarmMix', title: t("蜂群模式混合启用第三方"), note: t("蜂群/多智能体由主力模型自主混合分工") },
     ]
     for (const item of mixItems) {
       const checked = Boolean(state.mixConfig?.[item.key])
@@ -590,7 +590,7 @@
     const toolsRow = document.createElement('div')
     toolsRow.setAttribute('data-agy-supplier-tools-row', '')
     const toolsLabel = document.createElement('span')
-    toolsLabel.textContent = '直连工具'
+    toolsLabel.textContent = t("直连工具")
     const toolsSeg = document.createElement('div')
     toolsSeg.setAttribute('data-agy-supplier-tools-seg', '')
     const curToolsMode = state.mixConfig?.chatToolsMode || 'web_readonly'
@@ -610,11 +610,11 @@
     const effortHead = document.createElement('div')
     effortHead.setAttribute('data-agy-supplier-effort-head', '')
     const effortTitle = document.createElement('span')
-    effortTitle.textContent = '推理强度'
+    effortTitle.textContent = t("推理强度")
     const effortCurrent = document.createElement('em')
     effortCurrent.textContent = state.selected
-      ? `当前：${effortLabel(state.reasoning)}`
-      : (state.pendingReasoning !== null ? `预选：${effortLabel(state.pendingReasoning)}` : '可选好后直接点模型')
+      ? t("当前：{0}", effortLabel(state.reasoning))
+      : (state.pendingReasoning !== null ? t("预选：{0}", effortLabel(state.pendingReasoning)) : t("可选好后直接点模型"))
     effortCurrent.style.fontStyle = 'normal'
     effortHead.append(effortTitle, effortCurrent)
     effortRow.appendChild(effortHead)
@@ -631,7 +631,7 @@
     }
     const note = document.createElement('div')
     note.setAttribute('data-agy-supplier-effort-note', '')
-    note.textContent = '按供应商协议映射；供应商不支持时可能忽略或报错。'
+    note.textContent = t("按供应商协议映射；供应商不支持时可能忽略或报错。")
     effortRow.append(segment, note)
     mixBox.appendChild(effortRow)
     section.appendChild(mixBox)
@@ -639,7 +639,7 @@
     if (!state.catalog.length) {
       const empty = document.createElement('div')
       empty.setAttribute('data-agy-supplier-empty', '')
-      empty.textContent = '未读取到供应商。请先在 Powertools → 高级功能中添加供应商和模型，或编辑 ~/.gemini/antigravity/plugin_data/agy-supplier-models/config.json。'
+      empty.textContent = t("未读取到供应商。请先在 Powertools → 高级功能中添加供应商和模型，或编辑 ~/.gemini/antigravity/plugin_data/agy-supplier-models/config.json。")
       section.appendChild(empty)
       return
     }
@@ -739,7 +739,7 @@
   function renderCodeBlock(codeLines, lang) {
     const cleanLang = String(lang || '').trim()
     const codeText = codeLines.join('\n')
-    return `<div class="agy-supplier-codewrap"><div class="agy-supplier-codehead"><span>${cleanLang ? escapeHtml(cleanLang) : 'code'}</span><button type="button" class="agy-supplier-action" data-agy-supplier-copy-code>复制代码</button></div><pre${cleanLang ? ` data-lang="${escapeHtml(cleanLang)}"` : ''}><code>${escapeHtml(codeText)}</code></pre></div>`
+    return `<div class="agy-supplier-codewrap"><div class="agy-supplier-codehead"><span>${cleanLang ? escapeHtml(cleanLang) : escapeHtml(t("code"))}</span><button type="button" class="agy-supplier-action" data-agy-supplier-copy-code>${escapeHtml(t("复制代码"))}</button></div><pre${cleanLang ? ` data-lang="${escapeHtml(cleanLang)}"` : ''}><code>${escapeHtml(codeText)}</code></pre></div>`
   }
 
   function splitTableCells(line) {
@@ -976,25 +976,25 @@
     const name = document.createElement('span')
     name.textContent = turn.label
     const tag = document.createElement('span')
-    tag.textContent = '· 供应商直连'
+    tag.textContent = t("· 供应商直连")
     const time = document.createElement('span')
-    time.textContent = new Date(turn.at || Date.now()).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+    time.textContent = new Date(turn.at || Date.now()).toLocaleTimeString(locale === 'vi' ? 'vi-VN' : locale, { hour: '2-digit', minute: '2-digit' })
     meta.append(mark, name, tag, time)
     if (turn.effort) {
       const effort = document.createElement('span')
-      effort.textContent = `· 推理：${effortLabel(turn.effort)}`
+      effort.textContent = t("· 推理：{0}", effortLabel(turn.effort))
       meta.appendChild(effort)
       if (!turn.pending && !turn.trace && !turn.error && !turn.stopped) {
         const missing = document.createElement('span')
         missing.className = 'agy-supplier-effort-note'
-        missing.textContent = '· 未返回可见思考流'
+        missing.textContent = t("· 未返回可见思考流")
         meta.appendChild(missing)
       }
     }
     if (turn.stopped) {
       const stopped = document.createElement('span')
       stopped.className = 'agy-supplier-effort-note'
-      stopped.textContent = '· 已停止'
+      stopped.textContent = t("· 已停止")
       meta.appendChild(stopped)
     }
     let details = null
@@ -1004,12 +1004,12 @@
       const summary = document.createElement('summary')
       const sLabel = document.createElement('span')
       sLabel.className = 'agy-supplier-thinking-label'
-      sLabel.textContent = `思考过程 · ${String(turn.trace).length} 字`
+      sLabel.textContent = t("思考过程 · {0} 字", String(turn.trace).length)
       const copyTrace = document.createElement('button')
       copyTrace.type = 'button'
       copyTrace.className = 'agy-supplier-action'
       copyTrace.setAttribute('data-agy-supplier-copy-trace', turn.id)
-      copyTrace.textContent = '复制思考'
+      copyTrace.textContent = t("复制思考")
       summary.append(sLabel, copyTrace)
       const trace = document.createElement('div')
       trace.className = 'trace'
@@ -1024,8 +1024,8 @@
       const running = turn.tools.find(t => t.status === 'running')
       const names = [...new Set(turn.tools.map(t => t.name))].slice(0, 4).join(', ')
       tSum.textContent = running
-        ? `正在调用 ${running.name}… (${turn.tools.length})`
-        : `工具调用 · ${turn.tools.length} 次 (${names})`
+        ? t("正在调用 {0}… ({1})", running.name, turn.tools.length)
+        : t("工具调用 · {0} 次 ({1})", turn.tools.length, names)
       const tList = document.createElement('div')
       tList.className = 'agy-supplier-tools-list'
       for (const item of turn.tools) {
@@ -1036,7 +1036,7 @@
         dot.setAttribute('data-status', item.status || 'running')
         const txt = document.createElement('span')
         const argHint = item.args?.query || item.args?.url || item.args?.path || item.args?.pattern || item.args?.command || ''
-        txt.textContent = `${item.name}${argHint ? `(${String(argHint).slice(0, 50)})` : ''}${item.summary ? ` → ${item.summary}` : ''}`
+        txt.textContent = `${item.name}${argHint ? `(${String(argHint).slice(0, 50)})` : ''}${item.summary ? ` → ${diagnostic(item.summary)}` : ''}`
         row.append(dot, txt)
         tList.appendChild(row)
       }
@@ -1047,15 +1047,15 @@
     const runningTool = Array.isArray(turn.tools) ? turn.tools.find(t => t.status === 'running') : null
     if (turn.error) {
       body.setAttribute('data-error', '')
-      body.textContent = turn.error
+      body.textContent = diagnostic(turn.error)
     } else if (turn.answer) {
       body.innerHTML = renderMarkdown(turn.answer)
     } else if (turn.pending && runningTool) {
-      body.textContent = `正在执行 ${runningTool.name}…`
+      body.textContent = t("正在执行 {0}…", runningTool.name)
     } else if (turn.pending && turn.trace) {
-      body.textContent = '正在思考…'
+      body.textContent = t("正在思考…")
     } else {
-      body.textContent = turn.pending ? '正在连接供应商…' : (turn.stopped ? '已停止生成' : '')
+      body.textContent = turn.pending ? t("正在连接供应商…") : (turn.stopped ? t("已停止生成") : '')
     }
     if (turn.pending && !turn.error) {
       const caret = document.createElement('span')
@@ -1069,7 +1069,7 @@
       stop.type = 'button'
       stop.className = 'agy-supplier-action'
       stop.setAttribute('data-agy-supplier-stop', turn.id)
-      stop.textContent = '停止'
+      stop.textContent = t("停止")
       actions.appendChild(stop)
     } else {
       if (turn.answer) {
@@ -1077,19 +1077,19 @@
         copy.type = 'button'
         copy.className = 'agy-supplier-action'
         copy.setAttribute('data-agy-supplier-copy', turn.id)
-        copy.textContent = '复制'
+        copy.textContent = t("复制")
         actions.appendChild(copy)
       }
       const retry = document.createElement('button')
       retry.type = 'button'
       retry.className = 'agy-supplier-action'
       retry.setAttribute('data-agy-supplier-retry', turn.id)
-      retry.textContent = '重试'
+      retry.textContent = t("重试")
       const del = document.createElement('button')
       del.type = 'button'
       del.className = 'agy-supplier-action'
       del.setAttribute('data-agy-supplier-delete', turn.id)
-      del.textContent = '删除'
+      del.textContent = t("删除")
       actions.append(retry, del)
     }
     assistant.append(meta, ...(details ? [details] : []), ...(toolsEl ? [toolsEl] : []), body, actions)
@@ -1112,7 +1112,7 @@
       if (turn.pending && !state.pending.has(turn.id)) {
         turn.pending = false
         if (!turn.error && !turn.stopped) {
-          turn.error = '连接已中断或页面已刷新，请求未完成'
+          turn.error = "连接已中断或页面已刷新，请求未完成"
         }
         changed = true
       }
@@ -1308,7 +1308,7 @@
     const timer = setTimeout(() => {
       state.watchdogs.delete(requestId)
       if (!state.pending.has(requestId)) return
-      hostApi.error(requestId, '供应商响应长时间无活动，已自动中止', convId)
+      hostApi.error(requestId, "供应商响应长时间无活动，已自动中止", convId)
     }, 190_000)
     timer.unref?.()
     state.watchdogs.set(requestId, timer)
@@ -1369,24 +1369,24 @@
     const composer = findComposer()
     const hasAttachment = Boolean(clearFromComposer && composer?.querySelector('img, [data-testid*="attachment"], [data-testid*="file-chip"]'))
     if (hasAttachment) {
-      showLandingStatus('注意：供应商直连暂不支持转发图片或文件附件，仅发送文本内容。', false, { timeoutMs: 4000 })
+      showLandingStatus(t("注意：供应商直连暂不支持转发图片或文件附件，仅发送文本内容。"), false, { timeoutMs: 4000 })
     }
 
     const landing = !hasConversationView()
     if (landing && !canCreateConversation()) {
-      showLandingStatus('当前页无法自动新建会话，请先点左侧「新建会话」并进入聊天页后再发送。', true)
+      showLandingStatus(t("当前页无法自动新建会话，请先点左侧「新建会话」并进入聊天页后再发送。"), true)
       return
     }
     state.creating = true
     if (landing) {
-      showLandingStatus('正在创建新的供应商会话…', false, { timeoutMs: 0 })
+      showLandingStatus(t("正在创建新的供应商会话…"), false, { timeoutMs: 0 })
       try {
         await createLandingConversation(prompt, selected.ref)
         state.lastConversationId = conversationId()
-        showLandingStatus('已进入新会话，正在请求供应商…', false, { timeoutMs: 3000 })
+        showLandingStatus(t("已进入新会话，正在请求供应商…"), false, { timeoutMs: 3000 })
       } catch (error) {
         state.creating = false
-        showLandingStatus(`创建会话失败：${error?.message || error}`, true)
+        showLandingStatus(t("创建会话失败：{0}", error?.message || error), true)
         return
       }
     }
@@ -1500,6 +1500,8 @@
 
   const hostApi = {
     version: VERSION,
+    locale,
+    localeSetting: setting,
     setCatalog(catalog) {
       state.catalog = Array.isArray(catalog) ? catalog : []
       state.lastConversationId = conversationId()
@@ -1570,18 +1572,18 @@
             copyTrace.type = 'button'
             copyTrace.className = 'agy-supplier-action'
             copyTrace.setAttribute('data-agy-supplier-copy-trace', requestId)
-            copyTrace.textContent = '复制思考'
+            copyTrace.textContent = t("复制思考")
             summary.append(sLabel, copyTrace)
             const trace = document.createElement('div')
             trace.className = 'trace'
             details.append(summary, trace)
             assistant?.insertBefore(details, body)
           }
-          details.querySelector('.agy-supplier-thinking-label').textContent = `思考过程 · ${live.turn.trace.length} 字`
+          details.querySelector('.agy-supplier-thinking-label').textContent = t("思考过程 · {0} 字", live.turn.trace.length)
           const traceEl = details.querySelector('.trace')
           traceEl.textContent = live.turn.trace
           if (body && !live.turn.answer) {
-            body.textContent = '正在思考…'
+            body.textContent = t("正在思考…")
             const caret = document.createElement('span')
             caret.className = 'agy-supplier-caret'
             body.appendChild(caret)
@@ -1624,8 +1626,8 @@
           const running = list.find(t => t.status === 'running')
           const names = [...new Set(list.map(t => t.name))].slice(0, 4).join(', ')
           toolsEl.querySelector('summary').textContent = running
-            ? `正在调用 ${running.name}… (${list.length})`
-            : `工具调用 · ${list.length} 次 (${names})`
+            ? t("正在调用 {0}… ({1})", running.name, list.length)
+            : t("工具调用 · {0} 次 ({1})", list.length, names)
           const tList = toolsEl.querySelector('.agy-supplier-tools-list')
           tList.replaceChildren(...list.map(item => {
             const row = document.createElement('div')
@@ -1635,12 +1637,12 @@
             dot.setAttribute('data-status', item.status || 'running')
             const txt = document.createElement('span')
             const argHint = item.args?.query || item.args?.url || item.args?.path || item.args?.pattern || item.args?.command || ''
-            txt.textContent = `${item.name}${argHint ? `(${String(argHint).slice(0, 50)})` : ''}${item.summary ? ` → ${item.summary}` : ''}`
+            txt.textContent = `${item.name}${argHint ? `(${String(argHint).slice(0, 50)})` : ''}${item.summary ? ` → ${diagnostic(item.summary)}` : ''}`
             row.append(dot, txt)
             return row
           }))
           if (body && !live.turn.answer && running) {
-            body.textContent = `正在执行 ${running.name}…`
+            body.textContent = t("正在执行 {0}…", running.name)
             const caret = document.createElement('span')
             caret.className = 'agy-supplier-caret'
             body.appendChild(caret)
@@ -1682,7 +1684,7 @@
       state.pending.delete(requestId)
       state.requestConversations.delete(requestId)
       clearRequestTimers(requestId)
-      const patch = { pending: false, error: String(message || '供应商调用失败'), stopped: false }
+      const patch = { pending: false, error: String(message || "供应商调用失败"), stopped: false }
       if (live?.turn?.answer) patch.answer = live.turn.answer
       if (live?.turn?.trace) patch.trace = live.turn.trace
       updateTurn(requestId, patch, targetConvId)
@@ -1809,7 +1811,7 @@
       const id = stop.getAttribute('data-agy-supplier-stop')
       const convId = state.requestConversations.get(id) || conversationId()
       stop.disabled = true
-      stop.textContent = '正在停止…'
+      stop.textContent = t("正在停止…")
       try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'abort', requestId: id })) } catch {}
       if (!state.stopTimers.has(id)) {
         const timer = setTimeout(() => {
@@ -1828,7 +1830,7 @@
       const wrap = copyCode.closest('.agy-supplier-codewrap')
       const codeText = wrap?.querySelector('pre code')?.textContent || ''
       if (codeText) {
-        void copyTextWithFallback(codeText).then(ok => flashButtonLabel(copyCode, '已复制', '复制失败', '复制代码', ok))
+        void copyTextWithFallback(codeText).then(ok => flashButtonLabel(copyCode, t("已复制"), t("复制失败"), t("复制代码"), ok))
       }
       return
     }
@@ -1840,7 +1842,7 @@
       const live = state.liveTurns.get(id)?.turn
       const turn = live || readHistory().find(item => item.id === id)
       if (turn?.trace) {
-        void copyTextWithFallback(turn.trace).then(ok => flashButtonLabel(copyTrace, '已复制', '复制失败', '复制思考', ok))
+        void copyTextWithFallback(turn.trace).then(ok => flashButtonLabel(copyTrace, t("已复制"), t("复制失败"), t("复制思考"), ok))
       }
       return
     }
@@ -1851,7 +1853,7 @@
       const id = copy.getAttribute('data-agy-supplier-copy')
       const turn = readHistory().find(item => item.id === id)
       if (turn?.answer) {
-        void copyTextWithFallback(turn.answer).then(ok => flashButtonLabel(copy, '已复制', '复制失败', '复制', ok))
+        void copyTextWithFallback(turn.answer).then(ok => flashButtonLabel(copy, t("已复制"), t("复制失败"), t("复制"), ok))
       }
       return
     }
@@ -1990,4 +1992,4 @@
   reconcileStalePending(state.lastConversationId)
   tick()
   return { ok: true, version: VERSION, models: allModels().length }
-})()
+})

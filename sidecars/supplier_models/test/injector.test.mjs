@@ -192,7 +192,7 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
         const msg = JSON.parse(raw)
         if (msg.method === 'Runtime.evaluate') {
           const expr = msg.params.expression
-          if (expr.includes('__agySupplier?.version')) {
+          if (expr.includes('__agySupplier?.locale')) {
             wsClient.send({ id: msg.id, result: { result: { value: PKG_VERSION } } })
             return
           }
