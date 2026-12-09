@@ -119,13 +119,13 @@ code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-bre
 <header class="topbar"><div class="brand"><span id="connDot" class="dot"></span><h1 id="panelTitle">供应商模型控制台</h1><span id="connBadge" class="conn">…</span></div><span id="ver" class="muted"></span></header>
 <section class="sec"><div id="statusMain" class="kv-list muted">读取状态中…</div></section>
 <section class="sec"><div id="mixBox"></div></section>
-<section class="sec"><div class="head"><h2 id="healthTitle">模型健康与测速</h2><div class="btns"><button id="probeAll" type="button" class="btn">全部测速</button><button id="resetHealth" type="button" class="btn">清除冷却</button></div></div><div id="probeNote" class="muted note-line"></div><div id="healthList"></div></section>
-<section class="sec"><div class="head"><h2 id="sessionTitle">近期子 Agent 会话</h2></div><div id="sessionList" class="muted">暂无会话</div></section>
+<section class="sec"><div class="head"><h2 id="healthTitle">模型状态</h2><div class="btns"><button id="probeAll" type="button" class="btn">全部测速</button><button id="resetHealth" type="button" class="btn">重置状态</button></div></div><div id="probeNote" class="muted note-line"></div><div id="healthList"></div></section>
+<section class="sec"><div class="head"><h2 id="sessionTitle">协作记录</h2></div><div id="sessionList" class="muted">暂无记录</div></section>
 </main><script>
 const { locale, t, diagnostic } = ${localeExpression(preferredLocale)}
 document.documentElement.lang = locale
 document.title = t('供应商模型控制台')
-for (const [selector, label] of Object.entries({"#panelTitle": "供应商模型控制台", "#statusMain": "读取状态中…", "#healthTitle": "模型健康与测速", "#probeAll": "全部测速", "#resetHealth": "清除冷却", "#sessionTitle": "近期子 Agent 会话", "#sessionList": "暂无会话"})) {
+for (const [selector, label] of Object.entries({"#panelTitle": "供应商模型控制台", "#statusMain": "读取状态中…", "#healthTitle": "模型状态", "#probeAll": "全部测速", "#resetHealth": "重置状态", "#sessionTitle": "协作记录", "#sessionList": "暂无记录"})) {
   document.querySelector(selector).textContent = t(label)
 }
 const statusLabel = value => value == null ? '' : t(value)
@@ -187,16 +187,17 @@ function makeSwitch(key, title, note, checked) {
 function makeToolsRow(currentMode) {
   const wrap = el('div', 'tools-seg')
   const left = el('div')
-  left.append(el('div', 'sw-title', t("直连工具能力")), el('div', 'muted', t("聊天框选第三方模型时生效")))
+  left.append(el('div', 'sw-title', t("操作权限")), el('div', 'muted', t("选用外接模型聊天时允许的操作")))
   const seg = el('div', 'seg')
   const modes = [
-    ['off', t("关闭")],
-    ['web_readonly', t("联网+只读")],
-    ['full', t("联网+读写")],
+    ['off', t("仅聊天"), t("纯文字对话，不联网不读文件")],
+    ['web_readonly', t("联网只读"), t("允许联网搜索并读取当前目录文件")],
+    ['full', t("联网读写"), t("允许联网、读写文件并执行命令")],
   ]
-  for (const [val, label] of modes) {
+  for (const [val, label, hint] of modes) {
     const b = el('button', 'seg-btn' + (currentMode === val ? ' active' : ''), label)
     b.type = 'button'
+    b.title = hint
     b.addEventListener('click', async () => {
       b.disabled = true
       try { await postApi('/api/mix', { chatToolsMode: val }); await tick(true) }
@@ -243,12 +244,12 @@ function renderHealth(d) {
       nodes.push(row)
     }
   }
-  box.replaceChildren(...(nodes.length ? nodes : [el('div', 'muted', t("未加载到供应商模型"))]))
+  box.replaceChildren(...(nodes.length ? nodes : [el('div', 'muted', t("暂无外接模型"))]))
 }
 function renderSessions(d) {
   const box = document.getElementById('sessionList')
   const list = d.sessions || []
-  if (!list.length) { box.replaceChildren(el('div', 'muted', t("暂无第三方子 Agent 会话"))); return }
+  if (!list.length) { box.replaceChildren(el('div', 'muted', t("暂无记录"))); return }
   const nodes = list.slice(0, 6).map(s => {
     const dotCls = s.status === 'completed' ? 'ok' : (s.status === 'error' ? 'bad' : 'warn')
     const desc = statusLabel(s.status) + ' · ' + (s.toolCalls || 0) + t("步 · 改") + ((s.filesModified || []).length) + t("文件")
@@ -274,11 +275,11 @@ async function tick(force = false) {
     connBadge.textContent = statusLabel(d.cdpState || 'unknown')
 
     const mainNodes = [
-      makeRow(t("调试端口"), statusLabel(d.cdpState || 'unknown'), ok ? 'ok' : 'bad'),
-      makeRow(t("已注入页面"), d.installedPages ?? 0),
-      makeRow(t("当前工作区"), d.activeWorkspace || t("未打开文件夹（仅联网）"), '', d.activeWorkspace || ''),
+      makeRow(t("连接状态"), statusLabel(d.cdpState || 'unknown'), ok ? 'ok' : 'bad'),
+      makeRow(t("生效窗口"), d.installedPages ?? 0),
+      makeRow(t("工作目录"), d.activeWorkspace || t("未打开目录（仅联网）"), '', d.activeWorkspace || ''),
       makeRow(t("供应商 / 模型"), (d.providers?.length ?? 0) + ' / ' + (d.models ?? 0)),
-      makeRow(t("最近直连调用"), d.lastRequest ? (statusLabel(d.lastRequest.status) + ' · ' + (d.lastRequest.ms || 0) + 'ms' + (d.lastRequest.ref ? ' (' + d.lastRequest.ref + ')' : '')) : t("尚未调用"), d.lastRequest ? (d.lastRequest.status === 'ok' ? 'ok' : 'bad') : '', d.lastRequest?.ref || ''),
+      makeRow(t("最近一次"), d.lastRequest ? (statusLabel(d.lastRequest.status) + ' · ' + (d.lastRequest.ms || 0) + 'ms' + (d.lastRequest.ref ? ' (' + d.lastRequest.ref + ')' : '')) : t("暂无记录"), d.lastRequest ? (d.lastRequest.status === 'ok' ? 'ok' : 'bad') : '', d.lastRequest?.ref || ''),
     ]
     if (d.lastRequest?.error) mainNodes.push(el('div', 'err', t("最近请求错误：") + diagnostic(d.lastRequest.error)))
     if (d.lastError) mainNodes.push(el('div', 'err', diagnostic(d.lastError)))
@@ -286,8 +287,8 @@ async function tick(force = false) {
 
     const mix = d.mixConfig || {}
     const mixNodes = [
-      makeSwitch('blindReviewMix', t("多模型并发盲评混合第三方"), t("主力模型自主择机调用 supplier_parallel"), Boolean(mix.blindReviewMix)),
-      makeSwitch('swarmMix', t("蜂群模式混合启用第三方"), t("蜂群/多智能体自主混合分工"), Boolean(mix.swarmMix)),
+      makeSwitch('blindReviewMix', t("交叉复核"), t("复杂任务自动找其他模型一起把关"), Boolean(mix.blindReviewMix)),
+      makeSwitch('swarmMix', t("蜂群协作"), t("开蜂群时自动让外接模型参与分工"), Boolean(mix.swarmMix)),
       makeToolsRow(mix.chatToolsMode || 'web_readonly'),
     ]
     const shortRef = r => String(r || '').split('::').slice(1).join('::') || String(r || '')
@@ -316,7 +317,7 @@ document.getElementById('probeAll').addEventListener('click', async () => {
   const btn = document.getElementById('probeAll')
   const note = document.getElementById('probeNote')
   btn.disabled = true
-  note.textContent = t("正在并发探测所有可用模型…")
+  note.textContent = t("正在测速…")
   try {
     const res = await postApi('/api/probe', {})
     const okN = (res.results || []).filter(r => r.ok).length
@@ -331,7 +332,7 @@ document.getElementById('probeAll').addEventListener('click', async () => {
 })
 document.getElementById('resetHealth').addEventListener('click', async () => {
   await postApi('/api/health/reset', {})
-  document.getElementById('probeNote').textContent = t("已清除全部冷却与健康缓存")
+  document.getElementById('probeNote').textContent = t("已重置全部模型状态")
   await tick(true)
 })
 if (window.sidecar?.onWorkspaceChange) {

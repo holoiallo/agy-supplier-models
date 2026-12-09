@@ -1,5 +1,5 @@
 (({ locale, setting, t, diagnostic }) => {
-  const VERSION = '1.7.3'
+  const VERSION = '1.7.4'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
@@ -8,12 +8,12 @@
   const MAX_ATTACH_IMAGES = 4
   const MAX_ATTACH_IMAGE_BYTES = 4 * 1024 * 1024
   const CHAT_TOOLS = [
-    { value: 'off', label: t("关闭") },
-    { value: 'web_readonly', label: t("联网+只读") },
-    { value: 'full', label: t("联网+读写") },
+    { value: 'off', label: t("仅聊天"), hint: t("纯文字对话，不联网不读文件") },
+    { value: 'web_readonly', label: t("联网只读"), hint: t("允许联网搜索并读取当前目录文件") },
+    { value: 'full', label: t("联网读写"), hint: t("允许联网、读写文件并执行命令") },
   ]
   const EFFORTS = [
-    { value: '', label: t("默认"), hint: t("供应商默认") },
+    { value: '', label: t("默认"), hint: t("按模型默认设置") },
     { value: 'low', label: t("低") },
     { value: 'medium', label: t("中") },
     { value: 'high', label: t("高") },
@@ -492,7 +492,6 @@
       [data-agy-supplier-effort]{flex:1;appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);border-radius:5px;padding:3px 6px;font-size:11px;line-height:15px;cursor:pointer;text-align:center;transition:color .15s ease,background-color .15s ease}
       [data-agy-supplier-effort]:hover{color:var(--foreground,inherit)}
       [data-agy-supplier-effort][data-active]{background:var(--card,var(--background,#fff));color:var(--foreground,inherit);font-weight:500;box-shadow:0 1px 2px rgba(0,0,0,.08)}
-      [data-agy-supplier-effort-note]{font-size:10.5px;line-height:15px;color:var(--muted-foreground,#71717a);opacity:.85}
       [data-agy-supplier-effort-badge]{font-size:10.5px;line-height:16px;padding:0 5px;border-radius:4px;background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 10%,transparent));color:var(--muted-foreground,#71717a);flex:none}
       [data-agy-supplier-suppress-native-check]{display:none!important}
       [data-agy-supplier-item]{appearance:none;border:0;background:transparent;color:inherit;text-align:left;width:100%;display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:7px;cursor:pointer;font-size:13px;line-height:18px;outline:none;transition:background-color .12s ease}
@@ -625,7 +624,7 @@
       else effortEl.removeAttribute('data-agy-effort')
     }
     trigger.setAttribute('aria-label', t("Select model, current: {0}{1}", selected.label, state.reasoning ? t(", reasoning {0}", effortLabel(state.reasoning)) : ''))
-    trigger.setAttribute('title', t("供应商模型：{0} · 推理强度：{1}", selected.label, effortLabel(state.reasoning)))
+    trigger.setAttribute('title', t("外接模型：{0} · 思考深度：{1}", selected.label, effortLabel(state.reasoning)))
   }
 
   function syncNativeModelMarks() {
@@ -683,7 +682,7 @@
     const heading = document.createElement('div')
     heading.setAttribute('data-agy-supplier-heading', '')
     const title = document.createElement('span')
-    title.textContent = t("供应商模型")
+    title.textContent = t("外接模型")
     const count = document.createElement('small')
     count.textContent = t("{0} 个", allModels().length)
     heading.append(title, count)
@@ -692,8 +691,8 @@
     const mixBox = document.createElement('div')
     mixBox.setAttribute('data-agy-supplier-mix-box', '')
     const mixItems = [
-      { key: 'blindReviewMix', title: t("多模型并发盲评混合第三方"), note: t("复杂方案/评审由主力模型自动并发盲评") },
-      { key: 'swarmMix', title: t("蜂群模式混合启用第三方"), note: t("蜂群/多智能体由主力模型自主混合分工") },
+      { key: 'blindReviewMix', title: t("交叉复核"), note: t("复杂任务自动找其他模型一起把关") },
+      { key: 'swarmMix', title: t("蜂群协作"), note: t("开蜂群时自动让外接模型参与分工") },
     ]
     for (const item of mixItems) {
       const checked = Boolean(state.mixConfig?.[item.key])
@@ -726,7 +725,7 @@
     const toolsRow = document.createElement('div')
     toolsRow.setAttribute('data-agy-supplier-tools-row', '')
     const toolsLabel = document.createElement('span')
-    toolsLabel.textContent = t("直连工具")
+    toolsLabel.textContent = t("操作权限")
     const toolsSeg = document.createElement('div')
     toolsSeg.setAttribute('data-agy-supplier-tools-seg', '')
     const curToolsMode = state.mixConfig?.chatToolsMode || 'web_readonly'
@@ -736,6 +735,7 @@
       tb.setAttribute('data-agy-supplier-chat-tools', opt.value)
       if (curToolsMode === opt.value) tb.setAttribute('data-active', 'true')
       tb.textContent = opt.label
+      if (opt.hint) tb.title = opt.hint
       toolsSeg.appendChild(tb)
     }
     toolsRow.append(toolsLabel, toolsSeg)
@@ -743,16 +743,23 @@
 
     const effortRow = document.createElement('div')
     effortRow.setAttribute('data-agy-supplier-effort-row', '')
+    effortRow.title = t("部分模型不支持调节，会自动按默认处理")
     const effortHead = document.createElement('div')
     effortHead.setAttribute('data-agy-supplier-effort-head', '')
     const effortTitle = document.createElement('span')
-    effortTitle.textContent = t("推理强度")
-    const effortCurrent = document.createElement('em')
-    effortCurrent.textContent = state.selected
-      ? t("当前：{0}", effortLabel(state.reasoning))
-      : (state.pendingReasoning !== null ? t("预选：{0}", effortLabel(state.pendingReasoning)) : t("可选好后直接点模型"))
-    effortCurrent.style.fontStyle = 'normal'
-    effortHead.append(effortTitle, effortCurrent)
+    effortTitle.textContent = t("思考深度")
+    effortHead.appendChild(effortTitle)
+    if (state.selected) {
+      const effortCurrent = document.createElement('em')
+      effortCurrent.textContent = t("当前：{0}", effortLabel(state.reasoning))
+      effortCurrent.style.fontStyle = 'normal'
+      effortHead.appendChild(effortCurrent)
+    } else if (state.pendingReasoning !== null && state.pendingReasoning !== '') {
+      const effortCurrent = document.createElement('em')
+      effortCurrent.textContent = t("预选：{0}", effortLabel(state.pendingReasoning))
+      effortCurrent.style.fontStyle = 'normal'
+      effortHead.appendChild(effortCurrent)
+    }
     effortRow.appendChild(effortHead)
     const segment = document.createElement('div')
     segment.setAttribute('data-agy-supplier-effort-segment', '')
@@ -765,17 +772,14 @@
       if (option.hint) button.title = option.hint
       segment.appendChild(button)
     }
-    const note = document.createElement('div')
-    note.setAttribute('data-agy-supplier-effort-note', '')
-    note.textContent = t("按供应商协议映射；供应商不支持时可能忽略或报错。")
-    effortRow.append(segment, note)
+    effortRow.appendChild(segment)
     mixBox.appendChild(effortRow)
     section.appendChild(mixBox)
 
     if (!state.catalog.length) {
       const empty = document.createElement('div')
       empty.setAttribute('data-agy-supplier-empty', '')
-      empty.textContent = t("未读取到供应商。请先在 Powertools → 高级功能中添加供应商和模型，或编辑 ~/.gemini/antigravity/plugin_data/agy-supplier-models/config.json。")
+      empty.textContent = t("暂无外接模型，请先在 Powertools → 高级功能中添加，或编辑 ~/.gemini/antigravity/plugin_data/agy-supplier-models/config.json。")
       section.appendChild(empty)
       return
     }
@@ -1148,7 +1152,7 @@
     const name = document.createElement('span')
     name.textContent = turn.label
     const tag = document.createElement('span')
-    tag.textContent = t("· 供应商直连")
+    tag.textContent = t("· 外接")
     const time = document.createElement('span')
     time.textContent = new Date(turn.at || Date.now()).toLocaleTimeString(locale === 'vi' ? 'vi-VN' : locale, { hour: '2-digit', minute: '2-digit' })
     meta.append(mark, name, tag, time)
@@ -1160,12 +1164,12 @@
     }
     if (turn.effort) {
       const effort = document.createElement('span')
-      effort.textContent = t("· 推理：{0}", effortLabel(turn.effort))
+      effort.textContent = t("· 思考：{0}", effortLabel(turn.effort))
       meta.appendChild(effort)
       if (!turn.pending && !turn.trace && !turn.error && !turn.stopped) {
         const missing = document.createElement('span')
         missing.className = 'agy-supplier-effort-note'
-        missing.textContent = t("· 未返回可见思考流")
+        missing.textContent = t("· 无思考过程")
         meta.appendChild(missing)
       }
     }
@@ -1235,7 +1239,7 @@
     } else if (turn.pending && turn.trace) {
       body.textContent = t("正在思考…")
     } else {
-      body.textContent = turn.pending ? t("正在连接供应商…") : (turn.stopped ? t("已停止生成") : '')
+      body.textContent = turn.pending ? t("连接中…") : (turn.stopped ? t("已停止") : '')
     }
     if (turn.pending && !turn.error) {
       const caret = document.createElement('span')

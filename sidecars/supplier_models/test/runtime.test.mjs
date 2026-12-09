@@ -318,7 +318,8 @@ function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA', prefer
 describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
   it('uses the saved locale or browser language in the same picker without changing selection', () => {
     for (const [options, title] of [
-      [{ preferredLocale: 'zh-CN', browserLocale: 'vi-VN' }, '供应商模型：workbuddy / glm-5.3 · 推理强度：默认'],
+      [{ preferredLocale: 'zh-CN', browserLocale: 'vi-VN' }, '外接模型：workbuddy / glm-5.3 · 思考深度：默认'],
+      [{ browserLocale: 'en-US' }, 'Supplier model: workbuddy / glm-5.3 · Thinking: Default'],
       [{ browserLocale: 'vi-VN' }, 'Mô hình nhà cung cấp: workbuddy / glm-5.3 · Mức suy luận: Mặc định'],
     ]) {
       const env = createHarness(options)
@@ -329,11 +330,23 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     }
   })
 
+  it('keeps dropdown copy compact with hover tooltips on tool buttons and effort row', () => {
+    const env = createHarness({ preferredLocale: 'zh-CN' })
+    try {
+      const toolBtns = env.panel.querySelectorAll('[data-agy-supplier-chat-tools]')
+      assert.deepEqual(toolBtns.map(b => b.textContent), ['仅聊天', '联网只读', '联网读写'])
+      assert.ok(toolBtns.every(b => typeof b.title === 'string' && b.title.length > 0))
+      const effortRow = env.panel.querySelector('[data-agy-supplier-effort-row]')
+      assert.match(effortRow.title, /不支持调节/)
+      assert.equal(env.panel.querySelector('[data-agy-supplier-effort-note]'), null)
+    } finally { env.cleanup() }
+  })
+
   it('preserves native trigger and restores original attributes on dispose() and native model switch', async () => {
     const env = createHarness()
     env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
     assert.equal(env.trigger.getAttribute('data-agy-supplier-active'), 'true')
-    assert.match(env.trigger.title, /供应商模型/)
+    assert.match(env.trigger.title, /外接模型/)
 
     // Switch back to native model via effort option
     const nativeOpt = env.panel.appendChild(env.doc.createElement('button'))

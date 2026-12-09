@@ -42,9 +42,11 @@ it('preserves exact upstream Simplified Chinese headings and controls as default
   assert.equal(document.title, '供应商模型控制台')
   assert.equal(nodes.get('#panelTitle').textContent, '供应商模型控制台')
   assert.equal(nodes.get('#statusMain').textContent, '读取状态中…')
+  assert.equal(nodes.get('#healthTitle').textContent, '模型状态')
   assert.equal(nodes.get('#probeAll').textContent, '全部测速')
-  assert.equal(nodes.get('#resetHealth').textContent, '清除冷却')
-  assert.equal(nodes.get('#sessionList').textContent, '暂无会话')
+  assert.equal(nodes.get('#resetHealth').textContent, '重置状态')
+  assert.equal(nodes.get('#sessionTitle').textContent, '协作记录')
+  assert.equal(nodes.get('#sessionList').textContent, '暂无记录')
 })
 
 it('renders English UI automatically when browser or config locale is en', () => {
@@ -52,25 +54,29 @@ it('renders English UI automatically when browser or config locale is en', () =>
   assert.equal(document.documentElement.lang, 'en')
   assert.equal(document.title, 'Supplier Models Console')
   assert.equal(nodes.get('#panelTitle').textContent, 'Supplier Models Console')
+  assert.equal(nodes.get('#healthTitle').textContent, 'Model Status')
   assert.equal(nodes.get('#probeAll').textContent, 'Probe All')
-  assert.equal(nodes.get('#resetHealth').textContent, 'Clear Cooldown')
+  assert.equal(nodes.get('#resetHealth').textContent, 'Reset Status')
+  assert.equal(nodes.get('#sessionTitle').textContent, 'Collaboration History')
+  assert.equal(nodes.get('#sessionList').textContent, 'No records yet')
   assert.equal(loadPanel('en', 'zh-CN').nodes.get('#panelTitle').textContent, 'Supplier Models Console')
   assert.equal(loadPanel('zh-CN', 'en-US').nodes.get('#panelTitle').textContent, '供应商模型控制台')
   assert.equal(loadPanel(undefined, 'zh-CN', 'en').document.documentElement.lang, 'en')
 })
 
-it('renders all three direct-tool modes in each locale and marks the selected mode', () => {
+it('renders all three direct-tool modes in each locale with hover hints and marks the selected mode', () => {
   const modes = ['off', 'web_readonly', 'full']
   const cases = [
-    ['zh-CN', ['关闭', '联网+只读', '联网+读写']],
-    ['en', ['Off', 'Web + Read', 'Web + Write']],
-    ['vi', ['Tắt', 'Web + chỉ đọc', 'Web + đọc/ghi']],
+    ['zh-CN', ['仅聊天', '联网只读', '联网读写']],
+    ['en', ['Chat Only', 'Web + Read', 'Web + Write']],
+    ['vi', ['Chỉ chat', 'Web + chỉ đọc', 'Web + đọc/ghi']],
   ]
   for (const [locale, labels] of cases) {
     const { makeToolsRow } = loadPanel(locale)
     for (const [index, mode] of modes.entries()) {
       const buttons = makeToolsRow(mode).children[1].children
       assert.deepEqual(buttons.map(button => button.textContent), labels, locale)
+      assert.ok(buttons.every(button => typeof button.title === 'string' && button.title.length > 0), locale)
       assert.deepEqual(buttons.map(button => button.className), modes.map((_, i) => i === index ? 'seg-btn active' : 'seg-btn'))
     }
   }
