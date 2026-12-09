@@ -109,6 +109,8 @@ it('translates display diagnostics cleanly in en and vi without placeholder typo
   assert.equal(vi.diagnostic('12 条结果 (bing)'), '12 kết quả (bing)')
   assert.equal(en.diagnostic('CDP 页面列表读取失败：HTTP 500'), 'Failed to read CDP page list: HTTP 500')
   assert.equal(vi.diagnostic('CDP 页面列表读取失败：HTTP 500'), 'Không đọc được danh sách trang CDP: HTTP 500')
+  assert.equal(en.diagnostic('已达到本轮工具调用上限（30 轮），可回复「继续」接着执行。'), 'Reached the tool call limit for this turn (30 rounds). Reply "continue" to keep going.')
+  assert.equal(vi.diagnostic('已达到本轮工具调用上限（30 轮），可回复「继续」接着执行。'), 'Đã đạt giới hạn gọi công cụ cho lượt này (30 vòng). Hãy nhắn "tiếp tục" để chạy tiếp.')
   assert.equal(en.diagnostic('Unknown upstream error'), 'Unknown upstream error')
   assert.equal(en.t('思考过程 · {0} · {1} 字', '3.2s', 120), 'Thought for 3.2s · 120 chars')
   assert.equal(vi.t('{0} 个', 5), '5 mô hình')

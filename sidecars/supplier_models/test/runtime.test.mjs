@@ -1107,4 +1107,66 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.match(env.doc.querySelector('.agy-supplier-body').textContent, /中转站保活中 · 已等待 30s/)
     env.cleanup()
   })
+
+  it('replaces the rightmost Voice/Live toolbar button with Stop when Send is unmounted on empty composer (Issue #12) and re-anchors cleanly', async () => {
+    const env = createHarness()
+    const toolbar = env.composer.appendChild(env.doc.createElement('div'))
+    const leftGroup = toolbar.appendChild(env.doc.createElement('div'))
+    const plusBtn = leftGroup.appendChild(env.doc.createElement('button'))
+    plusBtn.textContent = '+'
+    plusBtn.getBoundingClientRect = () => ({ left: 20, right: 48, top: 200, bottom: 228, width: 28, height: 28 })
+    leftGroup.appendChild(env.trigger)
+    env.trigger.getBoundingClientRect = () => ({ left: 60, right: 260, top: 200, bottom: 228, width: 200, height: 28 })
+
+    const rightGroup = toolbar.appendChild(env.doc.createElement('div'))
+    const autoBtn = rightGroup.appendChild(env.doc.createElement('button'))
+    autoBtn.textContent = '自动'
+    autoBtn.getBoundingClientRect = () => ({ left: 820, right: 880, top: 200, bottom: 228, width: 60, height: 28 })
+    const micBtn = rightGroup.appendChild(env.doc.createElement('button'))
+    micBtn.setAttribute('aria-label', 'Microphone')
+    micBtn.appendChild(env.doc.createElement('svg'))
+    micBtn.getBoundingClientRect = () => ({ left: 890, right: 918, top: 200, bottom: 228, width: 28, height: 28 })
+    const liveBtn = rightGroup.appendChild(env.doc.createElement('button'))
+    liveBtn.appendChild(env.doc.createElement('svg'))
+    liveBtn.getBoundingClientRect = () => (
+      liveBtn.hasAttribute('data-agy-supplier-hidden-anchor')
+        ? { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 }
+        : { left: 926, right: 958, top: 198, bottom: 230, width: 32, height: 32 }
+    )
+
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    await env.sendText('trigger stop placement test')
+
+    const stopBtn = env.composer.querySelector('[data-agy-supplier-composer-stop]')
+    assert.ok(stopBtn, 'stop button should be rendered')
+    assert.equal(stopBtn.parentElement, rightGroup, 'stop button must mount inside right toolbar group, NOT bare composer')
+    assert.equal(stopBtn.hasAttribute('data-agy-supplier-floating'), false)
+    assert.equal(stopBtn.style.width, '32px')
+    assert.equal(liveBtn.getAttribute('data-agy-supplier-hidden-anchor'), 'true')
+    assert.equal(micBtn.hasAttribute('data-agy-supplier-hidden-anchor'), false, 'must NOT hide mic button')
+    assert.equal(autoBtn.hasAttribute('data-agy-supplier-hidden-anchor'), false, 'must NOT hide auto button')
+
+    // Re-running sync while liveBtn is hidden (0x0 rect) must NOT oscillate to micBtn
+    env.sandbox.__agySupplier.ping()
+    assert.equal(liveBtn.getAttribute('data-agy-supplier-hidden-anchor'), 'true')
+    assert.equal(micBtn.hasAttribute('data-agy-supplier-hidden-anchor'), false)
+    assert.equal(stopBtn.parentElement, rightGroup)
+
+    // Typing a draft while generating swaps Live -> Send; stopBtn must re-anchor onto Send
+    liveBtn.remove()
+    const sendBtn = rightGroup.appendChild(env.doc.createElement('button'))
+    sendBtn.setAttribute('data-testid', 'send-button')
+    sendBtn.getBoundingClientRect = () => ({ left: 926, right: 956, top: 199, bottom: 229, width: 30, height: 30 })
+    env.editor.textContent = 'draft while generating'
+    env.listeners.doc.find(l => l.type === 'input').fn({ target: env.editor })
+    assert.equal(sendBtn.getAttribute('data-agy-supplier-hidden-anchor'), 'true')
+    assert.equal(stopBtn.parentElement, rightGroup)
+
+    // Complete -> stop removed and hidden anchor restored
+    const reqId = env.bridgeCalls[0].requestId
+    env.sandbox.__agySupplierHost.complete(reqId, 'done', 'convA', '')
+    assert.equal(env.composer.querySelector('[data-agy-supplier-composer-stop]'), null)
+    assert.equal(sendBtn.hasAttribute('data-agy-supplier-hidden-anchor'), false)
+    env.cleanup()
+  })
 })

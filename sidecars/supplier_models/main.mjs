@@ -209,6 +209,30 @@ function makeToolsRow(currentMode) {
   wrap.append(left, seg)
   return wrap
 }
+function makeMaxTurnsRow(currentMax) {
+  const active = Number(currentMax) || 30
+  const wrap = el('div', 'tools-seg')
+  const left = el('div')
+  left.append(el('div', 'sw-title', t("工具轮次上限")), el('div', 'muted', t("单次提问最多连续调用工具的轮数")))
+  const seg = el('div', 'seg')
+  const presets = [15, 30, 60, 100]
+  if (!presets.includes(active)) presets.push(active)
+  presets.sort((a, b) => a - b)
+  for (const n of presets) {
+    const b = el('button', 'seg-btn' + (active === n ? ' active' : ''), String(n))
+    b.type = 'button'
+    b.title = t("{0} 轮", n)
+    b.addEventListener('click', async () => {
+      b.disabled = true
+      try { await postApi('/api/mix', { maxChatToolTurns: n }); await tick(true) }
+      catch (e) { document.getElementById('probeNote').textContent = t("更新失败：") + e.message }
+      finally { b.disabled = false }
+    })
+    seg.appendChild(b)
+  }
+  wrap.append(left, seg)
+  return wrap
+}
 function renderHealth(d) {
   const box = document.getElementById('healthList')
   const health = d.health || {}
@@ -290,6 +314,7 @@ async function tick(force = false) {
       makeSwitch('blindReviewMix', t("交叉复核"), t("复杂任务自动找其他模型一起把关"), Boolean(mix.blindReviewMix)),
       makeSwitch('swarmMix', t("蜂群协作"), t("开蜂群时自动让外接模型参与分工"), Boolean(mix.swarmMix)),
       makeToolsRow(mix.chatToolsMode || 'web_readonly'),
+      makeMaxTurnsRow(mix.maxChatToolTurns || 30),
     ]
     const shortRef = r => String(r || '').split('::').slice(1).join('::') || String(r || '')
     if (Array.isArray(mix.blindReviewPreferred) && mix.blindReviewPreferred.length) {
@@ -396,6 +421,7 @@ if (isMain) {
           ...(typeof data?.blindReviewMix === 'boolean' ? { blindReviewMix: data.blindReviewMix } : {}),
           ...(typeof data?.swarmMix === 'boolean' ? { swarmMix: data.swarmMix } : {}),
           ...(data?.chatToolsMode ? { chatToolsMode: String(data.chatToolsMode) } : {}),
+          ...(data?.maxChatToolTurns !== undefined ? { maxChatToolTurns: data.maxChatToolTurns } : {}),
           ...(Array.isArray(data?.blindReviewPreferred) ? { blindReviewPreferred: data.blindReviewPreferred } : {}),
           ...(Array.isArray(data?.swarmPreferred) ? { swarmPreferred: data.swarmPreferred } : {}),
           ...(Array.isArray(data?.excludeFromAutoMix) ? { excludeFromAutoMix: data.excludeFromAutoMix } : {}),

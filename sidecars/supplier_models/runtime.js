@@ -1,5 +1,5 @@
 (({ locale, setting, t, diagnostic }) => {
-  const VERSION = '1.7.4'
+  const VERSION = '1.7.5'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
@@ -442,12 +442,14 @@
       .agy-supplier-chevron{display:inline-block;width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(45deg) translateY(-1.5px);opacity:.65;flex:none;margin-left:1px}
       [data-agy-supplier-menu]{border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));margin-top:4px;padding:6px 4px 8px;display:flex;flex-direction:column;gap:2px;min-height:0}
       [data-agy-supplier-menu][data-agy-supplier-scroll="self"]{overflow-y:auto;max-height:min(44vh,340px);overscroll-behavior:contain;flex:0 1 auto}
-      [data-agy-supplier-generating="true"] [data-testid="send-button"],[data-agy-supplier-generating="true"] button[aria-label="Send message"],[data-agy-supplier-generating="true"] button[aria-label="发送消息"],[data-agy-supplier-generating="true"] button[aria-label="傳送訊息"],[data-agy-supplier-generating="true"] button[data-agy-original-aria-label="Send message"],[data-agy-supplier-override-send="true"] [data-testid="send-button"],[data-agy-supplier-override-send="true"] button[aria-label="Send message"],[data-agy-supplier-override-send="true"] button[aria-label="发送消息"],[data-agy-supplier-override-send="true"] button[aria-label="傳送訊息"],[data-agy-supplier-override-send="true"] button[data-agy-original-aria-label="Send message"]{display:none!important}
-      .agy-supplier-composer-stop,.agy-supplier-composer-send{appearance:none;width:28px;height:28px;border-radius:999px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 20%,transparent));background:var(--foreground,#18181b);color:var(--background,#fff);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none;transition:opacity .15s ease,transform .12s ease}
+      [data-agy-supplier-generating="true"] [data-testid="send-button"],[data-agy-supplier-generating="true"] button[aria-label="Send message"],[data-agy-supplier-generating="true"] button[aria-label="发送消息"],[data-agy-supplier-generating="true"] button[aria-label="傳送訊息"],[data-agy-supplier-generating="true"] button[data-agy-original-aria-label="Send message"],[data-agy-supplier-override-send="true"] [data-testid="send-button"],[data-agy-supplier-override-send="true"] button[aria-label="Send message"],[data-agy-supplier-override-send="true"] button[aria-label="发送消息"],[data-agy-supplier-override-send="true"] button[aria-label="傳送訊息"],[data-agy-supplier-override-send="true"] button[data-agy-original-aria-label="Send message"],[data-agy-supplier-hidden-anchor="true"]{display:none!important}
+      [data-agy-supplier-has-floating="true"]{position:relative}
+      .agy-supplier-composer-stop[data-agy-supplier-floating="true"],.agy-supplier-composer-send[data-agy-supplier-floating="true"]{position:absolute;right:10px;bottom:10px;z-index:20}
+      .agy-supplier-composer-stop,.agy-supplier-composer-send{appearance:none;width:30px;height:30px;border-radius:999px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 20%,transparent));background:var(--foreground,#18181b);color:var(--background,#fff);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none;transition:opacity .15s ease,transform .12s ease}
       .agy-supplier-composer-stop:hover,.agy-supplier-composer-send:hover{opacity:.88}
       .agy-supplier-composer-stop:active,.agy-supplier-composer-send:active{transform:scale(.95)}
       .agy-supplier-composer-stop[disabled],.agy-supplier-composer-send[disabled]{opacity:.5;cursor:default}
-      .agy-supplier-composer-stop span{display:block;width:9px;height:9px;border-radius:2px;background:currentColor}
+      .agy-supplier-composer-stop span{display:block;width:10px;height:10px;border-radius:2px;background:currentColor}
       .agy-supplier-composer-send span{display:block;font-size:15px;line-height:1;font-weight:600}
       .agy-supplier-user{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
       .agy-supplier-user-images{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;margin-bottom:4px}
@@ -1333,6 +1335,137 @@
     return Boolean(composer?.querySelector?.('img:not([data-agy-ext-root] img)'))
   }
 
+  function clearHiddenAnchors(composer, keep = null) {
+    if (!composer) return
+    composer.querySelectorAll('[data-agy-supplier-hidden-anchor]').forEach(el => {
+      if (el !== keep) el.removeAttribute('data-agy-supplier-hidden-anchor')
+    })
+  }
+
+  function isButtonVisible(btn) {
+    if (!btn || btn.hidden) return false
+    if (btn.style?.display === 'none' || btn.getAttribute?.('aria-hidden') === 'true') return false
+    const style = typeof getComputedStyle === 'function' ? getComputedStyle(btn) : null
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false
+    if (typeof btn.getBoundingClientRect === 'function') {
+      const rect = btn.getBoundingClientRect()
+      if (rect && rect.width === 0 && rect.height === 0) return false
+    }
+    return true
+  }
+
+  function isReplaceableRightSlotButton(btn) {
+    if (!btn) return false
+    const testId = btn.getAttribute('data-testid') || ''
+    const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('data-agy-original-aria-label') || ''} ${btn.title || ''} ${testId}`
+    if (/send|submit|发送|傳送|gửi|送信|전송/i.test(label) && !/attach|upload|stop|cancel|停止|取消/i.test(label)) return true
+    if (/live|voice|talk|audio|dictat|speech|mic|语音|实时|说话|通话|录音|麦克风/i.test(label)) return true
+    const text = (btn.textContent || '').replace(/\s+/g, '').trim()
+    if (!text && btn.querySelector?.('svg')) {
+      if (typeof btn.getBoundingClientRect === 'function') {
+        const r = btn.getBoundingClientRect()
+        if (!r || ((r.width === 0 && r.height === 0) || (r.width <= 48 && r.height <= 48))) return true
+      } else {
+        return true
+      }
+    }
+    return false
+  }
+
+  function findComposerActionAnchor(composer) {
+    if (!composer) return { anchor: null, hideAnchor: false, container: null, size: 0 }
+    const sendBtn = findSendButton(composer)
+    if (sendBtn) {
+      let size = 0
+      if (!sendBtn.hasAttribute('data-agy-supplier-hidden-anchor') && typeof sendBtn.getBoundingClientRect === 'function') {
+        const r = sendBtn.getBoundingClientRect()
+        if (r && r.width >= 24 && r.width <= 38) size = Math.round(r.width)
+      }
+      return { anchor: sendBtn, hideAnchor: true, container: sendBtn.parentElement, size }
+    }
+
+    const prevAnchor = composer.querySelector('[data-agy-supplier-hidden-anchor="true"]')
+    if (prevAnchor && prevAnchor.parentElement && composer.contains(prevAnchor)) {
+      return { anchor: prevAnchor, hideAnchor: true, container: prevAnchor.parentElement, size: 0 }
+    }
+
+    const trigger = composer.querySelector('[data-testid="model-selector-trigger"]')
+    const editor = findEditor(composer)
+    const allBtns = [...composer.querySelectorAll('button')].filter(btn => {
+      if (btn.hasAttribute('data-agy-supplier-composer-stop') || btn.hasAttribute('data-agy-supplier-send')) return false
+      if (btn.closest?.('[data-agy-ext-root], [data-agy-supplier-menu]')) return false
+      if (editor?.contains?.(btn)) return false
+      if (trigger && (btn === trigger || trigger.contains?.(btn) || btn.contains?.(trigger))) return false
+      return isButtonVisible(btn)
+    })
+    if (!allBtns.length) return { anchor: null, hideAnchor: false, container: null, size: 0 }
+
+    const trigRect = typeof trigger?.getBoundingClientRect === 'function' ? trigger.getBoundingClientRect() : null
+    const hasTrigLayout = Boolean(trigRect && trigRect.width > 0 && trigRect.height > 0)
+
+    let candidates = allBtns
+    if (trigger) {
+      const afterTrigger = allBtns.filter(btn => {
+        if (hasTrigLayout && typeof btn.getBoundingClientRect === 'function') {
+          const r = btn.getBoundingClientRect()
+          if (r && r.width > 0 && r.height > 0) {
+            const sameRow = Math.abs((r.top + r.height / 2) - (trigRect.top + trigRect.height / 2)) < 48
+            return sameRow && r.left >= trigRect.right - 4
+          }
+        }
+        if (typeof trigger.compareDocumentPosition === 'function') {
+          return Boolean(trigger.compareDocumentPosition(btn) & 4)
+        }
+        return true
+      })
+      if (afterTrigger.length) candidates = afterTrigger
+    }
+
+    let rightmost = candidates[candidates.length - 1]
+    let bestRight = -Infinity
+    let bestSize = 0
+    for (const btn of candidates) {
+      if (typeof btn.getBoundingClientRect === 'function') {
+        const r = btn.getBoundingClientRect()
+        if (r && r.width > 0 && r.height > 0 && r.right >= bestRight) {
+          bestRight = r.right
+          rightmost = btn
+          bestSize = (r.width >= 24 && r.width <= 38) ? Math.round(r.width) : 0
+        }
+      }
+    }
+
+    const hideAnchor = isReplaceableRightSlotButton(rightmost)
+    return { anchor: rightmost, hideAnchor, container: rightmost.parentElement, size: bestSize }
+  }
+
+  function mountComposerAction(composer, btn, slot) {
+    const { anchor, hideAnchor, container, size } = slot || {}
+    clearHiddenAnchors(composer, hideAnchor ? anchor : null)
+    if (size >= 24 && size <= 38) {
+      btn.style.width = `${size}px`
+      btn.style.height = `${size}px`
+    }
+    if (hideAnchor && anchor) anchor.setAttribute('data-agy-supplier-hidden-anchor', 'true')
+    if (anchor?.parentElement) {
+      btn.removeAttribute('data-agy-supplier-floating')
+      composer.removeAttribute('data-agy-supplier-has-floating')
+      if (btn.parentElement !== anchor.parentElement || btn.previousSibling !== anchor) {
+        anchor.parentElement.insertBefore(btn, anchor.nextSibling || null)
+      }
+      return
+    }
+    if (container && container !== composer) {
+      btn.removeAttribute('data-agy-supplier-floating')
+      composer.removeAttribute('data-agy-supplier-has-floating')
+      if (btn.parentElement !== container) container.appendChild(btn)
+      return
+    }
+    btn.setAttribute('data-agy-supplier-floating', 'true')
+    composer.setAttribute('data-agy-supplier-has-floating', 'true')
+    if (btn.parentElement !== composer) composer.appendChild(btn)
+  }
+
   function syncComposerGenerating() {
     const activeId = activePendingForConversation()
     const composers = [...document.querySelectorAll('[data-testid="agent-input-box"], .surface-composer-card')]
@@ -1358,14 +1491,9 @@
           const sq = document.createElement('span')
           sq.setAttribute('aria-hidden', 'true')
           stopBtn.appendChild(sq)
-          const sendBtn = findSendButton(composer)
-          if (sendBtn?.parentElement) {
-            sendBtn.parentElement.insertBefore(stopBtn, sendBtn.nextSibling || null)
-          } else {
-            composer.appendChild(stopBtn)
-          }
         }
         stopBtn.setAttribute('data-agy-supplier-composer-stop', activeId)
+        mountComposerAction(composer, stopBtn, findComposerActionAnchor(composer))
         continue
       }
       composer.removeAttribute('data-agy-supplier-generating')
@@ -1374,8 +1502,9 @@
       const nativeDisabled = Boolean(nativeSend && (nativeSend.disabled || nativeSend.getAttribute('aria-disabled') === 'true'))
       if (state.selected && isPrimary && nativeDisabled && hasComposerInput(composer)) {
         composer.setAttribute('data-agy-supplier-override-send', 'true')
-        if (!existingSend) {
-          const supSend = document.createElement('button')
+        let supSend = existingSend
+        if (!supSend) {
+          supSend = document.createElement('button')
           supSend.type = 'button'
           supSend.className = 'agy-supplier-composer-send'
           supSend.setAttribute('data-agy-supplier-send', 'true')
@@ -1387,14 +1516,12 @@
           arrow.setAttribute('aria-hidden', 'true')
           arrow.textContent = '→'
           supSend.appendChild(arrow)
-          if (nativeSend?.parentElement) {
-            nativeSend.parentElement.insertBefore(supSend, nativeSend.nextSibling || null)
-          } else {
-            composer.appendChild(supSend)
-          }
         }
+        mountComposerAction(composer, supSend, { anchor: nativeSend, hideAnchor: true, container: nativeSend?.parentElement, size: 0 })
       } else {
         composer.removeAttribute('data-agy-supplier-override-send')
+        composer.removeAttribute('data-agy-supplier-has-floating')
+        clearHiddenAnchors(composer)
         existingSend?.remove()
       }
     }
@@ -2207,6 +2334,12 @@
       document.querySelectorAll('[data-agy-supplier-override-send]').forEach(el => {
         el.removeAttribute('data-agy-supplier-override-send')
       })
+      document.querySelectorAll('[data-agy-supplier-hidden-anchor]').forEach(el => {
+        el.removeAttribute('data-agy-supplier-hidden-anchor')
+      })
+      document.querySelectorAll('[data-agy-supplier-has-floating]').forEach(el => {
+        el.removeAttribute('data-agy-supplier-has-floating')
+      })
       document.querySelectorAll('[data-agy-supplier-menu],[data-agy-supplier-thread],[data-agy-supplier-turn],[data-agy-supplier-status],[data-agy-supplier-composer-stop],[data-agy-supplier-send],#agy-supplier-style').forEach(el => el.remove())
       delete globalThis.__agySupplier
       delete globalThis.__agySupplierHost
@@ -2471,13 +2604,20 @@
   window.addEventListener?.('popstate', onPopState)
   let menuScheduled = false
   let turnsScheduled = false
+  let composerScheduled = false
   const scheduleTurnsSync = () => {
     if (turnsScheduled) return
     turnsScheduled = true
     setTimeout(() => { turnsScheduled = false; syncTurns() }, 40)
   }
+  const scheduleComposerSync = () => {
+    if (composerScheduled) return
+    composerScheduled = true
+    setTimeout(() => { composerScheduled = false; syncComposerGenerating() }, 30)
+  }
   state.observers.push(new MutationObserver(() => {
     syncConversationChange()
+    if (activePendingForConversation() || state.selected) scheduleComposerSync()
     const view = document.querySelector('[data-testid="conversation-view"]')
     if (view) {
       const current = conversationId()

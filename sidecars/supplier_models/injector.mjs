@@ -4,10 +4,10 @@ import { join } from 'node:path'
 import { appendToolRoundToProtocol } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
-import { defaultMixStore, loadMixConfig, saveMixConfig } from './mix_settings.mjs'
+import { defaultMixStore, DEFAULT_MAX_CHAT_TOOL_TURNS, clampChatToolTurns, loadMixConfig, saveMixConfig } from './mix_settings.mjs'
 import { cleanImages, formatProtocolMessages, loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
 
-import { createLocale, normalizePreferredLocale, renderSupplierRuntime } from './i18n.mjs'
+import { createLocale, defaultLocalConfigPath, normalizePreferredLocale, renderSupplierRuntime } from './i18n.mjs'
 
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
 
@@ -44,7 +44,26 @@ export function resolvePortFile({
 const defaultPortFile = () => resolvePortFile()
 const MAX_PROMPT = 200_000
 const MAX_MESSAGES = 50
-const MAX_CHAT_TOOL_TURNS = 10
+
+export function resolveMaxChatToolTurns({
+  payloadMax,
+  mixCfg,
+  localConfigPath = defaultLocalConfigPath(),
+  env = process.env,
+} = {}) {
+  const fromPayload = clampChatToolTurns(payloadMax)
+  if (fromPayload) return fromPayload
+  const fromMix = clampChatToolTurns(mixCfg?.maxChatToolTurns)
+  if (fromMix) return fromMix
+  try {
+    const parsed = JSON.parse(readFileSync(localConfigPath, 'utf8'))
+    const fromConfig = clampChatToolTurns(parsed?.maxChatToolTurns)
+    if (fromConfig) return fromConfig
+  } catch {}
+  const fromEnv = clampChatToolTurns(env?.AGY_SUPPLIER_MAX_CHAT_TOOL_TURNS)
+  if (fromEnv) return fromEnv
+  return DEFAULT_MAX_CHAT_TOOL_TURNS
+}
 
 function targetPage(target) {
   try {
@@ -279,6 +298,7 @@ export function createSupplierInjector({
         ...(typeof payload.blindReviewMix === 'boolean' ? { blindReviewMix: payload.blindReviewMix } : {}),
         ...(typeof payload.swarmMix === 'boolean' ? { swarmMix: payload.swarmMix } : {}),
         ...(payload.chatToolsMode ? { chatToolsMode: String(payload.chatToolsMode) } : {}),
+        ...(payload.maxChatToolTurns !== undefined ? { maxChatToolTurns: payload.maxChatToolTurns } : {}),
       }, mixStore)
       for (const targetEntry of sockets.values()) {
         await pushMixConfig(targetEntry, true).catch(() => {})
@@ -487,7 +507,8 @@ export function createSupplierInjector({
         let continuing = false
 
         let lastToolProgressAt = 0
-        for (let turn = 1; turn <= MAX_CHAT_TOOL_TURNS; turn++) {
+        const maxChatToolTurns = resolveMaxChatToolTurns({ payloadMax: payload.maxToolTurns, mixCfg })
+        for (let turn = 1; turn <= maxChatToolTurns; turn++) {
           if (turn > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages)
           let sepAdded = false
           const separateFromPreviousTurn = answer.length > 0 && !continuing
@@ -555,7 +576,7 @@ export function createSupplierInjector({
           controller.signal.throwIfAborted()
           if (['length', 'max_tokens', 'MAX_TOKENS', 'max_output_tokens'].includes(res.finishReason)) {
             // A truncated call can contain partial arguments; never execute it.
-            if (res.text?.trim() && !res.toolCalls?.length && lengthRetries < 2 && turn < MAX_CHAT_TOOL_TURNS) {
+            if (res.text?.trim() && !res.toolCalls?.length && lengthRetries < 2 && turn < maxChatToolTurns) {
               lengthRetries++
               continuing = true
               retryEmpty = false
@@ -566,7 +587,7 @@ export function createSupplierInjector({
           }
           if (!res.toolCalls?.length) {
             if (res.text?.trim()) { needsAnswer = false; break }
-            if (canRetryEmpty && turn < MAX_CHAT_TOOL_TURNS) {
+            if (canRetryEmpty && turn < maxChatToolTurns) {
               retryEmpty = true
               continuing = !separateFromPreviousTurn && answer.length > 0
               canRetryEmpty = false
@@ -593,7 +614,34 @@ export function createSupplierInjector({
           appendToolRoundToProtocol(provider.protocol, protocolMessages, res, toolResults)
         }
         if (needsAnswer) {
-          const notice = '已达到工具调用轮次上限，请缩小请求范围或继续提问。'
+          controller.signal.throwIfAborted()
+          compactProtocolToolOutputs(provider.protocol, protocolMessages)
+          let wrapSepAdded = false
+          const needWrapSep = answer.length > 0
+          try {
+            await streamTurnWithTools({
+              ref: provider,
+              messages: protocolMessages,
+              system: `${systemPrompt}\n\n[Tool call round limit (${maxChatToolTurns}) reached for this turn. Do NOT call any more tools. Summarize your findings and completed work clearly, and briefly list what remains if the user asks to continue.]`,
+              reasoning: String(payload.reasoning || '').slice(0, 16),
+              tools: executor.definitions,
+              signal: controller.signal,
+              providers,
+              onDelta: d => {
+                if (needWrapSep && !wrapSepAdded && d) {
+                  wrapSepAdded = true
+                  pushDelta('\n\n')
+                }
+                pushDelta(d)
+              },
+              onReasoning: pushReasoning,
+              onConnected,
+              onKeepalive,
+            })
+          } catch (wrapErr) {
+            if (controller.signal.aborted) throw wrapErr
+          }
+          const notice = `已达到本轮工具调用上限（${maxChatToolTurns} 轮），可回复「继续」接着执行。`
           if (!answer.trim()) throw new Error(notice)
           pushDelta(`\n\n> ${noticeText(notice)}`)
         }

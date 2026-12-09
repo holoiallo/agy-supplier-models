@@ -10,6 +10,15 @@ export function defaultMixStore() {
 }
 
 const CHAT_TOOLS_MODES = new Set(['off', 'web_readonly', 'full'])
+export const DEFAULT_MAX_CHAT_TOOL_TURNS = 30
+export const MAX_CHAT_TOOL_TURNS_CEILING = 100
+
+export function clampChatToolTurns(raw) {
+  if (raw === undefined || raw === null || raw === '') return 0
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < 1) return 0
+  return Math.max(1, Math.min(MAX_CHAT_TOOL_TURNS_CEILING, Math.floor(n)))
+}
 
 function cleanRefList(raw) {
   if (!Array.isArray(raw)) return []
@@ -21,11 +30,13 @@ export function normalizeMixConfig(raw) {
   const blindReviewPreferred = cleanRefList(raw?.blindReviewPreferred)
   const swarmPreferred = cleanRefList(raw?.swarmPreferred)
   const excludeFromAutoMix = cleanRefList(raw?.excludeFromAutoMix)
+  const maxChatToolTurns = clampChatToolTurns(raw?.maxChatToolTurns)
   return {
     blindReviewMix: Boolean(raw?.blindReviewMix),
     swarmMix: Boolean(raw?.swarmMix),
     chatToolsMode: CHAT_TOOLS_MODES.has(mode) ? mode : 'web_readonly',
     updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : '',
+    ...(maxChatToolTurns ? { maxChatToolTurns } : {}),
     ...(blindReviewPreferred.length ? { blindReviewPreferred } : {}),
     ...(swarmPreferred.length ? { swarmPreferred } : {}),
     ...(excludeFromAutoMix.length ? { excludeFromAutoMix } : {}),

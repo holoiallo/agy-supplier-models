@@ -5,7 +5,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
-import { compactProtocolToolOutputs, createSupplierInjector } from '../injector.mjs'
+import { compactProtocolToolOutputs, createSupplierInjector, resolveMaxChatToolTurns } from '../injector.mjs'
 import { SIDE_PANEL_HTML, snapshotCoreFiles } from '../main.mjs'
 
 const PKG_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
@@ -115,6 +115,18 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
           const toolContent = parsed.messages.at(-1)?.content || ''
           res.write(`data: {"choices":[{"delta":{"content":"File says: ${toolContent.includes('WORLD_FROM_FILE') ? 'OK' : 'NO'}"}}]}\n\n`)
           res.end('data: [DONE]\n\n')
+          return
+        }
+        if (text === 'tools-limit-wrap') {
+          const sysMsg = parsed.messages.find(m => m.role === 'system')?.content || ''
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          if (sysMsg.includes('Tool call round limit')) {
+            res.write('data: {"choices":[{"delta":{"content":"Wrap-up summary from gathered tool results."}}]}\n\n')
+            res.end('data: [DONE]\n\n')
+            return
+          }
+          const turnNum = parsed.messages.filter(m => m.role === 'tool').length + 1
+          res.end(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"limit_tc_${turnNum}","function":{"name":"read_file","arguments":"{\\"path\\":\\"hello.txt\\"}"}}]}}]}\n\ndata: [DONE]\n\n`)
           return
         }
         if (text === 'unsupported-tools') {
@@ -571,5 +583,39 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     const s3 = snapshotCoreFiles(tmp)
     assert.notEqual(s3, s1, 'real content change must be detected')
     fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('resolves configurable maxChatToolTurns (default 30, ceiling 100) and synthesizes a wrap-up answer on limit (Issue #13)', async () => {
+    const tmpCfg = path.join(tmpAppData, 'custom-config.json')
+    fs.writeFileSync(tmpCfg, JSON.stringify({ maxChatToolTurns: 45 }))
+    assert.equal(resolveMaxChatToolTurns({ localConfigPath: path.join(tmpAppData, 'missing.json'), env: {} }), 30)
+    assert.equal(resolveMaxChatToolTurns({ localConfigPath: path.join(tmpAppData, 'missing.json'), env: { AGY_SUPPLIER_MAX_CHAT_TOOL_TURNS: '55' } }), 55)
+    assert.equal(resolveMaxChatToolTurns({ localConfigPath: tmpCfg, env: { AGY_SUPPLIER_MAX_CHAT_TOOL_TURNS: '55' } }), 45)
+    assert.equal(resolveMaxChatToolTurns({ mixCfg: { maxChatToolTurns: 60 }, localConfigPath: tmpCfg, env: {} }), 60)
+    assert.equal(resolveMaxChatToolTurns({ payloadMax: 999, mixCfg: { maxChatToolTurns: 60 }, localConfigPath: tmpCfg, env: {} }), 100)
+
+    const wsDir = path.join(tmpAppData, 'ws-wrap')
+    fs.mkdirSync(wsDir, { recursive: true })
+    fs.writeFileSync(path.join(wsDir, 'hello.txt'), 'WORLD_FROM_FILE')
+    injector.setWorkspace(wsDir)
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete', requestId: 'r_wrap_limit', conversationId: 'convWrap',
+          ref: 'p1::m1', toolsMode: 'web_readonly', maxToolTurns: 2, locale: 'zh-CN',
+          messages: [{ role: 'user', content: 'tools-limit-wrap' }],
+        }),
+      },
+    })
+    for (let i = 0; i < 120 && !evalLog.some(x => x.kind === 'complete' && x.expr.includes('"r_wrap_limit"')); i++) {
+      await new Promise(resolve => setTimeout(resolve, 15))
+    }
+    const doneEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r_wrap_limit"'))
+    assert.ok(doneEv, 'hitting tool turn limit should complete with synthesized wrap-up instead of dropping everything')
+    assert.ok(doneEv.expr.includes('Wrap-up summary from gathered tool results.'))
+    assert.ok(doneEv.expr.includes('已达到本轮工具调用上限（2 轮），可回复「继续」接着执行。'))
   })
 })
