@@ -235,6 +235,18 @@ function textFrom(value) {
   return ''
 }
 
+function responseIncomplete(payload) {
+  const response = payload?.response || payload
+  if (payload?.type !== 'response.incomplete' && response?.status !== 'incomplete') return ''
+  return String(response.incomplete_details?.reason || 'incomplete')
+}
+
+function rejectTruncatedResponseCalls(reason, ...outputs) {
+  if (reason === 'max_output_tokens' && outputs.some(items => items.some(item => item?.type === 'function_call'))) {
+    throw new Error('供应商达到长度限制，未完成工具调用。')
+  }
+}
+
 export function extractError(provider, payload) {
   if (!payload || typeof payload !== 'object') return ''
   if (payload.error) {
@@ -242,6 +254,8 @@ export function extractError(provider, payload) {
     return String(payload.error.message || payload.error.type || JSON.stringify(payload.error))
   }
   if (provider.protocol === 'openai-responses') {
+    const incomplete = responseIncomplete(payload)
+    if (incomplete && incomplete !== 'max_output_tokens') return '供应商在响应完成前已停止。'
     if (payload.type === 'response.failed') {
       return String(payload.response?.error?.message || payload.response?.error?.code || '响应失败 (response.failed)')
     }
@@ -325,6 +339,12 @@ export function extractDelta(provider, payload, { streaming = true } = {}) {
     if (!Array.isArray(parts)) return ''
     return parts.filter(p => p && p.thought !== true).map(p => p.text || '').join('')
   }).join('')
+}
+
+function requireCompleteResponse(provider, payload) {
+  if (provider.protocol === 'openai-responses' && responseIncomplete(payload) === 'max_output_tokens') {
+    throw new Error('响应已达到长度限制，请继续提问或缩小请求范围。')
+  }
 }
 
 function createThinkSplitter(emitReasoning, emitDelta) {
@@ -424,6 +444,7 @@ export async function streamCompletion({ ref, messages, system, reasoning = '', 
     for (const item of items) {
       const errMsg = extractError(provider, item)
       if (errMsg) throw new Error(errMsg)
+      requireCompleteResponse(provider, item)
     }
     for (const item of items) {
       emitReasoning(extractReasoning(provider, item))
@@ -455,6 +476,7 @@ export async function streamCompletion({ ref, messages, system, reasoning = '', 
     }
     const errMsg = extractError(provider, payload)
     if (errMsg) throw new Error(errMsg)
+    requireCompleteResponse(provider, payload)
     const rText = extractReasoning(provider, payload)
     if (rText) emitReasoning(rText)
     const dText = extractDelta(provider, payload, { streaming: true })
@@ -702,10 +724,12 @@ function parseTurnJson(provider, data, providers) {
         arguments: safeParseArgs(tc?.function?.arguments),
       }))
       .filter(tc => tc.name)
-    return { protocol: 'openai', text, reasoning: rText, toolCalls, rawAssistant: msg }
+    return { protocol: 'openai', text, reasoning: rText, toolCalls, rawAssistant: msg, finishReason: String(data?.choices?.[0]?.finish_reason || '') }
   }
   if (provider.protocol === 'openai-responses') {
     const output = Array.isArray(data?.output) ? data.output : []
+    const finishReason = responseIncomplete(data) || String(data?.status || '')
+    rejectTruncatedResponseCalls(finishReason, output)
     const rText = extractReasoning(provider, data)
     const text = extractDelta(provider, data, { streaming: false })
     const toolCalls = output
@@ -715,7 +739,7 @@ function parseTurnJson(provider, data, providers) {
         name: item.name,
         arguments: safeParseArgs(item.arguments),
       }))
-    return { protocol: 'openai-responses', text, reasoning: rText, toolCalls, rawOutput: output }
+    return { protocol: 'openai-responses', text, reasoning: rText, toolCalls, rawOutput: output, finishReason }
   }
   if (provider.protocol === 'anthropic') {
     const content = Array.isArray(data?.content) ? data.content : []
@@ -728,7 +752,7 @@ function parseTurnJson(provider, data, providers) {
         name: b.name,
         arguments: safeParseArgs(b.input),
       }))
-    return { protocol: 'anthropic', text, reasoning: rText, toolCalls, rawContent: content }
+    return { protocol: 'anthropic', text, reasoning: rText, toolCalls, rawContent: content, finishReason: String(data?.stop_reason || '') }
   }
   const parts = items.flatMap(item => Array.isArray(item?.candidates?.[0]?.content?.parts) ? item.candidates[0].content.parts : [])
   const rText = extractReasoning(provider, items)
@@ -740,7 +764,8 @@ function parseTurnJson(provider, data, providers) {
       name: p.functionCall.name,
       arguments: safeParseArgs(p.functionCall.args),
     }))
-  return { protocol: 'gemini', text, reasoning: rText, toolCalls, rawParts: parts }
+  const gemReason = String(items.findLast(item => item?.candidates?.[0]?.finishReason)?.candidates[0].finishReason || '')
+  return { protocol: 'gemini', text, reasoning: rText, toolCalls, rawParts: parts, finishReason: gemReason }
 }
 
 export async function streamTurnWithTools({
@@ -801,6 +826,7 @@ export async function streamTurnWithTools({
     let respFinalOutput = null
     const anthBlocks = new Map()
     const gemParts = []
+    let finishReason = ''
 
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
@@ -819,6 +845,8 @@ export async function streamTurnWithTools({
       if (errMsg) throw new Error(redactText(errMsg, providers))
 
       if (provider.protocol === 'openai') {
+        const fr = payload?.choices?.[0]?.finish_reason
+        if (fr) finishReason = String(fr)
         const rText = extractReasoning(provider, payload)
         if (rText) emitReasoning(rText)
         const dText = extractDelta(provider, payload, { streaming: true })
@@ -841,6 +869,8 @@ export async function streamTurnWithTools({
       }
 
       if (provider.protocol === 'openai-responses') {
+        const fr = responseIncomplete(payload) || payload?.response?.status
+        if (fr && ['response.completed', 'response.incomplete'].includes(payload?.type)) finishReason = String(fr)
         const rText = extractReasoning(provider, payload)
         if (rText) emitReasoning(rText)
         const dText = extractDelta(provider, payload, { streaming: true })
@@ -853,13 +883,15 @@ export async function streamTurnWithTools({
           respItemsById.set(payload.item_id, cur)
         } else if (payload?.type === 'response.output_item.done' && payload?.item?.id) {
           respItemsById.set(payload.item.id, payload.item)
-        } else if (payload?.type === 'response.completed' && Array.isArray(payload?.response?.output)) {
+        } else if (['response.completed', 'response.incomplete'].includes(payload?.type) && Array.isArray(payload?.response?.output)) {
           respFinalOutput = payload.response.output
         }
         return
       }
 
       if (provider.protocol === 'anthropic') {
+        const sr = payload?.delta?.stop_reason || payload?.message?.stop_reason
+        if (sr) finishReason = String(sr)
         if (payload?.type === 'content_block_start' && payload?.content_block) {
           const idx = payload.index ?? anthBlocks.size
           anthBlocks.set(idx, { ...payload.content_block, _json: '' })
@@ -886,6 +918,8 @@ export async function streamTurnWithTools({
         return
       }
 
+      const gemFr = payload?.candidates?.[0]?.finishReason
+      if (gemFr) finishReason = String(gemFr)
       const parts = payload?.candidates?.[0]?.content?.parts
       if (Array.isArray(parts)) {
         for (const p of parts) {
@@ -950,11 +984,14 @@ export async function streamTurnWithTools({
         reasoning: reasoningFull,
         toolCalls: toolCalls.map(({ _rawArgs, ...rest }) => rest),
         rawAssistant,
+        finishReason,
       }
     }
 
     if (provider.protocol === 'openai-responses') {
-      const rawOutput = respFinalOutput || [...respItemsById.values()]
+      const streamedOutput = [...respItemsById.values()]
+      const rawOutput = respFinalOutput || streamedOutput
+      rejectTruncatedResponseCalls(finishReason, rawOutput, streamedOutput)
       const toolCalls = rawOutput
         .filter(item => item?.type === 'function_call' && item?.name)
         .map((item, idx) => ({
@@ -962,7 +999,7 @@ export async function streamTurnWithTools({
           name: item.name,
           arguments: safeParseArgs(item.arguments),
         }))
-      return { protocol: 'openai-responses', text: full, reasoning: reasoningFull, toolCalls, rawOutput }
+      return { protocol: 'openai-responses', text: full, reasoning: reasoningFull, toolCalls, rawOutput, finishReason }
     }
 
     if (provider.protocol === 'anthropic') {
@@ -980,7 +1017,7 @@ export async function streamTurnWithTools({
           name: b.name,
           arguments: safeParseArgs(b.input),
         }))
-      return { protocol: 'anthropic', text: full, reasoning: reasoningFull, toolCalls, rawContent }
+      return { protocol: 'anthropic', text: full, reasoning: reasoningFull, toolCalls, rawContent, finishReason }
     }
 
     const toolCalls = gemParts
@@ -990,7 +1027,7 @@ export async function streamTurnWithTools({
         name: p.functionCall.name,
         arguments: safeParseArgs(p.functionCall.args),
       }))
-    return { protocol: 'gemini', text: full, reasoning: reasoningFull, toolCalls, rawParts: gemParts }
+    return { protocol: 'gemini', text: full, reasoning: reasoningFull, toolCalls, rawParts: gemParts, finishReason }
   } finally {
     if (idleTimer) clearTimeout(idleTimer)
   }

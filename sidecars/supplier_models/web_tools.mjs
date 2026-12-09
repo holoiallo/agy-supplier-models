@@ -88,7 +88,7 @@ function requestViaHttpProxy(targetUrl, options = {}, proxyUrl, redirectLeft = 3
     signal?.addEventListener('abort', onAbort, { once: true })
 
     const handleResponse = res => {
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectLeft > 0) {
+      if (options.redirect !== 'manual' && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectLeft > 0) {
         res.resume()
         const nextUrl = new URL(res.headers.location, targetUrl).href
         const nextParsed = new URL(nextUrl)
@@ -187,19 +187,80 @@ export function htmlToReadableText(html) {
   return out.trim()
 }
 
+function isPublicResultUrl(value) {
+  try {
+    const url = new URL(value)
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !isBlockedWebHost(url.hostname)
+  } catch { return false }
+}
+
+function unwrapBingUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl)
+    if (u.hostname === 'www.bing.com' && u.pathname.startsWith('/ck/a')) {
+      const encoded = u.searchParams.get('u') || ''
+      if (encoded.startsWith('a1') && encoded.length > 2) {
+        const b64 = encoded.slice(2).replace(/-/g, '+').replace(/_/g, '/')
+        const pad = b64 + '='.repeat((4 - (b64.length % 4)) % 4)
+        const decoded = Buffer.from(pad, 'base64').toString('utf8')
+        if (/^https?:\/\//i.test(decoded)) return decoded
+      }
+    }
+  } catch {}
+  return rawUrl
+}
+
+function unwrapDuckDuckGoUrl(rawHref) {
+  let href = decodeHtmlEntities(rawHref).trim()
+  if (href.startsWith('//')) href = `https:${href}`
+  else if (href.startsWith('/l/?')) href = `https://duckduckgo.com${href}`
+  try {
+    const u = new URL(href)
+    if (['duckduckgo.com', 'html.duckduckgo.com'].includes(u.hostname) && u.pathname === '/l/') {
+      const target = u.searchParams.get('uddg') || ''
+      if (/^https?:\/\//i.test(target) && !/duckduckgo\.com\/y\.js/i.test(target)) return target
+      return ''
+    }
+    if (/duckduckgo\.com\/y\.js/i.test(href)) return ''
+  } catch {}
+  return /^https?:\/\//i.test(href) ? href : ''
+}
+
 export function parseBingResults(html, maxResults = 6) {
-  const blocks = [...String(html || '').matchAll(/<li class="b_algo"[^>]*>([\s\S]*?)<\/li>/gi)]
+  const blocks = [...String(html || '').matchAll(/<li\b[^>]*\bclass=["'][^"']*\bb_algo\b[^"']*["'][^>]*>([\s\S]*?)<\/li>/gi)]
   const results = []
   for (const b of blocks) {
     if (results.length >= maxResults) break
-    const a = b[1].match(/<h2[^>]*>[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i)
+    const a = b[1].match(/<h2[^>]*>[\s\S]*?<a[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/i)
     if (!a) continue
-    const url = decodeHtmlEntities(a[1])
-    if (!/^https?:\/\//i.test(url) || /bing\.com\/aclick/i.test(url)) continue
+    const rawUrl = decodeHtmlEntities(a[1])
+    if (!isPublicResultUrl(rawUrl) || /bing\.com\/aclick/i.test(rawUrl)) continue
+    const url = unwrapBingUrl(rawUrl)
+    if (!isPublicResultUrl(url)) continue
     const title = stripTags(a[2])
     const snMatch = b[1].match(/<div class="b_caption"[^>]*>[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/i)
       || b[1].match(/<p[^>]*>([\s\S]*?)<\/p>/i)
     const snippet = stripTags(snMatch?.[1] || '').slice(0, 320)
+    if (title && url) results.push({ title, url, snippet })
+  }
+  return results
+}
+
+export function parseDuckDuckGoResults(html, maxResults = 6) {
+  const text = String(html || '')
+  const links = [
+    ...text.matchAll(/<a\b[^>]*class=["'][^"']*result__a[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi),
+  ]
+  const results = []
+  for (let i = 0; i < links.length && results.length < maxResults; i++) {
+    const url = unwrapDuckDuckGoUrl(links[i][1])
+    if (!isPublicResultUrl(url)) continue
+    const title = stripTags(links[i][2])
+    const afterLink = links[i].index + links[i][0].length
+    const beforeNextLink = links[i + 1]?.index ?? text.length
+    const snippetMatch = text.slice(afterLink, beforeNextLink)
+      .match(/<(?:a|div|span)\b[^>]*class=["'][^"']*result__snippet[^"']*["'][^>]*>([\s\S]*?)<\/(?:a|div|span)>/i)
+    const snippet = stripTags(snippetMatch?.[1] || '').slice(0, 320)
     if (title && url) results.push({ title, url, snippet })
   }
   return results
@@ -214,25 +275,45 @@ export async function webSearch({ query, maxResults = 6, timeoutMs = 12_000, fet
     'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
     accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
   }
+  const deadline = performance.now() + timeoutMs
+  const signalFor = remainingSources => AbortSignal.timeout(
+    Math.max(0, Math.floor((deadline - performance.now()) / remainingSources)),
+  )
 
-  let bingErr = ''
+  const errors = []
   try {
     const bingUrl = `https://www.bing.com/search?q=${encodeURIComponent(q)}&mkt=zh-CN`
-    const res = await fetchFn(bingUrl, { headers, signal: AbortSignal.timeout(timeoutMs) })
+    const res = await fetchFn(bingUrl, { headers, signal: signalFor(3), redirect: 'manual' })
     if (res.ok) {
       const html = await res.text()
       const results = parseBingResults(html, limit)
       if (results.length) return { ok: true, query: q, source: 'bing', results }
+      errors.push('bing: 无结果')
     } else {
-      bingErr = `HTTP ${res.status}`
+      errors.push(`bing: HTTP ${res.status}`)
     }
   } catch (err) {
-    bingErr = err?.message || String(err)
+    errors.push(`bing: ${err?.message || String(err)}`)
+  }
+
+  try {
+    const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`
+    const res = await fetchFn(ddgUrl, { headers, signal: signalFor(2), redirect: 'manual' })
+    if (res.ok) {
+      const html = await res.text()
+      const results = parseDuckDuckGoResults(html, limit)
+      if (results.length) return { ok: true, query: q, source: 'duckduckgo', results }
+      errors.push('duckduckgo: 无结果')
+    } else {
+      errors.push(`duckduckgo: HTTP ${res.status}`)
+    }
+  } catch (err) {
+    errors.push(`duckduckgo: ${err?.message || String(err)}`)
   }
 
   try {
     const wikiUrl = `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(q)}&limit=${limit}&format=json`
-    const res = await fetchFn(wikiUrl, { headers, signal: AbortSignal.timeout(timeoutMs) })
+    const res = await fetchFn(wikiUrl, { headers, signal: signalFor(1), redirect: 'manual' })
     if (res.ok) {
       const arr = JSON.parse(await res.text())
       const titles = Array.isArray(arr?.[1]) ? arr[1] : []
@@ -242,12 +323,17 @@ export async function webSearch({ query, maxResults = 6, timeoutMs = 12_000, fet
         title: String(title || ''),
         url: String(urls[i] || ''),
         snippet: String(descs[i] || ''),
-      })).filter(r => r.url)
+      })).filter(r => isPublicResultUrl(r.url))
       if (results.length) return { ok: true, query: q, source: 'wikipedia', results }
+      errors.push('wikipedia: 无结果')
+    } else {
+      errors.push(`wikipedia: HTTP ${res.status}`)
     }
-  } catch {}
+  } catch (err) {
+    errors.push(`wikipedia: ${err?.message || String(err)}`)
+  }
 
-  throw new Error(`联网搜索未获取到结果${bingErr ? ` (${bingErr})` : ''}`)
+  throw new Error(`联网搜索未获取到结果 (${errors.join('; ')})`)
 }
 
 export async function webFetch({ url, maxChars = 16_000, timeoutMs = 15_000, fetchFn = proxyAwareFetch } = {}) {

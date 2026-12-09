@@ -5,7 +5,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
-import { createSupplierInjector } from '../injector.mjs'
+import { compactProtocolToolOutputs, createSupplierInjector } from '../injector.mjs'
 import { SIDE_PANEL_HTML } from '../main.mjs'
 
 const PKG_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
@@ -103,6 +103,37 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
           }
           res.writeHead(200, { 'content-type': 'text/event-stream' })
           res.write('data: {"choices":[{"delta":{"content":"Fallback without tools OK"}}]}\n\n')
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        if (text === 'empty-drop-once') {
+          const sysMsg = parsed.messages.find(m => m.role === 'system')?.content || ''
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          if (!sysMsg.includes('The previous stream ended without a response or tool call')) {
+            res.write('data: {"choices":[{"delta":{"reasoning_content":"stale think"}}]}\n\n')
+            res.end('data: [DONE]\n\n')
+            return
+          }
+          res.write('data: {"choices":[{"delta":{"content":"Recovered after empty drop"}}]}\n\n')
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        if (text === 'empty-drop-always') {
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.write('data: {"choices":[{"delta":{"reasoning_content":"stuck"}}]}\n\n')
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        if (text === 'hit-length' || text === 'truncated-tool') {
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          const next = parsed.messages.at(-1)?.content || ''
+          const continued = next.includes('Continue the answer from where it stopped')
+          const choice = continued ? { delta: { content: 'continued";' }, finish_reason: 'stop' }
+            : { delta: { content: 'const value = "' }, finish_reason: 'length' }
+          if (text === 'truncated-tool') {
+            choice.delta.tool_calls = [{ index: 0, id: 'truncated', function: { name: 'read_file', arguments: '{' } }]
+          }
+          res.write(`data: ${JSON.stringify({ choices: [choice] })}\n\n`)
           res.end('data: [DONE]\n\n')
           return
         }
@@ -408,5 +439,60 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
       }),
       path.join('/mnt/c/Users', 'aliceWin', 'AppData', 'Roaming', 'Antigravity', 'DevToolsActivePort'),
     )
+  })
+
+  async function requestOutcome(text, toolsMode = 'web_readonly') {
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: { name: '__agySupplierBridge', payload: JSON.stringify({
+        type: 'complete', requestId: `r_${text}`, conversationId: 'convDrop',
+        ref: 'p1::m1', toolsMode, messages: [{ role: 'user', content: text }],
+      }) },
+    })
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const event = evalLog.find(x => ['complete', 'error'].includes(x.kind) && x.expr.includes(`"r_${text}"`))
+      if (event) return event
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.fail(`No outcome for ${text}`)
+  }
+
+  it('retries a reasoning-only stream once and reports an error if no answer arrives', async () => {
+    const recovered = await requestOutcome('empty-drop-once')
+    assert.equal(recovered.kind, 'complete')
+    assert.match(recovered.expr, /Recovered after empty drop/)
+    const dropped = await requestOutcome('empty-drop-always')
+    assert.equal(dropped.kind, 'error')
+    assert.match(dropped.expr, /结束了响应流，但未返回回答/)
+    const noTools = await requestOutcome('empty-drop-always', 'off')
+    assert.equal(noTools.kind, 'error')
+    assert.match(noTools.expr, /未返回回答/)
+  })
+
+  it('continues a length-limited response without executing a truncated tool call', async () => {
+    const result = await requestOutcome('hit-length')
+    assert.equal(result.kind, 'complete')
+    assert.ok(result.expr.includes(JSON.stringify('const value = "continued";')))
+    const truncated = await requestOutcome('truncated-tool')
+    assert.equal(truncated.kind, 'error')
+    assert.match(truncated.expr, /达到长度限制/)
+    assert.ok(!evalLog.some(x => x.kind === 'toolEvent'))
+  })
+
+  it('compacts old large tool outputs and retains recent results', () => {
+    const msgs = [
+      { role: 'user', content: 'go' },
+      ...Array.from({ length: 8 }, (_, idx) => ({
+        role: 'tool',
+        tool_call_id: `tc_${idx}`,
+        content: `FILE_${idx}_CONTENT_` + 'x'.repeat(2000),
+      })),
+    ]
+    const count = compactProtocolToolOutputs('openai', msgs, { maxTotalChars: 5000, keepRecent: 3, maxStaleChars: 400 })
+    assert.equal(count, 5)
+    assert.match(msgs[1].content, /tool output truncated/)
+    assert.equal(msgs[1].content.length, 400)
+    assert.equal(msgs.at(-1).content, 'FILE_7_CONTENT_' + 'x'.repeat(2000))
   })
 })

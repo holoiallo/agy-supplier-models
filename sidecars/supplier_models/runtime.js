@@ -189,13 +189,44 @@
     return native.length ? native : collectDomDialog()
   }
 
-  async function createLandingConversation(prompt = '') {
+  function selectedLandingProject() {
+    const store = fiberValue(findComposer(), v => typeof v?.store?.getState === 'function')?.store
+    try {
+      const state = store?.getState()
+      const urlProject = new URLSearchParams(location.search || '').get('project')
+      const selection = state?.newConvoResourceSelector
+      if (urlProject === 'outside-of-project' || (!urlProject && selection?.isMagicWorkspaceSelected)) return null
+      const projectId = urlProject || (selection?.lastLocalSelection?.kind === 'project'
+        ? selection.lastLocalSelection.id
+        : selection?.lastSelectedProjectId)
+      if (!projectId || projectId === 'outside-of-project') return null
+      const match = state?.sidebarProjects?.projects?.find(project => project?.id === projectId)
+      if (!Array.isArray(match?.folderUris)) return null
+      const workspaceUris = match.folderUris.flatMap(uri => {
+        if (typeof uri !== 'string') return []
+        const normalized = uri.trim().replace(/^file:\/\/\/([a-zA-Z])%3A/i, 'file:///$1:')
+        return /^file:\/\/\/[^/]/i.test(normalized) || /^file:\/\/\/\//i.test(normalized) ? [normalized] : []
+      })
+      return workspaceUris.length ? { projectId, workspaceUris } : null
+    } catch { return null }
+  }
+
+  async function createLandingConversation(prompt = '', selectionRef = '') {
     const service = nativeService()
     const router = nativeRouter()
     if (!service?.startCascade || !router?.navigate) throw new Error('当前页面无法自动创建会话')
     const id = crypto.randomUUID()
-    await service.startCascade({ cascadeId: id, trajectoryType: 2, source: 1 })
-    await router.navigate({ to: `/c/${id}` })
+    if (selectionRef) {
+      try { localStorage.setItem(selectionKeyFor(id), selectionRef) } catch {}
+    }
+    const project = selectedLandingProject()
+    await service.startCascade({
+      cascadeId: id, trajectoryType: 2, source: 1,
+      ...(project ? { workspaceUris: project.workspaceUris } : {}),
+    })
+    const route = { to: `/c/${id}` }
+    if (project) route.search = prev => ({ ...prev, project: project.projectId })
+    await router.navigate(route)
     for (let i = 0; i < 60; i++) {
       if (hasConversationView()) {
         await new Promise(resolve => setTimeout(resolve, 250))
@@ -1152,8 +1183,32 @@
     applyTrigger()
   }
 
+  const EMPTY_LEXICAL_STATE = '{"root":{"children":[{"children":[],"direction":null,"format":"","indent":0,"type":"paragraph","version":1}],"direction":null,"format":"","indent":0,"type":"root","version":1}}'
+
+  function clearLexicalEditor(editor) {
+    const context = fiberValue(editor, v => typeof v?.getLexicalEditor === 'function')
+      || fiberValue(findComposer(), v => typeof v?.getLexicalEditor === 'function')
+    const lex = editor.__lexicalEditor || context?.getLexicalEditor()
+    if (typeof lex?.parseEditorState === 'function' && typeof lex.setEditorState === 'function') {
+      lex.setEditorState(lex.parseEditorState(EMPTY_LEXICAL_STATE))
+      return true
+    }
+    if (typeof lex?.update !== 'function') return false
+    let cleared = false
+    lex.update(() => {
+      const state = lex._pendingEditorState || lex.getEditorState?.()
+      const root = state?._nodeMap?.get?.('root')
+      if (typeof root?.clear !== 'function') return
+      root.clear()
+      root.select?.(0, 0)
+      cleared = true
+    }, { discrete: true })
+    return cleared
+  }
+
   function clearEditor(editor) {
     try {
+      if (clearLexicalEditor(editor)) return
       editor.focus?.()
       if (typeof document.execCommand === 'function') {
         document.execCommand('selectAll', false)
@@ -1326,7 +1381,7 @@
     if (landing) {
       showLandingStatus('正在创建新的供应商会话…', false, { timeoutMs: 0 })
       try {
-        await createLandingConversation(prompt)
+        await createLandingConversation(prompt, selected.ref)
         state.lastConversationId = conversationId()
         showLandingStatus('已进入新会话，正在请求供应商…', false, { timeoutMs: 3000 })
       } catch (error) {
@@ -1687,7 +1742,18 @@
 
   function isOpenListbox() {
     for (const lb of document.querySelectorAll('[role="listbox"]')) {
-      if (lb.hidden || lb.style?.display === 'none') continue
+      if (lb.hidden || lb.style?.display === 'none' || lb.getAttribute?.('aria-hidden') === 'true') continue
+      const style = typeof getComputedStyle === 'function' ? getComputedStyle(lb) : null
+      if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) continue
+      if (typeof lb.getBoundingClientRect === 'function') {
+        const rect = lb.getBoundingClientRect()
+        if (!rect || rect.width <= 0 || rect.height <= 0) continue
+        const hasOptions = typeof lb.querySelector === 'function'
+          ? Boolean(lb.querySelector('[role="option"], [role="menuitem"], li, button'))
+          : false
+        const hasContent = hasOptions || Boolean(lb.children?.length) || Boolean((lb.textContent || '').trim())
+        if (!hasContent) continue
+      }
       if (typeof lb.getClientRects === 'function') {
         if (lb.getClientRects().length > 0) return true
       } else {

@@ -105,6 +105,57 @@ function isToolsUnsupportedError(errText) {
   return /\b(?:400|422)\b[\s\S]*(?:tool|function|function_declarations|tool_choice)|not\s+support(?:ed)?[\s\S]*tool|unsupported[\s\S]*tool/i.test(String(errText || ''))
 }
 
+export function compactProtocolToolOutputs(protocol, protocolMessages, { maxTotalChars = 100_000, keepRecent = 6, maxStaleChars = 600 } = {}) {
+  if (!Array.isArray(protocolMessages) || !protocolMessages.length) return 0
+  if (JSON.stringify(protocolMessages).length <= maxTotalChars) return 0
+  const slots = []
+  for (let i = 0; i < protocolMessages.length; i++) {
+    const msg = protocolMessages[i]
+    if (!msg) continue
+    if (protocol === 'openai' && msg.role === 'tool' && typeof msg.content === 'string') {
+      slots.push({ kind: 'openai', msg })
+    } else if (protocol === 'openai-responses' && msg.type === 'function_call_output' && typeof msg.output === 'string') {
+      slots.push({ kind: 'responses', msg })
+    } else if (protocol === 'anthropic' && msg.role === 'user' && Array.isArray(msg.content)) {
+      for (const block of msg.content) {
+        if (block?.type === 'tool_result' && typeof block.content === 'string') slots.push({ kind: 'anthropic', block })
+      }
+    } else if (protocol === 'gemini' && msg.role === 'user' && Array.isArray(msg.parts)) {
+      for (const part of msg.parts) {
+        if (part?.functionResponse?.response && typeof part.functionResponse.response.output === 'string') {
+          slots.push({ kind: 'gemini', part })
+        }
+      }
+    }
+  }
+  const cutoff = Math.max(0, slots.length - keepRecent)
+  let compacted = 0
+  for (let i = 0; i < cutoff; i++) {
+    const s = slots[i]
+    const trim = txt => {
+      if (txt.length <= maxStaleChars) return txt
+      compacted++
+      const marker = `\n[Earlier tool output truncated; original length: ${txt.length} characters]`
+      return marker.length >= maxStaleChars ? marker.slice(0, maxStaleChars)
+        : txt.slice(0, maxStaleChars - marker.length) + marker
+    }
+    if (s.kind === 'openai') s.msg.content = trim(s.msg.content)
+    else if (s.kind === 'responses') s.msg.output = trim(s.msg.output)
+    else if (s.kind === 'anthropic') s.block.content = trim(s.block.content)
+    else if (s.kind === 'gemini') s.part.functionResponse.response.output = trim(s.part.functionResponse.response.output)
+  }
+  return compacted
+}
+
+function appendContinuation(protocol, messages, text) {
+  const next = 'The answer hit the output limit. Continue the answer from where it stopped without repeating it.'
+  if (protocol === 'gemini') {
+    messages.push({ role: 'model', parts: [{ text }] }, { role: 'user', parts: [{ text: next }] })
+  } else {
+    messages.push({ role: 'assistant', content: text }, { role: 'user', content: next })
+  }
+}
+
 function buildChatSystem(baseSystem, executor) {
   const parts = [baseSystem || 'You are a helpful assistant answering inside the Antigravity chat box through a custom supplier model.']
   if (executor.allowWeb) {
@@ -348,12 +399,19 @@ export function createSupplierInjector({
           ? messages.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }))
           : messages.map(m => ({ ...m }))
         const systemPrompt = buildChatSystem(baseSystem, executor)
+        let retryEmpty = false
+        let canRetryEmpty = true
+        let needsAnswer = false
+        let lengthRetries = 0
+        let continuing = false
 
         for (let turn = 1; turn <= MAX_CHAT_TOOL_TURNS; turn++) {
+          if (turn > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages)
           let sepAdded = false
-          const turnHadAnswerBefore = answer.length > 0
+          const separateFromPreviousTurn = answer.length > 0 && !continuing
+          continuing = false
           const onTurnDelta = d => {
-            if (turnHadAnswerBefore && !sepAdded && d) {
+            if (separateFromPreviousTurn && !sepAdded && d) {
               sepAdded = true
               pushDelta('\n\n')
             }
@@ -365,7 +423,9 @@ export function createSupplierInjector({
             res = await streamTurnWithTools({
               ref: provider,
               messages: protocolMessages,
-              system: systemPrompt,
+              system: retryEmpty
+                ? `${systemPrompt}\n\nThe previous stream ended without a response or tool call. Continue from the conversation above.`
+                : systemPrompt,
               reasoning: String(payload.reasoning || '').slice(0, 16),
               tools: executor.definitions,
               signal: controller.signal,
@@ -390,7 +450,35 @@ export function createSupplierInjector({
             throw err
           }
 
-          if (!res.toolCalls?.length) break
+          controller.signal.throwIfAborted()
+          if (['length', 'max_tokens', 'MAX_TOKENS', 'max_output_tokens'].includes(res.finishReason)) {
+            // A truncated call can contain partial arguments; never execute it.
+            if (res.text?.trim() && !res.toolCalls?.length && lengthRetries < 2 && turn < MAX_CHAT_TOOL_TURNS) {
+              lengthRetries++
+              continuing = true
+              retryEmpty = false
+              appendContinuation(provider.protocol, protocolMessages, res.text)
+              continue
+            }
+            throw new Error('响应已达到长度限制，请继续提问或缩小请求范围。')
+          }
+          if (!res.toolCalls?.length) {
+            if (res.text?.trim()) { needsAnswer = false; break }
+            if (canRetryEmpty && turn < MAX_CHAT_TOOL_TURNS) {
+              retryEmpty = true
+              continuing = !separateFromPreviousTurn && answer.length > 0
+              canRetryEmpty = false
+              continue
+            }
+            if (!answer.trim()) {
+              throw new Error('供应商结束了响应流，但未返回回答或工具调用。')
+            }
+            pushDelta('\n\n> 供应商在后续轮次未返回回答，请重试或更换模型。')
+            needsAnswer = false
+            break
+          }
+          retryEmpty = false
+          needsAnswer = true
 
           const toolResults = []
           for (const tc of res.toolCalls) {
@@ -402,8 +490,15 @@ export function createSupplierInjector({
           }
           appendToolRoundToProtocol(provider.protocol, protocolMessages, res, toolResults)
         }
+        if (needsAnswer) {
+          const notice = '已达到工具调用轮次上限，请缩小请求范围或继续提问。'
+          if (!answer.trim()) throw new Error(notice)
+          pushDelta(`\n\n> ${notice}`)
+        }
       }
 
+      controller.signal.throwIfAborted()
+      if (!answer.trim()) throw new Error('供应商未返回回答。')
       finished = true
       if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
       pendingDelta = ''

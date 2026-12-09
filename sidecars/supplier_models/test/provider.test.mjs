@@ -255,6 +255,67 @@ describe('provider.mjs streaming, reasoning, and error handling', () => {
     assert.equal(full2, 'resp answer')
   })
 
+  it('rejects incomplete Responses before dispatching tools or reporting success', async () => {
+    const opts = {
+      providers: mkProviders('openai-responses'), ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+    }
+    for (const isStreaming of [false, true]) {
+      handler = (_req, res) => {
+        const response = {
+          status: 'incomplete', incomplete_details: { reason: 'content_filter' },
+          output: [{ type: 'function_call', name: 'read_file', arguments: '{}' }],
+          output_text: 'Partial answer',
+        }
+        if (isStreaming) {
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.write(`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'Partial answer' })}\n\n`)
+          res.end(`data: ${JSON.stringify({ type: 'response.incomplete', response })}\n\n`)
+        } else {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(response))
+        }
+      }
+      await assert.rejects(streamTurnWithTools(opts), /在响应完成前已停止/)
+      await assert.rejects(streamCompletion(opts), /在响应完成前已停止/)
+    }
+  })
+
+  it('rejects truncated Responses tool calls while preserving text-only continuation', async () => {
+    const opts = {
+      providers: mkProviders('openai-responses'), ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+    }
+    for (const isStreaming of [false, true]) {
+      for (const hasToolCall of [true, false]) {
+        handler = (_req, res) => {
+          const tool = { type: 'function_call', id: 'fc1', call_id: 'call1', name: 'read_file', arguments: '{' }
+          const response = {
+            status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
+            output: hasToolCall && !isStreaming ? [tool] : [], output_text: 'Partial text',
+          }
+          if (isStreaming) {
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            res.write(`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'Partial text' })}\n\n`)
+            if (hasToolCall) res.write(`data: ${JSON.stringify({ type: 'response.output_item.added', item: tool })}\n\n`)
+            res.end(`data: ${JSON.stringify({ type: 'response.incomplete', response })}\n\n`)
+          } else {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify(response))
+          }
+        }
+        if (hasToolCall) {
+          await assert.rejects(streamTurnWithTools(opts), /未完成工具调用/)
+        } else {
+          const result = await streamTurnWithTools(opts)
+          assert.equal(result.finishReason, 'max_output_tokens')
+          assert.equal(result.text, 'Partial text')
+          assert.deepEqual(result.toolCalls, [])
+        }
+      }
+    }
+  })
+
   it('extracts Anthropic non-streaming thinking and rejects SSE error events', async () => {
     handler = (_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })

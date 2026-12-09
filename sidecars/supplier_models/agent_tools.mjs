@@ -212,7 +212,9 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
       if (allowCommands) {
         defs.push({
           name: 'run_command',
-          description: 'Run a shell command with cwd set to the workspace root.',
+          description: process.platform === 'win32'
+            ? 'Run a Windows command in the workspace root. Use cmd.exe syntax or PowerShell cmdlets.'
+            : 'Run a POSIX /bin/sh command in the workspace root.',
           parameters: {
             type: 'object',
             properties: {

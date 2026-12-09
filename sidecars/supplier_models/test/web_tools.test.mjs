@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { htmlToReadableText, isBlockedWebHost, parseBingResults, webFetch, webSearch } from '../web_tools.mjs'
+import { htmlToReadableText, isBlockedWebHost, parseBingResults, parseDuckDuckGoResults, webFetch, webSearch } from '../web_tools.mjs'
 
 describe('web_tools.mjs SSRF guard, Bing/Wiki search, and HTML readable fetch', () => {
   it('blocks loopback, private IPv4/IPv6, and .local hosts while allowing public hosts', () => {
@@ -54,6 +54,75 @@ describe('web_tools.mjs SSRF guard, Bing/Wiki search, and HTML readable fetch', 
     })
     assert.equal(resWiki.source, 'wikipedia')
     assert.equal(resWiki.results[0].url, 'https://en.wikipedia.org/wiki/TypeScript')
+    // Unwraps Bing ck/a base64 tracking links and multi-class b_algo items
+    const encodedTarget = Buffer.from('https://react.dev/reference/react', 'utf8').toString('base64url')
+    const bingCkHtml = `<li class="b_algo b_vtl_deeplinks"><h2><a href="https://www.bing.com/ck/a?!&amp;&amp;p=1&amp;u=a1${encodedTarget}">React Docs</a></h2><p>Official reference</p></li>`
+    const unwrappedBing = parseBingResults(bingCkHtml, 5)
+    assert.equal(unwrappedBing.length, 1)
+    assert.equal(unwrappedBing[0].url, 'https://react.dev/reference/react')
+
+    // Falls back to DuckDuckGo HTML and unwraps /l/?uddg= redirect links
+    const ddgHtml = `
+      <div class="result">
+        <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=${encodeURIComponent('https://vitest.dev/guide/')}&rut=123">Vitest Guide</a>
+        <a class="result__snippet" href="#">Next generation testing framework</a>
+      </div>
+    `
+    const parsedDdg = parseDuckDuckGoResults(ddgHtml, 5)
+    assert.equal(parsedDdg.length, 1)
+    assert.equal(parsedDdg[0].url, 'https://vitest.dev/guide/')
+    assert.equal(parsedDdg[0].snippet, 'Next generation testing framework')
+
+    const resDdg = await webSearch({
+      query: 'Vitest',
+      fetchFn: async (url, options) => {
+        assert.equal(options.redirect, 'manual')
+        assert.match(options.headers['accept-language'], /^zh-CN/)
+        if (url.includes('bing.com')) return { ok: false, status: 429, text: async () => '' }
+        return { ok: true, status: 200, text: async () => ddgHtml }
+      },
+    })
+    assert.equal(resDdg.source, 'duckduckgo')
+    assert.equal(resDdg.results[0].url, 'https://vitest.dev/guide/')
+  })
+
+  it('rejects blocked Bing redirect targets after decoding', () => {
+    const wrapped = target => `https://www.bing.com/ck/a?u=a1${Buffer.from(target).toString('base64url')}`
+    const html = ['http://localhost/', 'https://example.org/path'].map((url, i) =>
+      `<li class="b_algo"><h2><a href="${wrapped(url)}">Result ${i}</a></h2></li>`).join('')
+    assert.deepEqual(parseBingResults(html).map(r => r.url), ['https://example.org/path'])
+  })
+
+  it('does not attach another DuckDuckGo result’s snippet to a result without one', () => {
+    const html = `<div class="result"><a class="result__a" href="https://example.org/a">A</a></div>
+      <div class="result"><a class="result__a" href="https://example.org/b">B</a>
+      <a class="result__snippet">B description</a></div>`
+    assert.deepEqual(parseDuckDuckGoResults(html).map(r => r.snippet), ['', 'B description'])
+  })
+
+  it('uses fresh timeout budgets when falling back from a slow search source', async () => {
+    const signals = []
+    const result = await webSearch({
+      query: 'TypeScript', timeoutMs: 150,
+      fetchFn: async (url, { signal, redirect }) => {
+        assert.equal(redirect, 'manual')
+        assert.ok(!signal.aborted)
+        signals.push(signal)
+        if (signals.length < 3) {
+          const keepEventLoopAlive = setTimeout(() => {}, 500)
+          try {
+            await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+          } finally {
+            clearTimeout(keepEventLoopAlive)
+          }
+        }
+        assert.equal(new URL(url).hostname, 'en.wikipedia.org')
+        return { ok: true, text: async () => JSON.stringify(['', ['TypeScript'], [''], ['https://en.wikipedia.org/wiki/TypeScript']]) }
+      },
+    })
+    assert.equal(result.source, 'wikipedia')
+    assert.equal(new Set(signals).size, 3)
+    assert.deepEqual(signals.map(signal => signal.aborted), [true, true, false])
   })
 
   it('converts HTML to readable text and rejects internal/redirected SSRF targets', async () => {

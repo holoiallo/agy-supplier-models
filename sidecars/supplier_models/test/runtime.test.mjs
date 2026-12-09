@@ -250,6 +250,7 @@ function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA' } = {})
     window: null,
     document: doc,
     location,
+    URLSearchParams,
     localStorage,
     CSS: { escape: s => String(s) },
     MutationObserver: class { constructor(cb) { this.cb = cb } observe() {} disconnect() {} },
@@ -709,6 +710,173 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     const turnEl = env.doc.querySelector('[data-agy-supplier-turn]')
     assert.equal(turnEl.getAttribute('data-agy-ext-root'), 'true')
     assert.equal(turnEl.getAttribute('translate'), 'no')
+
+    env.cleanup()
+  })
+
+  it('ignores hidden zero-rect empty listbox on Enter and clears Lexical state via update() when parseEditorState is absent', async () => {
+    const env = createHarness({ initialPath: '/c/conv-listbox-lex' })
+    const emptyListbox = env.doc.body.appendChild(env.doc.createElement('div'))
+    emptyListbox.setAttribute('role', 'listbox')
+    emptyListbox.getClientRects = () => [{ width: 0, height: 0 }]
+    emptyListbox.getBoundingClientRect = () => ({ width: 0, height: 0 })
+
+    let rootCleared = false
+    let discreteOpt = false
+    const rootNode = {
+      clear() {
+        rootCleared = true
+        env.editor.textContent = ''
+      },
+      select() {},
+    }
+    env.editor.__lexicalEditor = {
+      _pendingEditorState: { _nodeMap: new Map([['root', rootNode]]) },
+      getEditorState() { return this._pendingEditorState },
+      update(fn, opts) {
+        discreteOpt = Boolean(opts?.discrete)
+        fn()
+      },
+    }
+
+    env.trigger.setAttribute('aria-expanded', 'false')
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    assert.equal(env.sandbox.__agySupplier.state().selected?.ref, 'p1::glm-5.3')
+
+    env.editor.textContent = 'enter test prompt'
+    let prevented = false
+    let stopped = false
+    const keydown = env.listeners.doc.find(l => l.type === 'keydown').fn
+    keydown({
+      key: 'Enter',
+      shiftKey: false,
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      isComposing: false,
+      target: env.editor,
+      preventDefault() { prevented = true },
+      stopImmediatePropagation() { stopped = true },
+    })
+    await new Promise(resolve => setTimeout(resolve, 60))
+
+    assert.equal(prevented, true)
+    assert.equal(stopped, true)
+    assert.equal(env.bridgeCalls.length, 1)
+    assert.equal(env.bridgeCalls[0].messages.at(-1).content, 'enter test prompt')
+    assert.equal(rootCleared, true)
+    assert.equal(discreteOpt, true)
+    assert.equal(env.editor.textContent, '')
+
+    env.cleanup()
+  })
+
+
+  it('preserves landing selection across conversation creation and clears Lexical state', async () => {
+    const env = createHarness({ initialPath: '/' })
+    env.view.remove() // Simulate landing page without [data-testid="conversation-view"]
+    const origFiber = env.composer.__reactFiber$test
+    let nativeSentCount = 0
+    let lexicalStateSet = null
+    env.composer.__reactFiber$test = {
+      tag: 10,
+      memoizedProps: {
+        value: {
+          ...origFiber.memoizedProps.value,
+          startCascade: async () => {},
+          sendUserCascadeMessage: async () => { nativeSentCount += 1 },
+          navigate: async ({ to }) => {
+            env.location.pathname = to
+            env.doc.body.appendChild(env.view)
+          },
+          buildRouteTree: () => {},
+        },
+      },
+      return: null,
+    }
+    env.editor.__lexicalEditor = {
+      parseEditorState: json => ({ parsed: json }),
+      setEditorState: st => { lexicalStateSet = st },
+    }
+
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    assert.equal(env.sandbox.__agySupplier.state().selected?.ref, 'p1::glm-5.3')
+
+    const sendBtn = env.composer.appendChild(env.doc.createElement('button'))
+    sendBtn.setAttribute('aria-label', 'Send message')
+    env.editor.textContent = 'hello from landing'
+    env.clickEl(sendBtn)
+    await new Promise(resolve => setTimeout(resolve, 400))
+
+    assert.equal(env.location.pathname, '/c/uuid-test-1')
+    assert.equal(env.sandbox.__agySupplier.state().selected?.ref, 'p1::glm-5.3')
+    assert.equal(env.localStorage.getItem('agySupplierSelection:uuid-test-1'), 'p1::glm-5.3')
+    assert.equal(env.bridgeCalls.length, 1)
+    assert.equal(env.bridgeCalls[0].messages.at(-1).content, 'hello from landing')
+    assert.ok(lexicalStateSet?.parsed?.includes('"paragraph"'))
+    assert.equal(nativeSentCount, 0)
+
+    env.cleanup()
+  })
+
+
+  it('binds selected landing project workspaceUris on startCascade', async () => {
+    const env = createHarness({ initialPath: '/' })
+    env.doc.querySelector('[data-testid="conversation-view"]')?.remove()
+
+    const startedArgs = []
+    const navArgs = []
+    const storeState = {
+      newConvoResourceSelector: {
+        isMagicWorkspaceSelected: false,
+        lastSelectedProjectId: 'proj-rt',
+        lastLocalSelection: { kind: 'project', id: 'proj-rt' },
+      },
+      sidebarProjects: {
+        projects: [{ id: 'proj-rt', name: 'Routertest', folderUris: ['file:///c%3A/Routertest'] }],
+      },
+      trajectorySummaries: { summaries: {} },
+      newConvoWorkspace: { workspaceUrisByCascadeId: {} },
+    }
+    const rootChild = env.composer
+    rootChild.__reactFiber$test = {
+      tag: 10,
+      memoizedProps: {
+        value: {
+          store: { getState: () => storeState },
+          startCascade: async args => { startedArgs.push(args) },
+          sendUserCascadeMessage: async () => {},
+          getCascadeTrajectory: async () => ({ trajectory: { steps: [] } }),
+          navigate: async args => {
+            navArgs.push(args)
+            env.location.pathname = '/c/uuid-test-1'
+            const newView = env.doc.createElement('div')
+            newView.setAttribute('data-testid', 'conversation-view')
+            env.doc.body.appendChild(newView)
+          },
+          buildRouteTree: () => {},
+        },
+      },
+      return: null,
+    }
+
+    env.trigger.setAttribute('aria-expanded', 'false')
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+
+    const sendBtn = env.composer.appendChild(env.doc.createElement('button'))
+    sendBtn.setAttribute('aria-label', 'Send message')
+    env.editor.textContent = 'check this project'
+    env.clickEl(sendBtn)
+    await new Promise(resolve => setTimeout(resolve, 400))
+
+    assert.equal(startedArgs.length, 1)
+    assert.equal(startedArgs[0].workspaceUris?.[0], 'file:///c:/Routertest')
+    assert.equal(navArgs.length, 1)
+    assert.equal(navArgs[0].to, '/c/uuid-test-1')
+    assert.equal(navArgs[0].search({})?.project, 'proj-rt')
+    assert.equal(env.bridgeCalls.length, 1)
+    assert.equal(env.bridgeCalls[0].cwd, undefined, 'native binding does not grant sidecar filesystem access')
+    assert.equal(env.bridgeCalls[0].messages.at(-1).content, 'check this project')
 
     env.cleanup()
   })
