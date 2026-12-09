@@ -632,7 +632,7 @@
         return { container: node, selfScroll: false }
       }
     }
-    const scrollBox = [...panel.querySelectorAll('[class*="overflow-y-auto"], [class*="overflow-auto"]')]
+    const scrollBox = [...panel.querySelectorAll('[data-radix-scroll-area-viewport], [class*="overflow-y-auto"], [class*="overflow-auto"]')]
       .find(el => !el.closest?.('[data-agy-supplier-menu]'))
     if (scrollBox) return { container: scrollBox, selfScroll: false }
     return { container: panel.querySelector('.flex.flex-col.flex-grow.min-h-0') || panel, selfScroll: true }
@@ -799,7 +799,7 @@
 
   function closeMenu() {
     const trigger = findTrigger()
-    if (trigger?.getAttribute('aria-expanded') === 'true') {
+    if (trigger?.getAttribute('aria-expanded') === 'true' || trigger?.getAttribute('data-state') === 'open') {
       trigger.click()
       return
     }
@@ -1625,10 +1625,46 @@
     } catch { return '' }
   }
 
+  function nativeInputBox(composer) {
+    const fromFiber = fiberValue(composer || findComposer(), v => v?.inputBoxRef?.current)?.inputBoxRef?.current
+    if (fromFiber) return fromFiber
+    try { return globalThis.__agyNativeAdapter?.findComposer?.(composer)?.box || null } catch { return null }
+  }
+
+  function clearComposerAttachments(composer) {
+    try {
+      const box = nativeInputBox(composer)
+      if (typeof box?.setMediaAttachments === 'function') box.setMediaAttachments([])
+    } catch {}
+  }
+
   async function extractComposerAttachments(composer) {
     if (!composer) return { images: [], hasUnsupported: false }
     const images = []
     let hasUnsupported = false
+    try {
+      const nativeMedia = nativeInputBox(composer)?.getMediaAttachments?.()
+      if (Array.isArray(nativeMedia) && nativeMedia.length) {
+        for (const item of nativeMedia) {
+          const mime = String(item?.mimeType || item?.inlineData?.mimeType || '').toLowerCase()
+          const b64 = String(item?.inlineData?.data || item?.base64 || '').trim()
+          const directUrl = String(item?.dataUrl || item?.url || '').trim()
+          if (/^image\/(?:png|jpeg|jpg|webp|gif)$/.test(mime) && b64) {
+            const normMime = mime === 'image/jpg' ? 'image/jpeg' : mime
+            const dataUrl = `data:${normMime};base64,${b64}`
+            if (images.length < MAX_ATTACH_IMAGES && dataUrl.length <= 5_600_000) images.push(dataUrl)
+            else hasUnsupported = true
+          } else if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(directUrl)) {
+            const norm = directUrl.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,')
+            if (images.length < MAX_ATTACH_IMAGES && norm.length <= 5_600_000) images.push(norm)
+            else hasUnsupported = true
+          } else {
+            hasUnsupported = true
+          }
+        }
+        return { images, hasUnsupported }
+      }
+    } catch {}
     const imgNodes = [...composer.querySelectorAll('img')]
       .filter(img => !img.closest?.('[data-agy-ext-root], [data-agy-powertools-root]'))
     for (const img of imgNodes) {
@@ -1693,6 +1729,7 @@
       if (clearFromComposer) {
         const ed = findEditor(composer) || findEditor()
         if (ed) clearEditor(ed)
+        if (images.length) clearComposerAttachments(composer)
       }
       targetConvId = conversationId()
       if (landing) {
@@ -1771,6 +1808,7 @@
       conversationId: targetConvId,
       ref: selected.ref,
       reasoning,
+      locale,
       toolsMode: state.mixConfig?.chatToolsMode || 'web_readonly',
       messages: contextMessages,
       ...(images.length ? { images } : {}),
@@ -1794,7 +1832,8 @@
     const selected = state.selected
     if (!editor || !selected) return
     const prompt = (editor.innerText || '').trim()
-    const hasImg = Boolean(activeComposer?.querySelector?.('img:not([data-agy-ext-root] img)'))
+    const hasNativeMedia = (() => { try { return (nativeInputBox(activeComposer)?.getMediaAttachments?.()?.length || 0) > 0 } catch { return false } })()
+    const hasImg = hasNativeMedia || Boolean(activeComposer?.querySelector?.('img:not([data-agy-ext-root] img)'))
     if (!prompt && !hasImg) return
     await dispatchPrompt(prompt, selected, state.reasoning, { clearFromComposer: true, composer: activeComposer })
   }

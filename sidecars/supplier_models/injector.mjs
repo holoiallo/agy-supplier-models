@@ -7,7 +7,7 @@ import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import { defaultMixStore, loadMixConfig, saveMixConfig } from './mix_settings.mjs'
 import { cleanImages, formatProtocolMessages, loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
 
-import { normalizePreferredLocale, renderSupplierRuntime } from './i18n.mjs'
+import { createLocale, normalizePreferredLocale, renderSupplierRuntime } from './i18n.mjs'
 
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
 
@@ -389,6 +389,8 @@ export function createSupplierInjector({
       const mixCfg = loadMixConfig(mixStore)
       const toolsMode = String(payload.toolsMode || mixCfg.chatToolsMode || 'web_readonly')
       const baseSystem = String(payload.system || '').slice(0, 4000)
+      const reqLocale = createLocale(payload.locale || preferredLocale)
+      const noticeText = msg => reqLocale.diagnostic(msg)
 
       if (toolsMode === 'off') {
         try {
@@ -404,7 +406,7 @@ export function createSupplierInjector({
           })
         } catch (err) {
           if (hasImages && !answer && isImagesUnsupportedError(err?.message || err)) {
-            pushDelta('> 当前模型不支持图片输入，已自动回退为纯文本回答。\n\n')
+            pushDelta(`> ${noticeText('当前模型不支持图片输入，已自动回退为纯文本回答。')}\n\n`)
             await streamCompletion({
               ref,
               messages: textOnlyMessages(),
@@ -477,7 +479,7 @@ export function createSupplierInjector({
             if (turn === 1 && !answer && hasImages && !imagesStripped && isImagesUnsupportedError(err?.message || err)) {
               imagesStripped = true
               protocolMessages = formatProtocolMessages(textOnlyMessages(), provider.protocol)
-              pushDelta('> 当前模型不支持图片输入，已自动回退为纯文本回答。\n\n')
+              pushDelta(`> ${noticeText('当前模型不支持图片输入，已自动回退为纯文本回答。')}\n\n`)
               turn -= 1
               continue
             }
@@ -521,7 +523,7 @@ export function createSupplierInjector({
             if (!answer.trim()) {
               throw new Error('供应商结束了响应流，但未返回回答或工具调用。')
             }
-            pushDelta('\n\n> 供应商在后续轮次未返回回答，请重试或更换模型。')
+            pushDelta(`\n\n> ${noticeText('供应商在后续轮次未返回回答，请重试或更换模型。')}`)
             needsAnswer = false
             break
           }
@@ -541,7 +543,7 @@ export function createSupplierInjector({
         if (needsAnswer) {
           const notice = '已达到工具调用轮次上限，请缩小请求范围或继续提问。'
           if (!answer.trim()) throw new Error(notice)
-          pushDelta(`\n\n> ${notice}`)
+          pushDelta(`\n\n> ${noticeText(notice)}`)
         }
       }
 

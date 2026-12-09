@@ -1020,12 +1020,25 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     const env = createHarness()
     const sendBtn = env.composer.appendChild(env.doc.createElement('button'))
     sendBtn.setAttribute('data-testid', 'send-button')
+    let clearedMedia = null
+    const origBoxFiber = env.composer.__reactFiber$test
+    env.composer.__reactFiber$test = {
+      tag: 10,
+      memoizedProps: {
+        value: {
+          ...origBoxFiber.memoizedProps.value,
+          inputBoxRef: { current: { setMediaAttachments: list => { clearedMedia = list } } },
+        },
+      },
+      return: null,
+    }
     env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
 
     const png = 'data:image/png;base64,iVBORw0KGgo='
     const imgEl = env.composer.appendChild(env.doc.createElement('img'))
     imgEl.setAttribute('src', png)
     await env.sendText('check screenshot')
+    assert.ok(clearedMedia && clearedMedia.length === 0, 'sending image attachment should clear native media attachments')
     assert.equal(env.bridgeCalls.length, 1)
     assert.deepEqual(env.bridgeCalls[0].images, [png])
     const storedHist = JSON.parse(env.localStorage.getItem('agySupplierHistory:convA'))
