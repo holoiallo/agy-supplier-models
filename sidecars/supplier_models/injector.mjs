@@ -319,7 +319,12 @@ export function createSupplierInjector({
     if (entry.aborts.has(id)) return
 
     const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(new Error('供应商调用超时（300 秒）')), 300_000)
+    const timeout = setTimeout(() => controller.abort(new Error('供应商调用超时（20 分钟）')), 1_200_000)
+    const heartbeatTimer = setInterval(() => {
+      if (finished || controller.signal.aborted) return
+      void evaluate(entry, `globalThis.__agySupplierHost?.heartbeat?.(${JSON.stringify(id)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
+    }, 15_000)
+    heartbeatTimer.unref?.()
     entry.aborts.set(id, controller)
     entry.requestMeta.set(id, { convId })
 
@@ -447,6 +452,7 @@ export function createSupplierInjector({
         let lengthRetries = 0
         let continuing = false
 
+        let lastToolProgressAt = 0
         for (let turn = 1; turn <= MAX_CHAT_TOOL_TURNS; turn++) {
           if (turn > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages)
           let sepAdded = false
@@ -458,6 +464,14 @@ export function createSupplierInjector({
               pushDelta('\n\n')
             }
             pushDelta(d)
+          }
+          const onToolDelta = info => {
+            if (finished || controller.signal.aborted || !info?.name || !(info.argsChars > 0)) return
+            const now = Date.now()
+            if (now - lastToolProgressAt < 700) return
+            lastToolProgressAt = now
+            const statusText = noticeText(`正在生成参数 (${info.argsChars} 字)`)
+            void evaluate(entry, `globalThis.__agySupplierHost?.heartbeat?.(${JSON.stringify(id)}, ${JSON.stringify(convId)}, ${JSON.stringify(`${info.name} · ${statusText}`)}) ? 1 : 0`).catch(() => {})
           }
 
           let res
@@ -474,6 +488,7 @@ export function createSupplierInjector({
               providers,
               onDelta: onTurnDelta,
               onReasoning: pushReasoning,
+              onToolDelta,
             })
           } catch (err) {
             if (turn === 1 && !answer && hasImages && !imagesStripped && isImagesUnsupportedError(err?.message || err)) {
@@ -577,6 +592,7 @@ export function createSupplierInjector({
       }
     } finally {
       clearTimeout(timeout)
+      clearInterval(heartbeatTimer)
       entry.aborts.delete(id)
       entry.requestMeta.delete(id)
     }

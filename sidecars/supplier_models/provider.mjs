@@ -357,7 +357,10 @@ export function extractReasoning(provider, payload) {
   if (provider.protocol === 'openai') {
     const delta = payload?.choices?.[0]?.delta
     const message = payload?.choices?.[0]?.message
-    return textFrom(delta?.reasoning_content ?? delta?.reasoning ?? message?.reasoning_content ?? message?.reasoning)
+    return textFrom(
+      delta?.reasoning_content ?? delta?.reasoning ?? delta?.thinking ?? delta?.reasoning_details
+      ?? message?.reasoning_content ?? message?.reasoning ?? message?.thinking ?? message?.reasoning_details,
+    )
   }
   if (provider.protocol === 'openai-responses') {
     if (payload?.type === 'response.reasoning_summary_text.delta' || payload?.type === 'response.reasoning_text.delta') {
@@ -497,7 +500,7 @@ function createThinkSplitter(emitReasoning, emitDelta) {
   }
 }
 
-export async function streamCompletion({ ref, messages, system, reasoning = '', onDelta, onReasoning, signal, providers = loadCatalog() }) {
+export async function streamCompletion({ ref, messages, system, reasoning = '', onDelta, onReasoning, onActivity, signal, providers = loadCatalog() }) {
   const provider = findModel(ref, providers)
   const { url, headers } = endpointFor(provider)
   const res = await fetch(url, {
@@ -572,6 +575,7 @@ export async function streamCompletion({ ref, messages, system, reasoning = '', 
   while (true) {
     const { done, value } = await reader.read()
     if (done) break
+    onActivity?.()
     let chunkText = decoder.decode(value, { stream: true })
     if (firstChunk) {
       firstChunk = false
@@ -854,8 +858,10 @@ export async function streamTurnWithTools({
   tools = [],
   onDelta,
   onReasoning,
+  onToolDelta,
+  onActivity,
   signal,
-  idleTimeoutMs = 90_000,
+  idleTimeoutMs = 240_000,
   providers = loadCatalog(),
 }) {
   const provider = typeof ref === 'object' && ref?.protocol ? ref : resolveModelRef(ref, providers)
@@ -942,6 +948,7 @@ export async function streamTurnWithTools({
           if (typeof tc?.function?.arguments === 'string') cur.args += tc.function.arguments
           else if (tc?.function?.arguments && typeof tc.function.arguments === 'object') cur.args = JSON.stringify(tc.function.arguments)
           oaiToolMap.set(idx, cur)
+          if (cur.name) onToolDelta?.({ index: idx, id: cur.id, name: cur.name, argsChars: cur.args.length })
         }
         return
       }
@@ -954,11 +961,16 @@ export async function streamTurnWithTools({
         const dText = extractDelta(provider, payload, { streaming: true })
         if (dText) emit(dText)
         if (payload?.type === 'response.output_item.added' && payload?.item?.id) {
-          respItemsById.set(payload.item.id, { ...payload.item, arguments: payload.item.arguments || '' })
+          const item = { ...payload.item, arguments: payload.item.arguments || '' }
+          respItemsById.set(payload.item.id, item)
+          if (item.type === 'function_call' && item.name) {
+            onToolDelta?.({ index: respItemsById.size - 1, id: item.call_id || item.id, name: item.name, argsChars: String(item.arguments || '').length })
+          }
         } else if (payload?.type === 'response.function_call_arguments.delta' && payload?.item_id) {
           const cur = respItemsById.get(payload.item_id) || { type: 'function_call', id: payload.item_id, call_id: payload.item_id, name: '', arguments: '' }
           cur.arguments = `${cur.arguments || ''}${payload.delta || ''}`
           respItemsById.set(payload.item_id, cur)
+          if (cur.name) onToolDelta?.({ index: 0, id: cur.call_id || cur.id, name: cur.name, argsChars: cur.arguments.length })
         } else if (payload?.type === 'response.output_item.done' && payload?.item?.id) {
           respItemsById.set(payload.item.id, payload.item)
         } else if (['response.completed', 'response.incomplete'].includes(payload?.type) && Array.isArray(payload?.response?.output)) {
@@ -972,7 +984,11 @@ export async function streamTurnWithTools({
         if (sr) finishReason = String(sr)
         if (payload?.type === 'content_block_start' && payload?.content_block) {
           const idx = payload.index ?? anthBlocks.size
-          anthBlocks.set(idx, { ...payload.content_block, _json: '' })
+          const block = { ...payload.content_block, _json: '' }
+          anthBlocks.set(idx, block)
+          if (block.type === 'tool_use' && block.name) {
+            onToolDelta?.({ index: idx, id: block.id || '', name: block.name, argsChars: 0 })
+          }
         } else if (payload?.type === 'content_block_delta') {
           const idx = payload.index ?? 0
           const block = anthBlocks.get(idx)
@@ -986,6 +1002,9 @@ export async function streamTurnWithTools({
             if (block) block.text = `${block.text || ''}${t}`
           } else if (payload?.delta?.type === 'input_json_delta' && block) {
             block._json = `${block._json || ''}${payload.delta.partial_json || ''}`
+            if (block.type === 'tool_use' && block.name) {
+              onToolDelta?.({ index: idx, id: block.id || '', name: block.name, argsChars: block._json.length })
+            }
           }
         } else if (payload?.type === 'content_block_stop') {
           const block = anthBlocks.get(payload.index)
@@ -1018,6 +1037,7 @@ export async function streamTurnWithTools({
       const { done, value } = await reader.read()
       if (done) break
       bumpIdle()
+      onActivity?.()
       let chunkText = decoder.decode(value, { stream: true })
       if (firstChunk) {
         firstChunk = false

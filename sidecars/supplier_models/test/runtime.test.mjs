@@ -1059,7 +1059,9 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.equal(escPrevented, true)
     assert.equal(env.bridgeCalls.at(-1).type, 'abort')
     const reqId = env.bridgeCalls[0].requestId
+    assert.equal(env.sandbox.__agySupplierHost.heartbeat(reqId, 'convA'), true)
     env.sandbox.__agySupplierHost.complete(reqId, '- [x] Done\n- [ ] Todo\n***Both***', 'convA', 'thought')
+    assert.equal(env.sandbox.__agySupplierHost.error(reqId, 'late timeout should be ignored', 'convA'), false)
     assert.equal(env.composer.getAttribute('data-agy-supplier-generating'), null)
     assert.equal(env.composer.querySelector('[data-agy-supplier-composer-stop]'), null)
     const html = env.doc.querySelector('.agy-supplier-body').innerHTML

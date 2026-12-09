@@ -498,4 +498,24 @@ describe('provider.mjs streaming, reasoning, and error handling', () => {
       { text: 'describe this' },
     ])
   })
+
+  it('emits onToolDelta progress while streaming large OpenAI tool_calls arguments', async () => {
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write_file","arguments":"{\\"path\\":\\"demo.html\\","}}]}}]}\n\n')
+      res.write('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"content\\":\\"<html>AAA</html>\\"}"}}]}}]}\n\n')
+      res.end('data: [DONE]\n\n')
+    }
+    const progress = []
+    const res = await streamTurnWithTools({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'build demo' }],
+      tools: [{ name: 'write_file', description: 'write', parameters: { type: 'object' } }],
+      providers: mkProviders('openai'),
+      onToolDelta: info => progress.push(info),
+    })
+    assert.equal(res.toolCalls[0].name, 'write_file')
+    assert.equal(progress.length, 2)
+    assert.ok(progress[1].argsChars > progress[0].argsChars)
+  })
 })

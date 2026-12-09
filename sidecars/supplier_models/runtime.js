@@ -1,5 +1,5 @@
 (({ locale, setting, t, diagnostic }) => {
-  const VERSION = '1.7.0'
+  const VERSION = '1.7.1'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
@@ -1554,8 +1554,9 @@
     const timer = setTimeout(() => {
       state.watchdogs.delete(requestId)
       if (!state.pending.has(requestId)) return
+      try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'abort', requestId })) } catch {}
       hostApi.error(requestId, "供应商响应长时间无活动，已自动中止", convId)
-    }, 190_000)
+    }, 300_000)
     timer.unref?.()
     state.watchdogs.set(requestId, timer)
   }
@@ -2023,14 +2024,34 @@
       }
       return true
     },
+    heartbeat(requestId, convId, statusText = '') {
+      if (!state.pending.has(requestId)) return false
+      const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
+      touchWatchdog(requestId, targetConvId)
+      if (statusText && targetConvId === conversationId()) {
+        const live = state.liveTurns.get(requestId)
+        if (live && !live.turn.answer) {
+          const body = document.querySelector(`[data-agy-supplier-turn="${safeEscape(requestId)}"] .agy-supplier-body`)
+          if (body) {
+            body.textContent = diagnostic(statusText)
+            const caret = document.createElement('span')
+            caret.className = 'agy-supplier-caret'
+            body.appendChild(caret)
+          }
+        }
+      }
+      return true
+    },
     complete(requestId, text, convId, trace) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       const live = state.liveTurns.get(requestId)
+      if (!state.pending.has(requestId) && !live) return false
       state.pending.delete(requestId)
       state.requestConversations.delete(requestId)
       clearRequestTimers(requestId)
       const now = Date.now()
-      const patch = { answer: text || '', pending: false, error: null, stopped: false, durationMs: Math.max(0, now - (live?.startedAt || live?.turn?.at || now)) }
+      const storedAt = live?.startedAt || live?.turn?.at || readHistory(historyKeyFor(targetConvId)).find(t => t.id === requestId)?.at || now
+      const patch = { answer: text || '', pending: false, error: null, stopped: false, durationMs: Math.max(0, now - storedAt) }
       if (trace) patch.trace = trace
       else if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
@@ -2043,11 +2064,13 @@
     stopped(requestId, convId) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       const live = state.liveTurns.get(requestId)
+      if (!state.pending.has(requestId) && !live) return false
       state.pending.delete(requestId)
       state.requestConversations.delete(requestId)
       clearRequestTimers(requestId)
       const now = Date.now()
-      const patch = { pending: false, error: null, stopped: true, durationMs: Math.max(0, now - (live?.startedAt || live?.turn?.at || now)) }
+      const storedAt = live?.startedAt || live?.turn?.at || readHistory(historyKeyFor(targetConvId)).find(t => t.id === requestId)?.at || now
+      const patch = { pending: false, error: null, stopped: true, durationMs: Math.max(0, now - storedAt) }
       if (live?.turn?.answer) patch.answer = live.turn.answer
       if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
@@ -2060,11 +2083,13 @@
     error(requestId, message, convId) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       const live = state.liveTurns.get(requestId)
+      if (!state.pending.has(requestId) && !live) return false
       state.pending.delete(requestId)
       state.requestConversations.delete(requestId)
       clearRequestTimers(requestId)
       const now = Date.now()
-      const patch = { pending: false, error: String(message || "供应商调用失败"), stopped: false, durationMs: Math.max(0, now - (live?.startedAt || live?.turn?.at || now)) }
+      const storedAt = live?.startedAt || live?.turn?.at || readHistory(historyKeyFor(targetConvId)).find(t => t.id === requestId)?.at || now
+      const patch = { pending: false, error: String(message || "供应商调用失败"), stopped: false, durationMs: Math.max(0, now - storedAt) }
       if (live?.turn?.answer) patch.answer = live.turn.answer
       if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
@@ -2395,6 +2420,7 @@
     delta: (id, text, convId) => hostApi.delta(id, text, convId),
     reasoning: (id, text, convId) => hostApi.reasoning(id, text, convId),
     toolEvent: (id, ev, convId) => hostApi.toolEvent(id, ev, convId),
+    heartbeat: (id, convId, statusText) => hostApi.heartbeat(id, convId, statusText),
     stopped: (id, convId) => hostApi.stopped(id, convId),
     complete: (id, text, convId, trace) => hostApi.complete(id, text, convId, trace),
     error: (id, message, convId) => hostApi.error(id, message, convId),
