@@ -1,5 +1,5 @@
 (({ locale, setting, t, diagnostic }) => {
-  const VERSION = '1.7.1'
+  const VERSION = '1.7.2'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 

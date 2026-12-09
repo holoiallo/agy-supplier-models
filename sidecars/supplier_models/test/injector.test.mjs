@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { compactProtocolToolOutputs, createSupplierInjector } from '../injector.mjs'
-import { SIDE_PANEL_HTML } from '../main.mjs'
+import { SIDE_PANEL_HTML, snapshotCoreFiles } from '../main.mjs'
 
 const PKG_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
 
@@ -555,5 +555,21 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     }
     const fbEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r_vision_fb"'))
     assert.ok(fbEv && fbEv.expr.includes('vision-text-fallback-ok'))
+  })
+
+  it('ignores atime/metadata touches in snapshotCoreFiles and only changes when content changes', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-watch-'))
+    const file = path.join(tmp, 'health.mjs')
+    fs.writeFileSync(file, 'export const a = 1\n')
+    const s1 = snapshotCoreFiles(tmp)
+    // Simulate Windows NTFS atime / metadata update without changing bytes
+    const now = new Date()
+    fs.utimesSync(file, new Date(now.getTime() + 5000), new Date(now.getTime() + 5000))
+    const s2 = snapshotCoreFiles(tmp)
+    assert.equal(s2, s1, 'metadata/atime touch must NOT trigger sidecar reload')
+    fs.writeFileSync(file, 'export const a = 2\n')
+    const s3 = snapshotCoreFiles(tmp)
+    assert.notEqual(s3, s1, 'real content change must be detected')
+    fs.rmSync(tmp, { recursive: true, force: true })
   })
 })

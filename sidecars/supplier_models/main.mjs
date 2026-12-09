@@ -1,5 +1,6 @@
-import { readFileSync, realpathSync, watch } from 'node:fs'
-import { dirname } from 'node:path'
+import { createHash } from 'node:crypto'
+import { readdirSync, readFileSync, realpathSync, watch } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { listAgentSessions } from './agent.mjs'
 import { loadHealthStore, resetHealth } from './health.mjs'
@@ -11,6 +12,19 @@ import { localeExpression, readPreferredLocale } from './i18n.mjs'
 const here = dirname(fileURLToPath(import.meta.url))
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
 const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
+
+export function snapshotCoreFiles(dir = here) {
+  const out = {}
+  try {
+    for (const name of readdirSync(dir).sort()) {
+      if (!CORE_FILES.test(name)) continue
+      try {
+        out[name] = createHash('sha256').update(readFileSync(join(dir, name))).digest('hex')
+      } catch {}
+    }
+  } catch {}
+  return JSON.stringify(out)
+}
 const isMain = (() => {
   try { return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)) }
   catch { return false }
@@ -407,8 +421,31 @@ if (isMain) {
     }
   }
 
+  const initialCoreSnapshot = snapshotCoreFiles(here)
   let reloadTimer = null
+  let deferTimer = null
   let reloading = false
+  const triggerReloadWhenIdle = () => {
+    if (reloading) return
+    if (injector.activeRequests?.() > 0) {
+      if (!deferTimer) {
+        deferTimer = setInterval(() => {
+          if (reloading) { clearInterval(deferTimer); deferTimer = null; return }
+          if ((injector.activeRequests?.() || 0) === 0) {
+            clearInterval(deferTimer)
+            deferTimer = null
+            triggerReloadWhenIdle()
+          }
+        }, 2000)
+        deferTimer.unref?.()
+      }
+      return
+    }
+    reloading = true
+    console.log('[agy-supplier] core file contents changed; restarting sidecar')
+    injector.stop()
+    setTimeout(() => process.exit(0), 200)
+  }
   try {
     const watcher = watch(here, (_eventType, filename) => {
       if (reloading) return
@@ -416,10 +453,8 @@ if (isMain) {
       clearTimeout(reloadTimer)
       reloadTimer = setTimeout(() => {
         if (reloading) return
-        reloading = true
-        console.log('[agy-supplier] files changed; restarting sidecar')
-        injector.stop()
-        setTimeout(() => process.exit(0), 200)
+        if (snapshotCoreFiles(here) === initialCoreSnapshot) return
+        triggerReloadWhenIdle()
       }, 300)
     })
     watcher.unref?.()

@@ -696,6 +696,11 @@ export function createSupplierInjector({
 
   return {
     setCatalog() { catalogPushRevision++; void tick() },
+    activeRequests() {
+      let count = 0
+      for (const entry of sockets.values()) count += entry.aborts.size
+      return count
+    },
     setWorkspace(dir) {
       activeWorkspace = String(dir || '').trim()
       return activeWorkspace
