@@ -11,7 +11,7 @@ import { localeExpression, readPreferredLocale } from './i18n.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
-const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
+const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|history_store\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
 
 export function snapshotCoreFiles(dir = here) {
   const out = {}
@@ -103,6 +103,10 @@ code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-bre
 .pill::after{content:'';position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .18s cubic-bezier(.2,.8,.2,1)}
 .switch[aria-checked="true"] .pill{background:var(--ag-ok)}.switch[aria-checked="true"] .pill::after{transform:translateX(13px)}
 .tools-seg{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:4px 0}
+.ws-wrap{display:flex;flex-direction:column;gap:4px;padding:6px 0 2px}
+.ws-row{display:flex;gap:6px;align-items:center}
+.ws-input{flex:1;min-width:0;appearance:none;background:var(--ag-surface);border:1px solid var(--ag-border);color:var(--ag-fg);border-radius:6px;padding:4px 8px;font:11.5px/16px ui-monospace,Consolas,monospace;outline:none}
+.ws-input:focus{border-color:color-mix(in srgb,var(--ag-fg) 40%,transparent)}
 .prov-title{font-size:11px;font-weight:500;color:var(--ag-muted);margin:6px 0 2px}
 .model-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0}
 .model-name{display:flex;align-items:center;gap:8px;min-width:0;flex:1;font-size:12.5px}
@@ -233,6 +237,41 @@ function makeMaxTurnsRow(currentMax) {
   wrap.append(left, seg)
   return wrap
 }
+function makeWorkspaceRow(defaultWs) {
+  const wrap = el('div', 'ws-wrap')
+  wrap.append(el('div', 'sw-title', t("默认工作目录")), el('div', 'muted', t("未打开项目时用于本地读写与命令")))
+  const row = el('div', 'ws-row')
+  const inp = el('input', 'ws-input')
+  inp.type = 'text'
+  inp.value = defaultWs || ''
+  inp.placeholder = t("输入本地文件夹路径，例如 D:/project")
+  const saveBtn = el('button', 'btn', t("保存"))
+  saveBtn.type = 'button'
+  saveBtn.addEventListener('click', async () => {
+    saveBtn.disabled = true
+    try {
+      await postApi('/api/mix', { defaultWorkspace: inp.value.trim() })
+      document.getElementById('probeNote').textContent = inp.value.trim() ? t("已保存工作目录") : t("已清除默认工作目录")
+      await tick(true)
+    } catch (e) { document.getElementById('probeNote').textContent = t("更新失败：") + e.message }
+    finally { saveBtn.disabled = false }
+  })
+  const clearBtn = el('button', 'btn', t("清除"))
+  clearBtn.type = 'button'
+  clearBtn.addEventListener('click', async () => {
+    clearBtn.disabled = true
+    try {
+      inp.value = ''
+      await postApi('/api/mix', { defaultWorkspace: '' })
+      document.getElementById('probeNote').textContent = t("已清除默认工作目录")
+      await tick(true)
+    } catch (e) { document.getElementById('probeNote').textContent = t("更新失败：") + e.message }
+    finally { clearBtn.disabled = false }
+  })
+  row.append(inp, saveBtn, clearBtn)
+  wrap.appendChild(row)
+  return wrap
+}
 function renderHealth(d) {
   const box = document.getElementById('healthList')
   const health = d.health || {}
@@ -310,23 +349,26 @@ async function tick(force = false) {
     document.getElementById('statusMain').replaceChildren(...mainNodes)
 
     const mix = d.mixConfig || {}
-    const mixNodes = [
-      makeSwitch('blindReviewMix', t("交叉复核"), t("复杂任务自动找其他模型一起把关"), Boolean(mix.blindReviewMix)),
-      makeSwitch('swarmMix', t("蜂群协作"), t("开蜂群时自动让外接模型参与分工"), Boolean(mix.swarmMix)),
-      makeToolsRow(mix.chatToolsMode || 'web_readonly'),
-      makeMaxTurnsRow(mix.maxChatToolTurns || 30),
-    ]
-    const shortRef = r => String(r || '').split('::').slice(1).join('::') || String(r || '')
-    if (Array.isArray(mix.blindReviewPreferred) && mix.blindReviewPreferred.length) {
-      mixNodes.push(el('div', 'muted', t("盲评优先: ") + mix.blindReviewPreferred.map(shortRef).join(' → ')))
+    if (!document.activeElement?.classList?.contains?.('ws-input')) {
+      const mixNodes = [
+        makeSwitch('blindReviewMix', t("交叉复核"), t("复杂任务自动找其他模型一起把关"), Boolean(mix.blindReviewMix)),
+        makeSwitch('swarmMix', t("蜂群协作"), t("开蜂群时自动让外接模型参与分工"), Boolean(mix.swarmMix)),
+        makeToolsRow(mix.chatToolsMode || 'web_readonly'),
+        makeMaxTurnsRow(mix.maxChatToolTurns || 30),
+        makeWorkspaceRow(mix.defaultWorkspace || ''),
+      ]
+      const shortRef = r => String(r || '').split('::').slice(1).join('::') || String(r || '')
+      if (Array.isArray(mix.blindReviewPreferred) && mix.blindReviewPreferred.length) {
+        mixNodes.push(el('div', 'muted', t("盲评优先: ") + mix.blindReviewPreferred.map(shortRef).join(' → ')))
+      }
+      if (Array.isArray(mix.swarmPreferred) && mix.swarmPreferred.length) {
+        mixNodes.push(el('div', 'muted', t("蜂群优先: ") + mix.swarmPreferred.map(shortRef).join(' → ')))
+      }
+      if (Array.isArray(mix.excludeFromAutoMix) && mix.excludeFromAutoMix.length) {
+        mixNodes.push(el('div', 'muted', t("仅手选: ") + mix.excludeFromAutoMix.map(shortRef).join(', ')))
+      }
+      document.getElementById('mixBox').replaceChildren(...mixNodes)
     }
-    if (Array.isArray(mix.swarmPreferred) && mix.swarmPreferred.length) {
-      mixNodes.push(el('div', 'muted', t("蜂群优先: ") + mix.swarmPreferred.map(shortRef).join(' → ')))
-    }
-    if (Array.isArray(mix.excludeFromAutoMix) && mix.excludeFromAutoMix.length) {
-      mixNodes.push(el('div', 'muted', t("仅手选: ") + mix.excludeFromAutoMix.map(shortRef).join(', ')))
-    }
-    document.getElementById('mixBox').replaceChildren(...mixNodes)
     renderHealth(d)
     renderSessions(d)
   } catch (e) {
@@ -422,6 +464,7 @@ if (isMain) {
           ...(typeof data?.swarmMix === 'boolean' ? { swarmMix: data.swarmMix } : {}),
           ...(data?.chatToolsMode ? { chatToolsMode: String(data.chatToolsMode) } : {}),
           ...(data?.maxChatToolTurns !== undefined ? { maxChatToolTurns: data.maxChatToolTurns } : {}),
+          ...(typeof data?.defaultWorkspace === 'string' ? { defaultWorkspace: data.defaultWorkspace } : {}),
           ...(Array.isArray(data?.blindReviewPreferred) ? { blindReviewPreferred: data.blindReviewPreferred } : {}),
           ...(Array.isArray(data?.swarmPreferred) ? { swarmPreferred: data.swarmPreferred } : {}),
           ...(Array.isArray(data?.excludeFromAutoMix) ? { excludeFromAutoMix: data.excludeFromAutoMix } : {}),

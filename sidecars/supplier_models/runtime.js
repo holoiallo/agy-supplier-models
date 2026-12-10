@@ -1,5 +1,5 @@
 (({ locale, setting, t, diagnostic }) => {
-  const VERSION = '1.7.5'
+  const VERSION = '1.7.6'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
@@ -36,6 +36,10 @@
     timer: null,
     landingTimer: null,
     lastConversationId: '',
+    lastSyncedWorkspace: '',
+    hydratedConvs: new Set(),
+    historySyncTimers: new Map(),
+    uiState: { lastSelection: '', selections: {}, reasoning: {} },
     bridgeReady: false,
     creating: false,
   }
@@ -237,8 +241,67 @@
     return native.length ? native : collectDomDialog()
   }
 
-  function selectedLandingProject() {
-    const store = fiberValue(findComposer(), v => typeof v?.store?.getState === 'function')?.store
+  function normalizeWorkspaceUri(raw) {
+    const s = String(raw || '').trim()
+    if (!s) return ''
+    if (/^file:\/\/\//i.test(s)) return s.replace(/^file:\/\/\/([a-zA-Z])%3A/i, 'file:///$1:')
+    if (/^[a-zA-Z]:[\\/]/.test(s) || /^\//.test(s)) return s
+    return ''
+  }
+
+  function resolveActiveWorkspaceUri(anchor) {
+    try {
+      const agent = nativeAgentState()
+      const cand = agent?.trajectory?.metadata?.workspaces?.[0]?.workspaceFolderAbsoluteUri
+        || agent?.workspaces?.[0]?.workspaceFolderAbsoluteUri
+        || agent?.workspaceUris?.[0]
+        || agent?.metadata?.workspaceUris?.[0]
+      const norm = normalizeWorkspaceUri(cand)
+      if (norm) return norm
+    } catch {}
+    try {
+      const store = fiberValue(anchor || findComposer(), v => typeof v?.store?.getState === 'function')?.store
+      const st = store?.getState?.()
+      const projects = Array.isArray(st?.sidebarProjects?.projects) ? st.sidebarProjects.projects : []
+      const urlProject = new URLSearchParams(location.search || '').get('project')
+      if (urlProject && urlProject !== 'outside-of-project') {
+        const match = projects.find(p => p?.id === urlProject)
+        const uri = Array.isArray(match?.folderUris) ? normalizeWorkspaceUri(match.folderUris[0]) : ''
+        if (uri) return uri
+      }
+      const cid = conversationId()
+      if (cid && cid !== '/') {
+        const direct = st?.cascades?.[cid]?.workspaceUris?.[0]
+          || st?.trajectory?.cascades?.[cid]?.workspaceUris?.[0]
+          || st?.newConvoWorkspace?.workspaceUrisByCascadeId?.[cid]?.[0]
+          || st?.trajectorySummaries?.summaries?.[cid]?.workspaces?.[0]?.workspaceFolderAbsoluteUri
+        const normDirect = normalizeWorkspaceUri(direct)
+        if (normDirect) return normDirect
+        for (const p of projects) {
+          const ids = p?.cascadeIds || p?.conversationIds || []
+          const convs = p?.conversations || []
+          if ((Array.isArray(ids) && ids.includes(cid)) || (Array.isArray(convs) && convs.some(c => (c?.id || c?.cascadeId) === cid))) {
+            const uri = Array.isArray(p?.folderUris) ? normalizeWorkspaceUri(p.folderUris[0]) : ''
+            if (uri) return uri
+          }
+        }
+      }
+      const landing = selectedLandingProject(anchor)
+      if (landing?.workspaceUris?.[0]) return landing.workspaceUris[0]
+    } catch {}
+    return ''
+  }
+
+  function syncWorkspaceToSidecar(anchor) {
+    if (!ensureBindings()) return
+    const cwd = resolveActiveWorkspaceUri(anchor)
+    if (!cwd || cwd === state.lastSyncedWorkspace) return
+    state.lastSyncedWorkspace = cwd
+    try { globalThis.__agySupplierBridge(JSON.stringify({ type: 'setWorkspace', cwd })) } catch {}
+  }
+
+  function selectedLandingProject(anchor) {
+    const store = fiberValue(anchor || findComposer(), v => typeof v?.store?.getState === 'function')?.store
     try {
       const state = store?.getState()
       const urlProject = new URLSearchParams(location.search || '').get('project')
@@ -337,6 +400,11 @@
         localStorage.removeItem(LAST_SELECTION_KEY)
       }
     } catch {}
+    syncUiStateToSidecar({
+      conversationId: conversationId(),
+      selectedRef: selection ? selection.ref : '',
+      lastSelection: selection ? selection.ref : '',
+    })
     applyTrigger()
     refreshMenu(true)
     syncComposerGenerating()
@@ -354,6 +422,7 @@
       if (state.reasoning) localStorage.setItem(reasoningKey(state.selected.ref), state.reasoning)
       else localStorage.removeItem(reasoningKey(state.selected.ref))
     } catch {}
+    syncUiStateToSidecar({ reasoningRef: state.selected.ref, reasoning: state.reasoning })
     applyTrigger()
     refreshMenu(true)
     syncComposerGenerating()
@@ -367,11 +436,40 @@
       localStorage.removeItem(selectionKey())
       localStorage.removeItem(LAST_SELECTION_KEY)
     } catch {}
+    syncUiStateToSidecar({ conversationId: conversationId(), selectedRef: '', lastSelection: '' })
     setTimeout(() => {
       applyTrigger()
       refreshMenu(true)
       syncComposerGenerating()
     }, 0)
+  }
+  function syncUiStateToSidecar(patch) {
+    if (!patch || !ensureBindings()) return
+    try { globalThis.__agySupplierBridge(JSON.stringify({ type: 'saveUiState', ...patch })) } catch {}
+  }
+  function syncHistoryToSidecar(convId, turns, immediate = false) {
+    const clean = String(convId || '').trim()
+    if (!/^[a-zA-Z0-9_-]{1,120}$/.test(clean)) return
+    const prevTimer = state.historySyncTimers.get(clean)
+    if (prevTimer) { clearTimeout(prevTimer); state.historySyncTimers.delete(clean) }
+    const send = () => {
+      state.historySyncTimers.delete(clean)
+      if (!ensureBindings()) return
+      try { globalThis.__agySupplierBridge(JSON.stringify({ type: 'saveHistory', conversationId: clean, turns })) } catch {}
+    }
+    if (immediate) send()
+    else {
+      const t = setTimeout(send, 400)
+      t.unref?.()
+      state.historySyncTimers.set(clean, t)
+    }
+  }
+  function requestHistoryFromSidecar(convId = conversationId()) {
+    const clean = String(convId || '').trim()
+    if (!clean || isLandingRoute(clean) || !/^[a-zA-Z0-9_-]{1,120}$/.test(clean)) return
+    if (state.hydratedConvs.has(clean) || !ensureBindings()) return
+    state.hydratedConvs.add(clean)
+    try { globalThis.__agySupplierBridge(JSON.stringify({ type: 'loadHistory', conversationId: clean })) } catch {}
   }
   function readHistory(key = historyKey()) {
     try {
@@ -379,7 +477,7 @@
       return Array.isArray(value) ? value.filter(x => x && typeof x === 'object') : []
     } catch { return [] }
   }
-  function writeHistory(history, key = historyKey()) {
+  function writeHistory(history, key = historyKey(), { syncDisk = true } = {}) {
     const compact = history.slice(-80).map(turn => {
       if (!turn || typeof turn !== 'object' || !Array.isArray(turn.images) || !turn.images.length) return turn
       const { images, ...rest } = turn
@@ -389,6 +487,10 @@
       localStorage.setItem(key, JSON.stringify(compact))
     } catch {
       try { localStorage.setItem(key, JSON.stringify(compact.slice(-20))) } catch {}
+    }
+    if (syncDisk && String(key || '').startsWith('agySupplierHistory:')) {
+      const convId = String(key).slice('agySupplierHistory:'.length)
+      syncHistoryToSidecar(convId, compact, !compact.some(t => t.pending))
     }
   }
   function loadMixConfigLocal() {
@@ -442,10 +544,10 @@
       .agy-supplier-chevron{display:inline-block;width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(45deg) translateY(-1.5px);opacity:.65;flex:none;margin-left:1px}
       [data-agy-supplier-menu]{border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));margin-top:4px;padding:6px 4px 8px;display:flex;flex-direction:column;gap:2px;min-height:0}
       [data-agy-supplier-menu][data-agy-supplier-scroll="self"]{overflow-y:auto;max-height:min(44vh,340px);overscroll-behavior:contain;flex:0 1 auto}
-      [data-agy-supplier-generating="true"] [data-testid="send-button"],[data-agy-supplier-generating="true"] button[aria-label="Send message"],[data-agy-supplier-generating="true"] button[aria-label="发送消息"],[data-agy-supplier-generating="true"] button[aria-label="傳送訊息"],[data-agy-supplier-generating="true"] button[data-agy-original-aria-label="Send message"],[data-agy-supplier-override-send="true"] [data-testid="send-button"],[data-agy-supplier-override-send="true"] button[aria-label="Send message"],[data-agy-supplier-override-send="true"] button[aria-label="发送消息"],[data-agy-supplier-override-send="true"] button[aria-label="傳送訊息"],[data-agy-supplier-override-send="true"] button[data-agy-original-aria-label="Send message"],[data-agy-supplier-hidden-anchor="true"]{display:none!important}
+      [data-agy-supplier-generating="true"] [data-testid="send-button"],[data-agy-supplier-generating="true"] button[aria-label="Send message"],[data-agy-supplier-generating="true"] button[aria-label="发送消息"],[data-agy-supplier-generating="true"] button[aria-label="傳送訊息"],[data-agy-supplier-generating="true"] button[data-agy-original-aria-label="Send message"],[data-agy-supplier-override-send="true"] [data-testid="send-button"],[data-agy-supplier-override-send="true"] button[aria-label="Send message"],[data-agy-supplier-override-send="true"] button[aria-label="发送消息"],[data-agy-supplier-override-send="true"] button[aria-label="傳送訊息"],[data-agy-supplier-override-send="true"] button[data-agy-original-aria-label="Send message"],[data-agy-supplier-hidden-anchor="true"]{display:none!important;visibility:hidden!important;opacity:0!important;pointer-events:none!important}
       [data-agy-supplier-has-floating="true"]{position:relative}
       .agy-supplier-composer-stop[data-agy-supplier-floating="true"],.agy-supplier-composer-send[data-agy-supplier-floating="true"]{position:absolute;right:10px;bottom:10px;z-index:20}
-      .agy-supplier-composer-stop,.agy-supplier-composer-send{appearance:none;width:30px;height:30px;border-radius:999px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 20%,transparent));background:var(--foreground,#18181b);color:var(--background,#fff);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none;transition:opacity .15s ease,transform .12s ease}
+      .agy-supplier-composer-stop,.agy-supplier-composer-send{position:relative;z-index:5;appearance:none;width:30px;height:30px;border-radius:999px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 20%,transparent));background:var(--foreground,#18181b);color:var(--background,#fff);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none;transition:opacity .15s ease,transform .12s ease}
       .agy-supplier-composer-stop:hover,.agy-supplier-composer-send:hover{opacity:.88}
       .agy-supplier-composer-stop:active,.agy-supplier-composer-send:active{transform:scale(.95)}
       .agy-supplier-composer-stop[disabled],.agy-supplier-composer-send[disabled]{opacity:.5;cursor:default}
@@ -1317,9 +1419,10 @@
   function findSendButton(composer) {
     if (!composer) return null
     const explicit = composer.querySelector('[data-testid="send-button"]')
-    if (explicit) return explicit
-    for (const btn of composer.querySelectorAll('button')) {
+    if (explicit && (isButtonVisible(explicit) || explicit.hasAttribute('data-agy-supplier-hidden-anchor'))) return explicit
+    for (const btn of composer.querySelectorAll('button, [role="button"]')) {
       if (btn.hasAttribute('data-agy-supplier-composer-stop') || btn.hasAttribute('data-agy-supplier-send')) continue
+      if (!isButtonVisible(btn) && !btn.hasAttribute('data-agy-supplier-hidden-anchor')) continue
       const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('data-agy-original-aria-label') || ''} ${btn.title || ''} ${btn.getAttribute('data-testid') || ''}`
       if (/send|submit|发送|傳送|gửi|送信|전송/i.test(label) && !/record|voice|attach|upload|stop|cancel|停止|取消/i.test(label)) {
         return btn
@@ -1335,21 +1438,21 @@
     return Boolean(composer?.querySelector?.('img:not([data-agy-ext-root] img)'))
   }
 
-  function clearHiddenAnchors(composer, keep = null) {
+  function clearHiddenAnchors(composer, keepSet = null) {
     if (!composer) return
     composer.querySelectorAll('[data-agy-supplier-hidden-anchor]').forEach(el => {
-      if (el !== keep) el.removeAttribute('data-agy-supplier-hidden-anchor')
+      if (!keepSet || !keepSet.has(el)) el.removeAttribute('data-agy-supplier-hidden-anchor')
     })
   }
 
   function isButtonVisible(btn) {
     if (!btn || btn.hidden) return false
-    if (btn.style?.display === 'none' || btn.getAttribute?.('aria-hidden') === 'true') return false
+    if (btn.style?.display === 'none' || btn.style?.visibility === 'hidden' || btn.style?.opacity === '0' || btn.getAttribute?.('aria-hidden') === 'true') return false
     const style = typeof getComputedStyle === 'function' ? getComputedStyle(btn) : null
-    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false
+    if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) return false
     if (typeof btn.getBoundingClientRect === 'function') {
       const rect = btn.getBoundingClientRect()
-      if (rect && rect.width === 0 && rect.height === 0) return false
+      if (rect && (rect.width === 0 || rect.height === 0)) return false
     }
     return true
   }
@@ -1360,45 +1463,61 @@
     const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('data-agy-original-aria-label') || ''} ${btn.title || ''} ${testId}`
     if (/send|submit|发送|傳送|gửi|送信|전송/i.test(label) && !/attach|upload|stop|cancel|停止|取消/i.test(label)) return true
     if (/live|voice|talk|audio|dictat|speech|mic|语音|实时|说话|通话|录音|麦克风/i.test(label)) return true
+    if (typeof btn.getBoundingClientRect === 'function') {
+      const r = btn.getBoundingClientRect()
+      if (r && r.width > 0 && r.height > 0) return r.width <= 48 && r.height <= 48
+    }
     const text = (btn.textContent || '').replace(/\s+/g, '').trim()
-    if (!text && btn.querySelector?.('svg')) {
-      if (typeof btn.getBoundingClientRect === 'function') {
+    return (!text && Boolean(btn.querySelector?.('svg'))) || text.length <= 2
+  }
+
+  function sameSlotSiblingButtons(anchor, allButtons) {
+    if (!anchor) return [anchor].filter(Boolean)
+    const out = [anchor]
+    const aRect = typeof anchor.getBoundingClientRect === 'function' ? anchor.getBoundingClientRect() : null
+    for (const btn of allButtons) {
+      if (btn === anchor) continue
+      if (btn.parentElement === anchor.parentElement && aRect && typeof btn.getBoundingClientRect === 'function') {
         const r = btn.getBoundingClientRect()
-        if (!r || ((r.width === 0 && r.height === 0) || (r.width <= 48 && r.height <= 48))) return true
-      } else {
-        return true
+        if (r && r.width > 0 && r.height > 0 && Math.abs(r.left - aRect.left) <= 12 && Math.abs(r.right - aRect.right) <= 12) {
+          out.push(btn)
+        }
       }
     }
-    return false
+    return out
   }
 
   function findComposerActionAnchor(composer) {
-    if (!composer) return { anchor: null, hideAnchor: false, container: null, size: 0 }
+    if (!composer) return { anchor: null, hideAnchor: false, hideTargets: [], container: null, size: 0 }
+    const trigger = composer.querySelector('[data-testid="model-selector-trigger"]')
+    const editor = findEditor(composer)
+    const rawNativeBtns = [...composer.querySelectorAll('button, [role="button"]')].filter(btn => {
+      if (btn.hasAttribute('data-agy-supplier-composer-stop') || btn.hasAttribute('data-agy-supplier-send')) return false
+      if (btn.closest?.('[data-agy-ext-root], [data-agy-supplier-menu]')) return false
+      if (editor?.contains?.(btn)) return false
+      if (trigger && (btn === trigger || trigger.contains?.(btn) || btn.contains?.(trigger))) return false
+      return true
+    })
+
     const sendBtn = findSendButton(composer)
     if (sendBtn) {
       let size = 0
       if (!sendBtn.hasAttribute('data-agy-supplier-hidden-anchor') && typeof sendBtn.getBoundingClientRect === 'function') {
         const r = sendBtn.getBoundingClientRect()
-        if (r && r.width >= 24 && r.width <= 38) size = Math.round(r.width)
+        if (r && r.width >= 24 && r.width <= 40) size = Math.round(r.width)
       }
-      return { anchor: sendBtn, hideAnchor: true, container: sendBtn.parentElement, size }
+      const hideTargets = sameSlotSiblingButtons(sendBtn, rawNativeBtns.filter(b => isButtonVisible(b)))
+      return { anchor: sendBtn, hideAnchor: true, hideTargets, container: sendBtn.parentElement, size }
     }
 
-    const prevAnchor = composer.querySelector('[data-agy-supplier-hidden-anchor="true"]')
-    if (prevAnchor && prevAnchor.parentElement && composer.contains(prevAnchor)) {
-      return { anchor: prevAnchor, hideAnchor: true, container: prevAnchor.parentElement, size: 0 }
+    const prevAnchors = [...composer.querySelectorAll('[data-agy-supplier-hidden-anchor="true"]')]
+      .filter(el => el.parentElement && composer.contains(el))
+    if (prevAnchors.length) {
+      return { anchor: prevAnchors[0], hideAnchor: true, hideTargets: prevAnchors, container: prevAnchors[0].parentElement, size: 0 }
     }
 
-    const trigger = composer.querySelector('[data-testid="model-selector-trigger"]')
-    const editor = findEditor(composer)
-    const allBtns = [...composer.querySelectorAll('button')].filter(btn => {
-      if (btn.hasAttribute('data-agy-supplier-composer-stop') || btn.hasAttribute('data-agy-supplier-send')) return false
-      if (btn.closest?.('[data-agy-ext-root], [data-agy-supplier-menu]')) return false
-      if (editor?.contains?.(btn)) return false
-      if (trigger && (btn === trigger || trigger.contains?.(btn) || btn.contains?.(trigger))) return false
-      return isButtonVisible(btn)
-    })
-    if (!allBtns.length) return { anchor: null, hideAnchor: false, container: null, size: 0 }
+    const allBtns = rawNativeBtns.filter(btn => isButtonVisible(btn))
+    if (!allBtns.length) return { anchor: null, hideAnchor: false, hideTargets: [], container: null, size: 0 }
 
     const trigRect = typeof trigger?.getBoundingClientRect === 'function' ? trigger.getBoundingClientRect() : null
     const hasTrigLayout = Boolean(trigRect && trigRect.width > 0 && trigRect.height > 0)
@@ -1430,40 +1549,59 @@
         if (r && r.width > 0 && r.height > 0 && r.right >= bestRight) {
           bestRight = r.right
           rightmost = btn
-          bestSize = (r.width >= 24 && r.width <= 38) ? Math.round(r.width) : 0
+          bestSize = (r.width >= 24 && r.width <= 40) ? Math.round(r.width) : 0
         }
       }
     }
 
     const hideAnchor = isReplaceableRightSlotButton(rightmost)
-    return { anchor: rightmost, hideAnchor, container: rightmost.parentElement, size: bestSize }
+    const hideTargets = hideAnchor ? sameSlotSiblingButtons(rightmost, allBtns) : []
+    return { anchor: rightmost, hideAnchor, hideTargets, container: rightmost.parentElement, size: bestSize }
   }
 
   function mountComposerAction(composer, btn, slot) {
-    const { anchor, hideAnchor, container, size } = slot || {}
-    clearHiddenAnchors(composer, hideAnchor ? anchor : null)
-    if (size >= 24 && size <= 38) {
+    const { anchor, hideAnchor, hideTargets, container, size } = slot || {}
+    const targets = Array.isArray(hideTargets) ? hideTargets.filter(Boolean) : (hideAnchor && anchor ? [anchor] : [])
+    const keepSet = new Set(targets)
+    clearHiddenAnchors(composer, keepSet)
+    if (size >= 24 && size <= 40) {
       btn.style.width = `${size}px`
       btn.style.height = `${size}px`
     }
-    if (hideAnchor && anchor) anchor.setAttribute('data-agy-supplier-hidden-anchor', 'true')
+    for (const target of targets) target.setAttribute('data-agy-supplier-hidden-anchor', 'true')
     if (anchor?.parentElement) {
       btn.removeAttribute('data-agy-supplier-floating')
       composer.removeAttribute('data-agy-supplier-has-floating')
       if (btn.parentElement !== anchor.parentElement || btn.previousSibling !== anchor) {
         anchor.parentElement.insertBefore(btn, anchor.nextSibling || null)
       }
-      return
-    }
-    if (container && container !== composer) {
+    } else if (container && container !== composer) {
       btn.removeAttribute('data-agy-supplier-floating')
       composer.removeAttribute('data-agy-supplier-has-floating')
       if (btn.parentElement !== container) container.appendChild(btn)
-      return
+    } else {
+      btn.setAttribute('data-agy-supplier-floating', 'true')
+      composer.setAttribute('data-agy-supplier-has-floating', 'true')
+      if (btn.parentElement !== composer) composer.appendChild(btn)
     }
-    btn.setAttribute('data-agy-supplier-floating', 'true')
-    composer.setAttribute('data-agy-supplier-has-floating', 'true')
-    if (btn.parentElement !== composer) composer.appendChild(btn)
+
+    if (typeof btn.getBoundingClientRect === 'function') {
+      const br = btn.getBoundingClientRect()
+      if (br && br.width > 0 && br.height > 0) {
+        const trigger = composer.querySelector('[data-testid="model-selector-trigger"]')
+        for (const other of composer.querySelectorAll('button, [role="button"]')) {
+          if (other === btn || other.hasAttribute('data-agy-supplier-hidden-anchor')) continue
+          if (other.closest?.('[data-agy-ext-root], [data-agy-supplier-menu]')) continue
+          if (trigger && (other === trigger || trigger.contains?.(other) || other.contains?.(trigger))) continue
+          if (typeof other.getBoundingClientRect !== 'function') continue
+          const r = other.getBoundingClientRect()
+          if (!r || r.width <= 0 || r.height <= 0) continue
+          const ox = Math.min(br.right, r.right) - Math.max(br.left, r.left)
+          const oy = Math.min(br.bottom, r.bottom) - Math.max(br.top, r.top)
+          if (ox > 4 && oy > 4) other.setAttribute('data-agy-supplier-hidden-anchor', 'true')
+        }
+      }
+    }
   }
 
   function syncComposerGenerating() {
@@ -1562,6 +1700,8 @@
     state.selected = loadSelection(current)
     state.reasoning = loadReasoning(state.selected?.ref)
     reconcileStalePending(current)
+    requestHistoryFromSidecar(current)
+    syncWorkspaceToSidecar()
     applyTrigger()
     refreshMenu(true)
     syncNativeModelMarks()
@@ -1942,6 +2082,7 @@
         state.lastConversationId = targetConvId
         state.selected = modelByRef(selected.ref) || selected
         state.reasoning = reasoning
+        syncUiStateToSidecar({ conversationId: targetConvId, selectedRef: selected.ref, lastSelection: selected.ref })
         applyTrigger()
         refreshMenu(true)
       }
@@ -2000,6 +2141,7 @@
     } else if (images.length && contextMessages.length) {
       contextMessages[contextMessages.length - 1] = { ...contextMessages[contextMessages.length - 1], images }
     }
+    const activeWorkspaceUri = resolveActiveWorkspaceUri(composer)
     const payload = {
       type: 'complete',
       requestId: id,
@@ -2007,6 +2149,7 @@
       ref: selected.ref,
       reasoning,
       locale,
+      ...(activeWorkspaceUri ? { cwd: activeWorkspaceUri } : {}),
       toolsMode: state.mixConfig?.chatToolsMode || 'web_readonly',
       messages: contextMessages,
       ...(images.length ? { images } : {}),
@@ -2077,10 +2220,80 @@
         state.selected = modelByRef(state.selected.ref) || state.selected
       }
       reconcileStalePending(state.lastConversationId)
+      requestHistoryFromSidecar(state.lastConversationId)
       refreshMenu(true)
       applyTrigger()
       syncTurns()
       return { ok: true, models: allModels().length }
+    },
+    hydrateUiState(uiState) {
+      if (!uiState || typeof uiState !== 'object') return false
+      state.uiState = {
+        lastSelection: typeof uiState.lastSelection === 'string' ? uiState.lastSelection : '',
+        selections: uiState.selections && typeof uiState.selections === 'object' ? uiState.selections : {},
+        reasoning: uiState.reasoning && typeof uiState.reasoning === 'object' ? uiState.reasoning : {},
+      }
+      try {
+        if (state.uiState.lastSelection && !localStorage.getItem(LAST_SELECTION_KEY)) {
+          localStorage.setItem(LAST_SELECTION_KEY, state.uiState.lastSelection)
+        }
+        for (const [cid, ref] of Object.entries(state.uiState.selections)) {
+          if (ref && !localStorage.getItem(selectionKeyFor(cid))) localStorage.setItem(selectionKeyFor(cid), ref)
+        }
+        for (const [ref, eff] of Object.entries(state.uiState.reasoning)) {
+          if (eff && !localStorage.getItem(reasoningKey(ref))) localStorage.setItem(reasoningKey(ref), eff)
+        }
+      } catch {}
+      if (!state.selected) {
+        state.selected = loadSelection()
+        state.reasoning = loadReasoning(state.selected?.ref)
+        applyTrigger()
+        refreshMenu(true)
+      }
+      requestHistoryFromSidecar(conversationId())
+      return true
+    },
+    hydrateHistory(convId, diskTurns, selectedRef = '') {
+      const targetConvId = String(convId || '').trim()
+      if (!targetConvId) return false
+      state.hydratedConvs.add(targetConvId)
+      const key = historyKeyFor(targetConvId)
+      const localTurns = readHistory(key)
+      const byId = new Map()
+      for (const dt of (Array.isArray(diskTurns) ? diskTurns : [])) {
+        if (dt && typeof dt === 'object' && dt.id) byId.set(dt.id, { ...dt })
+      }
+      for (const lt of localTurns) {
+        if (!lt || typeof lt !== 'object' || !lt.id) continue
+        const prev = byId.get(lt.id)
+        if (!prev || lt.pending || (!prev.answer && lt.answer) || String(lt.answer || '').length >= String(prev.answer || '').length) {
+          byId.set(lt.id, lt)
+        }
+      }
+      const merged = [...byId.values()].sort((a, b) => Number(a.at || 0) - Number(b.at || 0))
+      for (const turn of merged) {
+        if (turn.pending && !state.pending.has(turn.id)) {
+          turn.pending = false
+          if (!turn.error && !turn.stopped) turn.error = "连接已中断或页面已刷新，请求未完成"
+        }
+      }
+      if (merged.length) writeHistory(merged, key, { syncDisk: false })
+      if (selectedRef) {
+        try {
+          if (!localStorage.getItem(selectionKeyFor(targetConvId))) localStorage.setItem(selectionKeyFor(targetConvId), selectedRef)
+        } catch {}
+      }
+      if (targetConvId === conversationId()) {
+        if (!state.selected && selectedRef) {
+          state.selected = loadSelection(targetConvId)
+          state.reasoning = loadReasoning(state.selected?.ref)
+        }
+        applyTrigger()
+        refreshMenu(true)
+        syncTurns()
+        syncComposerGenerating()
+      }
+      return true
     },
     delta(requestId, text, convId) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
@@ -2308,6 +2521,8 @@
     dispose() {
       clearInterval(state.timer)
       if (state.landingTimer) { clearTimeout(state.landingTimer); state.landingTimer = null }
+      for (const t of state.historySyncTimers.values()) clearTimeout(t)
+      state.historySyncTimers.clear()
       for (const id of [...state.stopTimers.keys()]) clearRequestTimers(id)
       for (const observer of state.observers) observer.disconnect()
       document.removeEventListener('keydown', onKeyDown, true)
@@ -2591,6 +2806,8 @@
     css()
     ensureBindings()
     if (syncConversationChange()) return
+    syncWorkspaceToSidecar()
+    requestHistoryFromSidecar()
     applyTrigger()
     refreshMenu(false)
     syncNativeModelMarks()
@@ -2651,6 +2868,7 @@
     stopped: (id, convId) => hostApi.stopped(id, convId),
     complete: (id, text, convId, trace) => hostApi.complete(id, text, convId, trace),
     error: (id, message, convId) => hostApi.error(id, message, convId),
+    hydrateHistory: (convId, turns, selectedRef) => hostApi.hydrateHistory(convId, turns, selectedRef),
   }
   state.lastConversationId = conversationId()
   state.mixConfig = loadMixConfigLocal()

@@ -111,6 +111,8 @@ it('translates display diagnostics cleanly in en and vi without placeholder typo
   assert.equal(vi.diagnostic('CDP 页面列表读取失败：HTTP 500'), 'Không đọc được danh sách trang CDP: HTTP 500')
   assert.equal(en.diagnostic('已达到本轮工具调用上限（30 轮），可回复「继续」接着执行。'), 'Reached the tool call limit for this turn (30 rounds). Reply "continue" to keep going.')
   assert.equal(vi.diagnostic('已达到本轮工具调用上限（30 轮），可回复「继续」接着执行。'), 'Đã đạt giới hạn gọi công cụ cho lượt này (30 vòng). Hãy nhắn "tiếp tục" để chạy tiếp.')
+  assert.equal(en.diagnostic('未检测到已打开的工作目录，本次仅启用联网工具；请先打开项目文件夹或在右侧控制台设置工作目录。'), 'No open workspace detected; running with web tools only. Open a project folder or set a Default Workspace in the side panel console.')
+  assert.equal(vi.diagnostic('未检测到已打开的工作目录，本次仅启用联网工具；请先打开项目文件夹或在右侧控制台设置工作目录。'), 'Chưa phát hiện thư mục làm việc đang mở; lần này chỉ bật công cụ web. Hãy mở thư mục dự án hoặc đặt Thư mục làm việc mặc định trong bảng điều khiển.')
   assert.equal(en.diagnostic('Unknown upstream error'), 'Unknown upstream error')
   assert.equal(en.t('思考过程 · {0} · {1} 字', '3.2s', 120), 'Thought for 3.2s · 120 chars')
   assert.equal(vi.t('{0} 个', 5), '5 mô hình')

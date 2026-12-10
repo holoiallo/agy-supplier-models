@@ -31,12 +31,14 @@ export function normalizeMixConfig(raw) {
   const swarmPreferred = cleanRefList(raw?.swarmPreferred)
   const excludeFromAutoMix = cleanRefList(raw?.excludeFromAutoMix)
   const maxChatToolTurns = clampChatToolTurns(raw?.maxChatToolTurns)
+  const defaultWorkspace = typeof raw?.defaultWorkspace === 'string' ? raw.defaultWorkspace.trim() : ''
   return {
     blindReviewMix: Boolean(raw?.blindReviewMix),
     swarmMix: Boolean(raw?.swarmMix),
     chatToolsMode: CHAT_TOOLS_MODES.has(mode) ? mode : 'web_readonly',
     updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : '',
     ...(maxChatToolTurns ? { maxChatToolTurns } : {}),
+    ...(defaultWorkspace ? { defaultWorkspace } : {}),
     ...(blindReviewPreferred.length ? { blindReviewPreferred } : {}),
     ...(swarmPreferred.length ? { swarmPreferred } : {}),
     ...(excludeFromAutoMix.length ? { excludeFromAutoMix } : {}),

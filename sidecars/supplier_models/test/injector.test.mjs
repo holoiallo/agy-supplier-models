@@ -5,7 +5,8 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
-import { compactProtocolToolOutputs, createSupplierInjector, resolveMaxChatToolTurns } from '../injector.mjs'
+import { compactProtocolToolOutputs, createSupplierInjector, parseWorkspacePath, resolveMaxChatToolTurns } from '../injector.mjs'
+import { loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from '../history_store.mjs'
 import { SIDE_PANEL_HTML, snapshotCoreFiles } from '../main.mjs'
 
 const PKG_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
@@ -243,6 +244,8 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
           else if (expr.includes('__agySupplierHost?.toolEvent')) evalLog.push({ kind: 'toolEvent', expr })
           else if (expr.includes('__agySupplierHost?.error')) evalLog.push({ kind: 'error', expr })
           else if (expr.includes('__agySupplierHost?.stopped')) evalLog.push({ kind: 'stopped', expr })
+          else if (expr.includes('__agySupplierHost?.hydrateHistory')) evalLog.push({ kind: 'hydrateHistory', expr })
+          else if (expr.includes('__agySupplier?.hydrateUiState')) evalLog.push({ kind: 'hydrateUiState', expr })
           wsClient.send({ id: msg.id, result: { result: { value: { ok: true } } } })
           return
         }
@@ -268,6 +271,8 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
       portFile: portFilePath,
       mixStore: mixStorePath,
       healthStore: path.join(tmpAppData, 'health.json'),
+      historyDir: path.join(tmpAppData, 'history'),
+      uiStatePath: path.join(tmpAppData, 'ui-state.json'),
       auditLog: path.join(tmpAppData, 'audit.jsonl'),
     })
     for (let i = 0; i < 30 && !wsClient; i++) {
@@ -617,5 +622,83 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     assert.ok(doneEv, 'hitting tool turn limit should complete with synthesized wrap-up instead of dropping everything')
     assert.ok(doneEv.expr.includes('Wrap-up summary from gathered tool results.'))
     assert.ok(doneEv.expr.includes('已达到本轮工具调用上限（2 轮），可回复「继续」接着执行。'))
+  })
+
+  it('persists conversation history & UI state on disk and hydrates over CDP bridge (Issue #12)', async () => {
+    const hDir = path.join(tmpAppData, 'history-unit')
+    const uiFile = path.join(tmpAppData, 'ui-unit.json')
+    saveConversationHistory('conv-disk-1', [{ id: 't1', prompt: 'hi', answer: 'hello', at: 100 }], hDir)
+    assert.equal(loadConversationHistory('conv-disk-1', hDir)[0].answer, 'hello')
+    saveUiState({ conversationId: 'conv-disk-1', selectedRef: 'p1::m1', lastSelection: 'p1::m1', reasoningRef: 'p1::m1', reasoning: 'high' }, uiFile)
+    const ui = loadUiState(uiFile)
+    assert.equal(ui.selections['conv-disk-1'], 'p1::m1')
+    assert.equal(ui.reasoning['p1::m1'], 'high')
+
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: { name: '__agySupplierBridge', payload: JSON.stringify({ type: 'saveHistory', conversationId: 'convCdp', turns: [{ id: 't9', prompt: 'p9', answer: 'a9', at: 200 }] }) },
+    })
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: { name: '__agySupplierBridge', payload: JSON.stringify({ type: 'saveUiState', conversationId: 'convCdp', selectedRef: 'p1::m1' }) },
+    })
+    await new Promise(resolve => setTimeout(resolve, 40))
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: { name: '__agySupplierBridge', payload: JSON.stringify({ type: 'loadHistory', conversationId: 'convCdp' }) },
+    })
+    for (let i = 0; i < 60 && !evalLog.some(x => x.kind === 'hydrateHistory'); i++) {
+      await new Promise(resolve => setTimeout(resolve, 15))
+    }
+    const hyd = evalLog.find(x => x.kind === 'hydrateHistory')
+    assert.ok(hyd && hyd.expr.includes('"convCdp"') && hyd.expr.includes('"a9"') && hyd.expr.includes('"p1::m1"'))
+  })
+
+  it('resolves payload.cwd / file URI workspace for local file tools without requiring side panel open (Issue #14)', async () => {
+    const autoDir = path.join(tmpAppData, 'auto-ws')
+    fs.mkdirSync(autoDir, { recursive: true })
+    fs.writeFileSync(path.join(autoDir, 'hello.txt'), 'WORLD_FROM_FILE')
+    const uri = `file:///${autoDir.replace(/\\/g, '/')}`
+    assert.equal(path.resolve(parseWorkspacePath(uri)), path.resolve(autoDir))
+
+    injector.setWorkspace('')
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete', requestId: 'r_cwd_uri', conversationId: 'convCwd',
+          ref: 'p1::m1', toolsMode: 'full', cwd: uri,
+          messages: [{ role: 'user', content: 'tools-chat' }],
+        }),
+      },
+    })
+    for (let i = 0; i < 100 && !evalLog.some(x => x.kind === 'complete' && x.expr.includes('"r_cwd_uri"')); i++) {
+      await new Promise(resolve => setTimeout(resolve, 15))
+    }
+    const okEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r_cwd_uri"'))
+    assert.ok(okEv && okEv.expr.includes('File says: OK'))
+
+    // Full mode with no workspace anywhere -> emits helpful workspace notice instead of silent web-only confusion
+    injector.setWorkspace('')
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete', requestId: 'r_no_ws', conversationId: 'convNoWs',
+          ref: 'p1::m1', toolsMode: 'full', locale: 'zh-CN',
+          messages: [{ role: 'user', content: 'hello' }],
+        }),
+      },
+    })
+    for (let i = 0; i < 100 && !evalLog.some(x => x.kind === 'complete' && x.expr.includes('"r_no_ws"')); i++) {
+      await new Promise(resolve => setTimeout(resolve, 15))
+    }
+    const noWsEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r_no_ws"'))
+    assert.ok(noWsEv && noWsEv.expr.includes('未检测到已打开的工作目录'))
   })
 })

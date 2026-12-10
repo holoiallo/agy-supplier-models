@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import util from 'node:util'
 import vm from 'node:vm'
 
 import { renderSupplierRuntime } from '../i18n.mjs'
@@ -114,6 +115,7 @@ class FakeElement {
   focus() {}
   select() {}
   dispatchEvent() { return true }
+  [util.inspect.custom]() { return `<${this.tagName.toLowerCase()}>` }
 }
 
 class FakeTextNode {
@@ -121,6 +123,7 @@ class FakeTextNode {
   get textContent() { return this._text }
   matches() { return false }
   closest() { return null }
+  [util.inspect.custom]() { return `#text(${JSON.stringify(this._text.slice(0, 30))})` }
   remove() {
     if (!this.parentElement) return
     const i = this.parentElement.children.indexOf(this)
@@ -241,7 +244,9 @@ function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA', prefer
   const panel = doc.body.appendChild(new FakeElement('div', doc))
   panel.setAttribute('data-testid', 'model-selector-panel')
 
+  const allBridgeCalls = []
   const bridgeCalls = []
+  const bgBridgeTypes = new Set(['loadHistory', 'saveHistory', 'saveUiState', 'setWorkspace'])
   const timers = []
   const location = { pathname: initialPath }
   let fakeSteps = []
@@ -262,7 +267,11 @@ function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA', prefer
     clearTimeout,
     setInterval: (fn, ms) => { const t = setInterval(fn, ms); timers.push(t); return t },
     clearInterval,
-    __agySupplierBridge: payload => bridgeCalls.push(JSON.parse(payload)),
+    __agySupplierBridge: payload => {
+      const parsed = JSON.parse(payload)
+      allBridgeCalls.push(parsed)
+      if (!bgBridgeTypes.has(parsed?.type)) bridgeCalls.push(parsed)
+    },
     console,
   }
   // Attach fake React fiber so nativeDialogMessages reads structured trajectory steps
@@ -307,7 +316,7 @@ function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA', prefer
   }
 
   return {
-    sandbox, doc, trigger, panel, composer, editor, thread, view, location, localStorage, listeners, bridgeCalls,
+    sandbox, doc, trigger, panel, composer, editor, thread, view, location, localStorage, listeners, bridgeCalls, allBridgeCalls,
     setFakeSteps: steps => { fakeSteps = steps },
     clickEl,
     sendText,
@@ -900,7 +909,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.equal(navArgs[0].to, '/c/uuid-test-1')
     assert.equal(navArgs[0].search({})?.project, 'proj-rt')
     assert.equal(env.bridgeCalls.length, 1)
-    assert.equal(env.bridgeCalls[0].cwd, undefined, 'native binding does not grant sidecar filesystem access')
+    assert.equal(env.bridgeCalls[0].cwd, 'file:///c:/Routertest')
     assert.equal(env.bridgeCalls[0].messages.at(-1).content, 'check this project')
 
     env.cleanup()
@@ -1167,6 +1176,104 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     env.sandbox.__agySupplierHost.complete(reqId, 'done', 'convA', '')
     assert.equal(env.composer.querySelector('[data-agy-supplier-composer-stop]'), null)
     assert.equal(sendBtn.hasAttribute('data-agy-supplier-hidden-anchor'), false)
+    env.cleanup()
+  })
+
+  it('prevents Voice/Live overlap when Send is opacity-0 or Voice/Live has sr-only text or overlaps geometrically (Issue #12)', async () => {
+    const env = createHarness()
+    const slotWrap = env.composer.appendChild(env.doc.createElement('div'))
+    const hiddenSend = slotWrap.appendChild(env.doc.createElement('button'))
+    hiddenSend.setAttribute('data-testid', 'send-button')
+    hiddenSend.style.opacity = '0'
+    hiddenSend.getBoundingClientRect = () => ({ left: 926, right: 958, top: 198, bottom: 230, width: 32, height: 32 })
+
+    // Live button has non-empty sr-only textContent + SVG + same bounding rect!
+    const liveBtn = slotWrap.appendChild(env.doc.createElement('div'))
+    liveBtn.setAttribute('role', 'button')
+    liveBtn.appendChild(env.doc.createElement('svg'))
+    const sr = liveBtn.appendChild(env.doc.createElement('span'))
+    sr.textContent = 'Live voice'
+    liveBtn.getBoundingClientRect = () => (
+      liveBtn.hasAttribute('data-agy-supplier-hidden-anchor')
+        ? { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 }
+        : { left: 926, right: 958, top: 198, bottom: 230, width: 32, height: 32 }
+    )
+
+    // Separate overlapping native overlay button at the exact same coordinates
+    const overlayMic = env.composer.appendChild(env.doc.createElement('button'))
+    overlayMic.setAttribute('aria-label', 'Voice input overlay')
+    overlayMic.getBoundingClientRect = () => (
+      overlayMic.hasAttribute('data-agy-supplier-hidden-anchor')
+        ? { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 }
+        : { left: 928, right: 956, top: 200, bottom: 228, width: 28, height: 28 }
+    )
+
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    await env.sendText('check overlap fix')
+
+    const stopBtn = env.composer.querySelector('[data-agy-supplier-composer-stop]')
+    assert.ok(stopBtn)
+    assert.equal(liveBtn.getAttribute('data-agy-supplier-hidden-anchor'), 'true', 'visible Live [role=button] with textContent must be hidden, not skipped for opacity:0 send-button')
+    // Geometric check runs against stopBtn.getBoundingClientRect
+    stopBtn.getBoundingClientRect = () => ({ left: 926, right: 958, top: 198, bottom: 230, width: 32, height: 32 })
+    env.listeners.doc.find(l => l.type === 'input').fn({ target: env.editor })
+    assert.equal(overlayMic.getAttribute('data-agy-supplier-hidden-anchor'), 'true', 'geometric overlap guard must hide overlapping native button')
+    const reqId = env.bridgeCalls.find(c => c.type === 'complete').requestId
+    env.sandbox.__agySupplierHost.complete(reqId, 'done', 'convA', '')
+    assert.equal(liveBtn.hasAttribute('data-agy-supplier-hidden-anchor'), false)
+    assert.equal(overlayMic.hasAttribute('data-agy-supplier-hidden-anchor'), false)
+    env.cleanup()
+  })
+
+  it('persists conversation history & selection to sidecar disk and hydrates after restart on a new port (Issue #12)', async () => {
+    const env1 = createHarness()
+    env1.clickEl(env1.panel.querySelector('[data-agy-supplier-item]'))
+    await env1.sendText('persisted prompt')
+    const compCall = env1.bridgeCalls.find(c => c.type === 'complete')
+    env1.sandbox.__agySupplierHost.complete(compCall.requestId, 'persisted answer', 'convA', '')
+    const savedCall = [...env1.allBridgeCalls].reverse().find(c => c.type === 'saveHistory' && c.conversationId === 'convA')
+    assert.ok(savedCall && savedCall.turns.length === 1 && savedCall.turns[0].answer === 'persisted answer')
+    const uiCall = [...env1.allBridgeCalls].reverse().find(c => c.type === 'saveUiState' && c.conversationId === 'convA')
+    assert.equal(uiCall.selectedRef, 'p1::glm-5.3')
+    env1.cleanup()
+
+    // Simulate Antigravity restart on a new localhost port -> completely empty localStorage
+    const env2 = createHarness({ initialPath: '/c/convA' })
+    assert.equal(env2.sandbox.__agySupplier.state().selected, null)
+    const loadCall = env2.allBridgeCalls.find(c => c.type === 'loadHistory' && c.conversationId === 'convA')
+    assert.ok(loadCall, 'startup on new port must request loadHistory from sidecar')
+    env2.sandbox.__agySupplier.hydrateUiState({ lastSelection: 'p1::glm-5.3', selections: { convA: 'p1::glm-5.3' }, reasoning: {} })
+    env2.sandbox.__agySupplierHost.hydrateHistory('convA', savedCall.turns, 'p1::glm-5.3')
+
+    assert.equal(env2.sandbox.__agySupplier.state().selected?.ref, 'p1::glm-5.3')
+    assert.match(env2.view.textContent, /persisted prompt/)
+    assert.match(env2.doc.querySelector('.agy-supplier-body')?.innerHTML || '', /persisted answer/)
+    env2.cleanup()
+  })
+
+  it('auto-detects active project workspace from Redux store and passes payload.cwd (Issue #14)', async () => {
+    const env = createHarness()
+    const prevFiber = env.composer.__reactFiber$test
+    env.composer.__reactFiber$test = {
+      tag: 10,
+      memoizedProps: {
+        value: {
+          ...prevFiber.memoizedProps.value,
+          store: {
+            getState: () => ({
+              sidebarProjects: {
+                projects: [{ id: 'proj1', folderUris: ['file:///D%3A/my-app'], cascadeIds: ['convA'] }],
+              },
+            }),
+          },
+        },
+      },
+      return: null,
+    }
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    await env.sendText('edit local file')
+    const req = env.bridgeCalls.find(c => c.type === 'complete')
+    assert.equal(req.cwd, 'file:///D:/my-app')
     env.cleanup()
   })
 })

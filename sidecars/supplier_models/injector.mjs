@@ -1,9 +1,11 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { appendToolRoundToProtocol } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
+import { defaultHistoryDir, defaultUiStatePath, loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from './history_store.mjs'
 import { defaultMixStore, DEFAULT_MAX_CHAT_TOOL_TURNS, clampChatToolTurns, loadMixConfig, saveMixConfig } from './mix_settings.mjs'
 import { cleanImages, formatProtocolMessages, loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
 
@@ -44,6 +46,21 @@ export function resolvePortFile({
 const defaultPortFile = () => resolvePortFile()
 const MAX_PROMPT = 200_000
 const MAX_MESSAGES = 50
+
+export function parseWorkspacePath(uriOrPath) {
+  const raw = String(uriOrPath || '').trim()
+  if (!raw) return ''
+  let candidate = raw
+  if (/^file:\/\//i.test(raw)) {
+    try {
+      const normalized = raw.replace(/^file:\/\/\/([a-zA-Z])%3A/i, 'file:///$1:')
+      candidate = fileURLToPath(normalized)
+    } catch { return '' }
+  }
+  try {
+    return existsSync(candidate) && statSync(candidate).isDirectory() ? candidate : ''
+  } catch { return '' }
+}
 
 export function resolveMaxChatToolTurns({
   payloadMax,
@@ -190,6 +207,8 @@ function buildChatSystem(baseSystem, executor) {
     parts.push(executor.mode === 'workspace_write'
       ? 'You have workspace file read/search/write/edit/delete and `run_command` tools available inside this workspace.'
       : 'You have read-only workspace inspection tools (`list_dir`, `find_files`, `search_files`, `read_file`) inside this workspace.')
+  } else {
+    parts.push('No workspace folder is currently bound, so local file/command tools are unavailable; tell the user to open a project folder in Antigravity or set a default workspace in the Supplier Models Console to enable local read/write tools.')
   }
   parts.push('Never claim you cannot access the internet or files when these tools are provided—call the tools directly.')
   return parts.join('\n')
@@ -203,6 +222,8 @@ export function createSupplierInjector({
   portFile = defaultPortFile(),
   mixStore = defaultMixStore(),
   healthStore = defaultHealthStore(),
+  historyDir = defaultHistoryDir(),
+  uiStatePath = defaultUiStatePath(),
   auditLog,
 } = {}) {
   const sockets = new Map()
@@ -254,10 +275,15 @@ export function createSupplierInjector({
 
   async function pushMixConfig(entry, force = false) {
     const cfg = loadMixConfig(mixStore)
-    const signature = JSON.stringify([cfg.blindReviewMix, cfg.swarmMix, cfg.chatToolsMode])
+    const signature = JSON.stringify([cfg.blindReviewMix, cfg.swarmMix, cfg.chatToolsMode, cfg.maxChatToolTurns || 0, cfg.defaultWorkspace || ''])
     if (!force && mixSignature.get(entry.id) === signature) return
     await evaluate(entry, `globalThis.__agySupplier?.setMixConfig?.(${JSON.stringify(cfg)}) ?? null`)
     mixSignature.set(entry.id, signature)
+  }
+
+  async function pushUiState(entry) {
+    const uiState = loadUiState(uiStatePath)
+    await evaluate(entry, `globalThis.__agySupplier?.hydrateUiState?.(${JSON.stringify(uiState)}) ?? null`).catch(() => {})
   }
 
   const runtime = renderSupplierRuntime(preferredLocale)
@@ -273,6 +299,7 @@ export function createSupplierInjector({
     }
     await pushCatalog(entry, true)
     await pushMixConfig(entry, true)
+    await pushUiState(entry)
     entry.injected = true
     installedPages = [...sockets.values()].filter(x => x.injected).length
   }
@@ -299,10 +326,32 @@ export function createSupplierInjector({
         ...(typeof payload.swarmMix === 'boolean' ? { swarmMix: payload.swarmMix } : {}),
         ...(payload.chatToolsMode ? { chatToolsMode: String(payload.chatToolsMode) } : {}),
         ...(payload.maxChatToolTurns !== undefined ? { maxChatToolTurns: payload.maxChatToolTurns } : {}),
+        ...(typeof payload.defaultWorkspace === 'string' ? { defaultWorkspace: payload.defaultWorkspace } : {}),
       }, mixStore)
       for (const targetEntry of sockets.values()) {
         await pushMixConfig(targetEntry, true).catch(() => {})
       }
+      return
+    }
+    if (payload.type === 'setWorkspace') {
+      const resolved = parseWorkspacePath(payload.cwd)
+      if (resolved) activeWorkspace = resolved
+      else if (payload.clear === true) activeWorkspace = ''
+      return
+    }
+    if (payload.type === 'saveHistory') {
+      saveConversationHistory(payload.conversationId, payload.turns, historyDir)
+      return
+    }
+    if (payload.type === 'loadHistory') {
+      const cid = String(payload.conversationId || '').slice(0, 120)
+      const turns = loadConversationHistory(cid, historyDir)
+      const ui = loadUiState(uiStatePath)
+      await evaluate(entry, `globalThis.__agySupplierHost?.hydrateHistory?.(${JSON.stringify(cid)}, ${JSON.stringify(turns)}, ${JSON.stringify(ui.selections?.[cid] || '')}) ?? null`).catch(() => {})
+      return
+    }
+    if (payload.type === 'saveUiState') {
+      saveUiState(payload, uiStatePath)
       return
     }
     const id = String(payload.requestId || '').slice(0, 80)
@@ -481,7 +530,17 @@ export function createSupplierInjector({
           }
         }
       } else {
-        const cwd = String(payload.cwd || activeWorkspace || '').trim()
+        const localDefaultWs = (() => {
+          try { return String(JSON.parse(readFileSync(defaultLocalConfigPath(), 'utf8'))?.defaultWorkspace || '') }
+          catch { return '' }
+        })()
+        const fromPayloadCwd = parseWorkspacePath(payload.cwd)
+        if (fromPayloadCwd) activeWorkspace = fromPayloadCwd
+        const cwd = fromPayloadCwd
+          || parseWorkspacePath(activeWorkspace)
+          || parseWorkspacePath(mixCfg.defaultWorkspace)
+          || parseWorkspacePath(localDefaultWs)
+          || ''
         let executor = null
         try {
           executor = createToolExecutor({
@@ -494,6 +553,10 @@ export function createSupplierInjector({
           })
         } catch {
           executor = createToolExecutor({ cwd: '', mode: 'read_only', allowCommands: false, allowWeb: true, redact, auditLog })
+        }
+
+        if (toolsMode === 'full' && !executor.hasWorkspace) {
+          pushDelta(`> ${noticeText('未检测到已打开的工作目录，本次仅启用联网工具；请先打开项目文件夹或在右侧控制台设置工作目录。')}\n\n`)
         }
 
         const provider = resolveModelRef(ref, providers)
@@ -815,15 +878,16 @@ export function createSupplierInjector({
     },
     status() {
       const pub = publicCatalog(getCatalog())
+      const mix = loadMixConfig(mixStore)
       return {
         version: VERSION,
         cdpState,
         installedPages,
-        activeWorkspace,
+        activeWorkspace: activeWorkspace || mix.defaultWorkspace || '',
         pages: [...sockets.values()].map(entry => ({ id: entry.id, title: entry.title, injected: entry.injected })),
         models: pub.reduce((count, p) => count + p.models.length, 0),
         providers: pub.map(p => ({ id: p.id, name: p.name, protocol: p.protocol, models: p.models.length })),
-        mixConfig: loadMixConfig(mixStore),
+        mixConfig: mix,
         lastRequest,
         lastError,
         portFile,
