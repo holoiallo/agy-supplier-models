@@ -7,7 +7,7 @@
   "author": { "name": "YG" },
   "suggestedPrompts": [
     "打开模型选择列表，选用供应商模型回答",
-    "用 supplier_parallel 让多个第三方模型交叉评审当前代码",
-    "用 supplier_agent_run 委派第三方模型读代码并执行局部修改验证"
+    "用混合 Orchestrator 模式拆解任务，并发调度多个第三方模型在隔离 worktree 中协作完成",
+    "用 supplier_parallel 让多个第三方模型交叉评审当前代码"
   ]
 }

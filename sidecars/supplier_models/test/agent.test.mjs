@@ -6,6 +6,7 @@ import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { clearMemorySessionsForTest, continueSupplierAgent, getAgentSession, listAgentSessions, runSupplierAgent } from '../agent.mjs'
 import { buildSafeEnv, checkCommandPolicy, createToolExecutor, resolveSafePath } from '../agent_tools.mjs'
+import { loadActiveWorkspace, readHostPermissions, resolveEffectivePermissions, saveActiveWorkspace } from '../mix_settings.mjs'
 import { resolveModelRef } from '../provider.mjs'
 
 let server
@@ -26,6 +27,44 @@ before(async () => {
       res.writeHead(200, { 'content-type': 'application/json' })
 
       if (url.endsWith('/chat/completions')) {
+        if (parsed.model === 'truncated-tool') {
+          res.end(JSON.stringify({
+            choices: [{
+              finish_reason: 'length',
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [{ id: 'tc_trunc', type: 'function', function: { name: 'write_file', arguments: '{"path":"app.js","content":"' } }],
+              },
+            }],
+          }))
+          return
+        }
+        if (parsed.model === 'malformed-tool') {
+          if (n === 1) {
+            res.end(JSON.stringify({
+              choices: [{
+                finish_reason: 'tool_calls',
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [{ id: 'tc_bad', type: 'function', function: { name: 'read_file', arguments: '{"path":' } }],
+                },
+              }],
+            }))
+            return
+          }
+          const lastToolOut = parsed.messages?.at(-1)?.content || ''
+          res.end(JSON.stringify({
+            choices: [{
+              message: {
+                role: 'assistant',
+                content: `Recovered: ${lastToolOut.includes('invalid or truncated JSON') ? 'YES' : 'NO'}`,
+              },
+            }],
+          }))
+          return
+        }
         if (parsed.model === 'loop-forever') {
           res.end(JSON.stringify({
             choices: [{
@@ -217,6 +256,12 @@ describe('agent_tools.mjs path sandboxing and permission modes', () => {
     assert.equal((await ww.execute('run_command', { command: 'echo hi' })).ok, false)
     assert.deepEqual(ww.getModifiedFiles(), ['sub/b.txt'])
 
+    const bigFile = path.join(work, 'huge.log')
+    fs.writeFileSync(bigFile, Buffer.alloc(5 * 1024 * 1024 + 10, 65))
+    const bigRes = await ww.execute('read_file', { path: 'huge.log' })
+    assert.equal(bigRes.ok, false)
+    assert.match(bigRes.output, /文件过大/)
+
     fs.rmSync(work, { recursive: true, force: true })
   })
 
@@ -231,6 +276,7 @@ describe('agent_tools.mjs path sandboxing and permission modes', () => {
     assert.equal(checkCommandPolicy('git push --force origin main').allowed, false)
     assert.equal(checkCommandPolicy('cat ~/.gemini/antigravity/plugin_data/agy-powertools/ai-providers.json').allowed, false)
     assert.equal(checkCommandPolicy('cat ~/.gemini/config/plugins/agy-supplier-models/plugin.json').allowed, false)
+    assert.equal(checkCommandPolicy('powershell -EncodedCommand ZQBjAGgAbwAgADEAMgAzAA==').allowed, false)
     assert.equal(checkCommandPolicy('rm -rf /').allowed, false)
     assert.equal(checkCommandPolicy('node -v').allowed, true)
 
@@ -278,6 +324,57 @@ describe('agent_tools.mjs path sandboxing and permission modes', () => {
 
     fs.rmSync(tmp, { recursive: true, force: true })
   })
+
+  it('supports Turbo allowExternalPaths across host folders while blocking sensitive credential stores', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-turbo-'))
+    const work = path.join(tmp, 'ws')
+    const outsideDir = path.join(tmp, 'outside')
+    const hostCfg = path.join(tmp, 'host-config.json')
+    const activeWsStore = path.join(tmp, 'active-ws.json')
+    fs.mkdirSync(work)
+    fs.mkdirSync(outsideDir)
+    fs.writeFileSync(path.join(outsideDir, 'ext.txt'), 'external hello')
+    fs.writeFileSync(hostCfg, JSON.stringify({
+      userSettings: {
+        permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO',
+        nonWorkspaceFileAccessPolicy: 'AGENT_SETTING_POLICY_ALLOW',
+      },
+    }))
+
+    const host = readHostPermissions(hostCfg)
+    assert.equal(host.isTurbo, true)
+    assert.equal(host.allowExternalPaths, true)
+
+    const effDefault = resolveEffectivePermissions({}, { hostConfigPath: hostCfg })
+    assert.equal(effDefault.allowExternalPaths, true)
+    const effRoles = resolveEffectivePermissions({ followHostPermissions: false, orchestratorPlanner: 'p1::m1', orchestratorExecutor: 'p2::m2' }, { hostConfigPath: hostCfg })
+    assert.equal(effRoles.allowExternalPaths, false)
+    assert.equal(effRoles.planner, 'p1::m1')
+    assert.equal(effRoles.executor, 'p2::m2')
+
+    saveActiveWorkspace(work, activeWsStore)
+    assert.equal(loadActiveWorkspace(activeWsStore), work)
+
+    const extExec = createToolExecutor({ cwd: work, mode: 'workspace_write', allowExternalPaths: true })
+    const readOut = await extExec.execute('read_file', { path: path.join(outsideDir, 'ext.txt') })
+    assert.equal(readOut.ok, true)
+    assert.match(readOut.output, /external hello/)
+
+    const writeOut = await extExec.execute('write_file', { path: path.join(outsideDir, 'created.txt'), content: 'written' })
+    assert.equal(writeOut.ok, true)
+    assert.equal(fs.readFileSync(path.join(outsideDir, 'created.txt'), 'utf8'), 'written')
+
+    const noWsExt = createToolExecutor({ cwd: '', mode: 'workspace_write', allowExternalPaths: true })
+    assert.equal(noWsExt.hasLocalTools, true)
+    const readNoWs = await noWsExt.execute('read_file', { path: path.join(outsideDir, 'ext.txt') })
+    assert.equal(readNoWs.ok, true)
+
+    // Still blocks sensitive credential paths even with allowExternalPaths=true
+    assert.throws(() => resolveSafePath(work, 'C:\\Users\\dev\\.gemini\\antigravity\\plugin_data\\agy-powertools\\ai-providers.json', { allowExternalPaths: true }), /安全策略拦截/)
+    assert.throws(() => resolveSafePath(work, 'C:\\Users\\dev\\.ssh\\id_rsa', { allowExternalPaths: true }), /安全策略拦截/)
+
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
 })
 
 describe('provider.mjs resolveModelRef and agent.mjs 4-protocol tool loops', () => {
@@ -303,7 +400,7 @@ describe('provider.mjs resolveModelRef and agent.mjs 4-protocol tool loops', () 
     fs.writeFileSync(path.join(work, 'app.js'), 'exports.greet = () => "hello world";\n')
 
     const providers = [
-      { id: 'oai', name: 'OAI', protocol: 'openai', baseUrl: `${baseUrl}/v1`, apiKey: 'sk-1', models: ['m-oai', 'loop-forever'] },
+      { id: 'oai', name: 'OAI', protocol: 'openai', baseUrl: `${baseUrl}/v1`, apiKey: 'sk-1', models: ['m-oai', 'loop-forever', 'truncated-tool', 'malformed-tool'] },
       { id: 'resp', name: 'Resp', protocol: 'openai-responses', baseUrl: `${baseUrl}/v1`, apiKey: 'sk-2', models: ['m-resp'] },
       { id: 'anth', name: 'Anth', protocol: 'anthropic', baseUrl: `${baseUrl}`, apiKey: 'sk-3', models: ['m-anth'] },
       { id: 'gem', name: 'Gem', protocol: 'gemini', baseUrl: `${baseUrl}/v1beta`, apiKey: 'sk-4', models: ['m-gem'] },
@@ -413,6 +510,33 @@ describe('provider.mjs resolveModelRef and agent.mjs 4-protocol tool loops', () 
     assert.equal(maxRes.status, 'max_turns')
     assert.equal(maxRes.turns, 2)
     assert.equal(maxRes.toolTrace.length, 2)
+
+    // 6. Rejects length-truncated tool calls and recovers from malformed JSON arguments
+    await assert.rejects(
+      runSupplierAgent({
+        ref: 'oai::truncated-tool',
+        task: 'Trigger truncated tool call',
+        cwd: work,
+        mode: 'workspace_write',
+        providers,
+        sessionsDir,
+        healthStore,
+        auditLog,
+      }),
+      /长度限制/,
+    )
+
+    const malformedRes = await runSupplierAgent({
+      ref: 'oai::malformed-tool',
+      task: 'Trigger malformed JSON tool arguments',
+      cwd: work,
+      providers,
+      sessionsDir,
+      healthStore,
+      auditLog,
+    })
+    assert.equal(malformedRes.status, 'completed')
+    assert.equal(malformedRes.answer, 'Recovered: YES')
 
     fs.rmSync(tmp, { recursive: true, force: true })
   })

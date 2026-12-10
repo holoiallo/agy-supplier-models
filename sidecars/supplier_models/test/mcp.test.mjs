@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { runGit } from '../worktree.mjs'
 
 const MCP_PATH = fileURLToPath(new URL('../mcp.mjs', import.meta.url))
 
@@ -126,6 +127,32 @@ describe('mcp.mjs stdio MCP server end-to-end (v1.5.0)', () => {
           }, 450)
           return
         }
+        if (parsed.model === 'orch-worker') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          const msgs = parsed.messages || []
+          const firstUser = String(msgs.find(m => m?.role === 'user')?.content || '')
+          const hasToolResult = msgs.some(m => m?.role === 'tool')
+          if (!hasToolResult) {
+            const targetFile = firstUser.includes('MODULE_B') ? 'b.js' : 'a.js'
+            const newContent = firstUser.includes('MODULE_B') ? 'exports.b = 22;\n' : 'exports.a = 11;\n'
+            res.end(JSON.stringify({
+              choices: [{
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    { id: 'orch_w1', type: 'function', function: { name: 'write_file', arguments: JSON.stringify({ path: targetFile, content: newContent }) } },
+                  ],
+                },
+              }],
+            }))
+            return
+          }
+          res.end(JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: `Worker finished ${firstUser.includes('MODULE_B') ? 'B' : 'A'}` } }],
+          }))
+          return
+        }
         res.writeHead(200, { 'content-type': 'application/json' })
         const msgs = parsed.messages || []
         const last = msgs.at(-1)
@@ -214,7 +241,7 @@ describe('mcp.mjs stdio MCP server end-to-end (v1.5.0)', () => {
           protocol: 'openai',
           baseUrl: `${baseUrl}/v1`,
           apiKey: 'sk-mcp-backup-1111',
-          models: ['cool-model', 'cool-backup', 'slow-model'],
+          models: ['cool-model', 'cool-backup', 'slow-model', 'orch-worker'],
         },
       ],
     }))
@@ -225,6 +252,7 @@ describe('mcp.mjs stdio MCP server end-to-end (v1.5.0)', () => {
       AGY_SUPPLIER_MIX_STORE: path.join(tmpDir, 'mix.json'),
       AGY_SUPPLIER_HEALTH_STORE: path.join(tmpDir, 'health.json'),
       AGY_SUPPLIER_SESSIONS_DIR: path.join(tmpDir, 'sessions'),
+      AGY_SUPPLIER_WORKTREES_DIR: path.join(tmpDir, 'worktrees'),
       AGY_SUPPLIER_AUDIT_LOG: path.join(tmpDir, 'audit.jsonl'),
     })
   })
@@ -248,6 +276,10 @@ describe('mcp.mjs stdio MCP server end-to-end (v1.5.0)', () => {
       'supplier_agent_run',
       'supplier_agent_continue',
       'supplier_agent_status',
+      'supplier_agent_start',
+      'supplier_agent_wait',
+      'supplier_agent_merge',
+      'supplier_agent_cancel',
     ])
 
     // Default slim output omits reasoning string but returns reasoningChars
@@ -286,7 +318,7 @@ describe('mcp.mjs stdio MCP server end-to-end (v1.5.0)', () => {
     // supplier_list_models exposes health status without leaking secrets
     const modelsRes = await client.request('tools/call', { name: 'supplier_list_models', arguments: {} })
     const modelsJson = JSON.parse(modelsRes.result.content[0].text)
-    assert.equal(modelsJson.models, 5)
+    assert.equal(modelsJson.models, 6)
     assert.equal(modelsRes.result.content[0].text.includes('sk-mcp-secret'), false)
     const coolEntry = modelsJson.catalog.find(p => p.id === 'mock2').models.find(m => m.model === 'cool-model')
     assert.equal(coolEntry.health.status, 'cooldown')
@@ -342,6 +374,96 @@ describe('mcp.mjs stdio MCP server end-to-end (v1.5.0)', () => {
       arguments: {},
     }, 'cl')
     assert.equal(JSON.parse(statusAll.result.content[0].text).sessions.length, 1)
+  })
+
+  it('orchestrates parallel async workers in isolated git worktrees, previews & merges diffs, and cancels slow workers', async () => {
+    const gitRepo = path.join(tmpDir, 'orch-repo')
+    fs.mkdirSync(gitRepo)
+    await runGit(['init'], { cwd: gitRepo })
+    await runGit(['config', 'user.name', 'Orch Test'], { cwd: gitRepo })
+    await runGit(['config', 'user.email', 'orch@example.com'], { cwd: gitRepo })
+    fs.writeFileSync(path.join(gitRepo, 'a.js'), 'exports.a = 1;\n')
+    fs.writeFileSync(path.join(gitRepo, 'b.js'), 'exports.b = 2;\n')
+    await runGit(['add', '-A'], { cwd: gitRepo })
+    await runGit(['commit', '-m', 'init'], { cwd: gitRepo })
+
+    const startA = await client.request('tools/call', {
+      name: 'supplier_agent_start',
+      arguments: {
+        ref: 'mock2::orch-worker',
+        role: 'Worker A',
+        task: 'Update MODULE_A in a.js',
+        cwd: gitRepo,
+        mode: 'workspace_write',
+        isolateWorktree: true,
+      },
+    })
+    const startB = await client.request('tools/call', {
+      name: 'supplier_agent_start',
+      arguments: {
+        ref: 'mock2::orch-worker',
+        role: 'Worker B',
+        task: 'Update MODULE_B in b.js',
+        cwd: gitRepo,
+        mode: 'workspace_write',
+        isolateWorktree: true,
+      },
+    })
+    const aJson = JSON.parse(startA.result.content[0].text)
+    const bJson = JSON.parse(startB.result.content[0].text)
+    assert.equal(aJson.status, 'running')
+    assert.equal(aJson.isolated, true)
+    assert.equal(bJson.isolated, true)
+    assert.notEqual(aJson.worktreePath, bJson.worktreePath)
+
+    const waitRes = await client.request('tools/call', {
+      name: 'supplier_agent_wait',
+      arguments: { sessionIds: [aJson.sessionId, bJson.sessionId], waitAll: true },
+    })
+    const waitJson = JSON.parse(waitRes.result.content[0].text)
+    assert.equal(waitJson.completedAll, true)
+    assert.equal(waitJson.results[0].status, 'completed')
+    assert.equal(waitJson.results[1].status, 'completed')
+    // Main repo untouched before merge!
+    assert.equal(fs.readFileSync(path.join(gitRepo, 'a.js'), 'utf8'), 'exports.a = 1;\n')
+    assert.equal(fs.readFileSync(path.join(gitRepo, 'b.js'), 'utf8'), 'exports.b = 2;\n')
+
+    const dryA = JSON.parse((await client.request('tools/call', {
+      name: 'supplier_agent_merge',
+      arguments: { sessionId: aJson.sessionId, dryRun: true },
+    })).result.content[0].text)
+    assert.equal(dryA.ok, true)
+    assert.equal(dryA.canApply, true)
+    assert.equal(fs.readFileSync(path.join(gitRepo, 'a.js'), 'utf8'), 'exports.a = 1;\n')
+
+    const mergeA = JSON.parse((await client.request('tools/call', {
+      name: 'supplier_agent_merge',
+      arguments: { sessionId: aJson.sessionId, dryRun: false, cleanup: true },
+    })).result.content[0].text)
+    const mergeB = JSON.parse((await client.request('tools/call', {
+      name: 'supplier_agent_merge',
+      arguments: { sessionId: bJson.sessionId, dryRun: false, cleanup: true },
+    })).result.content[0].text)
+    assert.equal(mergeA.ok, true)
+    assert.equal(mergeA.cleaned, true)
+    assert.equal(mergeB.ok, true)
+    assert.equal(mergeB.cleaned, true)
+    assert.equal(fs.readFileSync(path.join(gitRepo, 'a.js'), 'utf8'), 'exports.a = 11;\n')
+    assert.equal(fs.readFileSync(path.join(gitRepo, 'b.js'), 'utf8'), 'exports.b = 22;\n')
+    assert.equal(fs.existsSync(aJson.worktreePath), false)
+    assert.equal(fs.existsSync(bJson.worktreePath), false)
+
+    // Cancel a slow background worker cleanly
+    const startSlow = JSON.parse((await client.request('tools/call', {
+      name: 'supplier_agent_start',
+      arguments: { ref: 'mock2::slow-model', role: 'Slow Worker', task: 'Hang briefly' },
+    })).result.content[0].text)
+    const cancelRes = JSON.parse((await client.request('tools/call', {
+      name: 'supplier_agent_cancel',
+      arguments: { sessionId: startSlow.sessionId },
+    })).result.content[0].text)
+    assert.equal(cancelRes.ok, true)
+    assert.equal(cancelRes.status, 'cancelled')
   })
 
   it('boots via portable mcp_config.json command/args with PLUGIN_ROOT', async () => {

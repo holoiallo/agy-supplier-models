@@ -4,9 +4,12 @@ import { dirname, join } from 'node:path'
 import { buildMixPolicyMessage, loadMixConfig } from '../sidecars/supplier_models/mix_settings.mjs'
 import { loadCatalog } from '../sidecars/supplier_models/provider.mjs'
 
-function hookStatePath() {
-  return process.env.AGY_SUPPLIER_HOOK_STATE
-    || join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'hook-state.json')
+function hookStatePath(input = {}) {
+  if (process.env.AGY_SUPPLIER_HOOK_STATE) return process.env.AGY_SUPPLIER_HOOK_STATE
+  const artifactDir = typeof input?.artifactDirectoryPath === 'string' ? input.artifactDirectoryPath.trim() : ''
+  if (artifactDir) return join(artifactDir, 'scratch', '.agy_supplier_hook_state.json')
+  if (process.env.PLUGIN_DATA) return join(process.env.PLUGIN_DATA, 'hook-state.json')
+  return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'hook-state.json')
 }
 
 function readHookState(file) {
@@ -61,10 +64,24 @@ async function main() {
     return
   }
 
+  if (typeof input?.invocationNum === 'number' && input.invocationNum > 0) {
+    process.stdout.write('{}')
+    return
+  }
+
   const convId = String(input?.conversationId || 'default')
   const mix = loadMixConfig()
-  const catalog = loadCatalog()
   const active = Boolean(mix.blindReviewMix || mix.swarmMix)
+  const stateFile = hookStatePath(input)
+  const allState = readHookState(stateFile)
+  const prev = allState[convId]
+
+  if (!active && (!prev || !prev.active)) {
+    process.stdout.write('{}')
+    return
+  }
+
+  const catalog = active ? loadCatalog() : []
   const sig = active
     ? JSON.stringify({
       b: mix.blindReviewMix,
@@ -75,15 +92,6 @@ async function main() {
       m: catalog.map(p => `${p.id}:${p.models.join(',')}`),
     })
     : 'off'
-
-  const stateFile = hookStatePath()
-  const allState = readHookState(stateFile)
-  const prev = allState[convId]
-
-  if (!active && (!prev || !prev.active)) {
-    process.stdout.write('{}')
-    return
-  }
   if (prev && prev.sig === sig) {
     process.stdout.write('{}')
     return

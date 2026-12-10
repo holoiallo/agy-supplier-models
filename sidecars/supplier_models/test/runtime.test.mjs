@@ -324,6 +324,15 @@ function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA', prefer
   }
 }
 
+function pickFirstSupplierModel(env) {
+  const prov = env.panel.querySelector('[data-agy-supplier-provider]')
+  assert.ok(prov, 'provider row should exist in main menu')
+  env.clickEl(prov)
+  const item = env.doc.querySelector('[data-agy-supplier-portal] [data-agy-supplier-item]')
+  assert.ok(item, 'model item should render inside secondary submenu portal')
+  env.clickEl(item)
+}
+
 describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
   it('uses the saved locale or browser language in the same picker without changing selection', () => {
     for (const [options, title] of [
@@ -333,7 +342,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     ]) {
       const env = createHarness(options)
       try {
-        env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+        pickFirstSupplierModel(env)
         assert.equal(env.trigger.title, title)
       } finally { env.cleanup() }
     }
@@ -345,7 +354,10 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       const toolBtns = env.panel.querySelectorAll('[data-agy-supplier-chat-tools]')
       assert.deepEqual(toolBtns.map(b => b.textContent), ['仅聊天', '联网只读', '联网读写'])
       assert.ok(toolBtns.every(b => typeof b.title === 'string' && b.title.length > 0))
-      const effortRow = env.panel.querySelector('[data-agy-supplier-effort-row]')
+      assert.equal(env.panel.querySelector('[data-agy-supplier-item]'), null)
+      env.clickEl(env.panel.querySelector('[data-agy-supplier-provider]'))
+      const effortRow = env.doc.querySelector('[data-agy-supplier-portal] [data-agy-supplier-effort-row]')
+      assert.ok(effortRow)
       assert.match(effortRow.title, /不支持调节/)
       assert.equal(env.panel.querySelector('[data-agy-supplier-effort-note]'), null)
     } finally { env.cleanup() }
@@ -353,7 +365,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
 
   it('preserves native trigger and restores original attributes on dispose() and native model switch', async () => {
     const env = createHarness()
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     assert.equal(env.trigger.getAttribute('data-agy-supplier-active'), 'true')
     assert.match(env.trigger.title, /外接模型/)
 
@@ -367,7 +379,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.equal(env.trigger.getAttribute('aria-label'), 'Select model, current: Gemini 4 Neon')
 
     // Re-select and dispose
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     env.sandbox.__agySupplier.dispose()
     const trig = env.doc.querySelector('[data-testid="model-selector-trigger"]')
     assert.ok(trig)
@@ -379,7 +391,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
 
   it('ignores unrelated [role="menuitemradio"] when panel is closed, but clears selection on nested submenu portal when panel is open', async () => {
     const env = createHarness()
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     assert.ok(env.sandbox.__agySupplier.state().selected)
 
     // Close panel -> unrelated menuitemradio must NOT clear supplier selection
@@ -401,11 +413,12 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
 
   it('supports single-open reasoning pre-selection before selecting supplier model', () => {
     const env = createHarness()
-    const highBtn = env.panel.querySelector('[data-agy-supplier-effort="high"]')
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-provider]'))
+    const highBtn = env.doc.querySelector('[data-agy-supplier-portal] [data-agy-supplier-effort="high"]')
     assert.ok(highBtn)
     env.clickEl(highBtn)
     assert.equal(env.sandbox.__agySupplier.state().pendingReasoning, 'high')
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    env.clickEl(env.doc.querySelector('[data-agy-supplier-portal] [data-agy-supplier-item]'))
     assert.equal(env.sandbox.__agySupplier.state().selected?.ref, 'p1::glm-5.3')
     assert.equal(env.sandbox.__agySupplier.state().reasoning, 'high')
     assert.equal(env.localStorage.getItem('agySupplierReasoning:p1::glm-5.3'), 'high')
@@ -422,7 +435,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.equal(histA[0].pending, false)
     assert.match(histA[0].error, /连接已中断/)
 
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     assert.equal(env.sandbox.__agySupplier.state().selected?.ref, 'p1::glm-5.3')
 
     env.location.pathname = '/c/convB'
@@ -437,7 +450,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
 
   it('routes delta/complete to originating conversationId even after switching routes mid-stream', async () => {
     const env = createHarness()
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     await env.sendText('hello convA')
     const reqId = env.bridgeCalls[0].requestId
 
@@ -457,7 +470,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
 
   it('throttles localStorage writes during streaming, shows 正在思考…, and preserves <details open> on complete', async () => {
     const env = createHarness()
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     await env.sendText('stream perf')
     const reqId = env.bridgeCalls[0].requestId
 
@@ -480,7 +493,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
 
   it('renders CRLF code fences, inline code/URL with *, H5, HR, tables, and code copy buttons', async () => {
     const env = createHarness()
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     await env.sendText('md test')
     const reqId = env.bridgeCalls[0].requestId
     const md = [
@@ -523,7 +536,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       { step: { case: 'userInput', value: { userResponse: 'nat Q2' } } },
       { step: { case: 'plannerResponse', value: { response: 'nat A2' } } },
     ])
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     await env.sendText('final Q')
     const sent = env.bridgeCalls[0].messages
     assert.deepEqual(sent.map(m => [m.role, m.content]), [
@@ -540,7 +553,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
 
   it('supports retry, delete, and stop fallback when sidecar does not respond', async () => {
     const env = createHarness()
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     await env.sendText('first try')
     const req1 = env.bridgeCalls[0].requestId
     env.sandbox.__agySupplierHost.complete(req1, 'done1', 'convA')
@@ -589,7 +602,8 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.equal(blindToggle.getAttribute('aria-checked'), 'false')
     assert.equal(env.trigger.getAttribute('data-agy-supplier-mix-on'), null)
 
-    const item = env.panel.querySelector('[data-agy-supplier-item]')
+    env.clickEl(env.panel.querySelector('[data-agy-supplier-provider]'))
+    const item = env.doc.querySelector('[data-agy-supplier-portal] [data-agy-supplier-item]')
     assert.ok(item)
     assert.equal(item.querySelector('.kind'), null)
     assert.equal(item.children[0].className, 'model')
@@ -627,7 +641,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
 
   it('renders live toolEvent progress and collapsible tool trace in chat turns', async () => {
     const env = createHarness()
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     await env.sendText('search online')
     const reqId = env.bridgeCalls[0].requestId
 
@@ -691,7 +705,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
 
   it('preserves trigger textContent, marks injected roots with data-agy-ext-root/translate=no, and guards Enter/Escape', async () => {
     const env = createHarness()
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
 
     // 1. Trigger textContent must not concatenate supplier label with native model name
     const labelEl = env.trigger.querySelector('.agy-supplier-selected-label')
@@ -711,7 +725,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     let docEscapeCount = 0
     env.doc.addEventListener('keydown', e => { if (e.key === 'Escape') docEscapeCount += 1 })
     env.trigger.setAttribute('aria-expanded', 'false')
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     assert.equal(docEscapeCount, 0)
 
     // 4. Enter is NOT intercepted when [role="listbox"] is open, or sendWithModEnter without Ctrl/Meta
@@ -774,7 +788,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     }
 
     env.trigger.setAttribute('aria-expanded', 'false')
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     assert.equal(env.sandbox.__agySupplier.state().selected?.ref, 'p1::glm-5.3')
 
     env.editor.textContent = 'enter test prompt'
@@ -833,7 +847,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       setEditorState: st => { lexicalStateSet = st },
     }
 
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     assert.equal(env.sandbox.__agySupplier.state().selected?.ref, 'p1::glm-5.3')
 
     const sendBtn = env.composer.appendChild(env.doc.createElement('button'))
@@ -895,7 +909,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     }
 
     env.trigger.setAttribute('aria-expanded', 'false')
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
 
     const sendBtn = env.composer.appendChild(env.doc.createElement('button'))
     sendBtn.setAttribute('aria-label', 'Send message')
@@ -942,7 +956,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       return: null,
     }
 
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     // Concise label deduplicates identical provider/model name while preserving chevron
     assert.equal(env.trigger.querySelector('.agy-supplier-selected-label span').getAttribute('data-agy-label'), 'opus5.5')
     assert.ok(env.trigger.querySelector('.agy-supplier-chevron'))
@@ -981,7 +995,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     const env = createHarness({ initialPath: '/' })
     env.view.remove()
     env.composer.__reactFiber$test = null // Simulate unavailable startCascade/router
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
 
     env.editor.textContent = 'must not leak to gemini'
     let prevented = false
@@ -1001,7 +1015,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     env.view.appendChild(env.composer)
     env.location.pathname = '/c/conv-multi'
     env.listeners.win.find(l => l.type === 'popstate').fn()
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     env.editor.textContent = 'second composer msg'
     let preventedMulti = false
     env.listeners.doc.find(l => l.type === 'keydown').fn({
@@ -1054,7 +1068,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       },
       return: null,
     }
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
 
     const png = 'data:image/png;base64,iVBORw0KGgo='
     const imgEl = env.composer.appendChild(env.doc.createElement('img'))
@@ -1099,7 +1113,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     nativeSend.disabled = true
     env.editor.textContent = 'send while native quota is zero'
 
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     assert.equal(env.composer.getAttribute('data-agy-supplier-override-send'), 'true')
     const supSend = env.composer.querySelector('[data-agy-supplier-send]')
     assert.ok(supSend, 'enabled supplier send button must appear when native send button is disabled')
@@ -1143,7 +1157,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
         : { left: 926, right: 958, top: 198, bottom: 230, width: 32, height: 32 }
     )
 
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     await env.sendText('trigger stop placement test')
 
     const stopBtn = env.composer.querySelector('[data-agy-supplier-composer-stop]')
@@ -1208,7 +1222,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
         : { left: 928, right: 956, top: 200, bottom: 228, width: 28, height: 28 }
     )
 
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     await env.sendText('check overlap fix')
 
     const stopBtn = env.composer.querySelector('[data-agy-supplier-composer-stop]')
@@ -1227,7 +1241,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
 
   it('persists conversation history & selection to sidecar disk and hydrates after restart on a new port (Issue #12)', async () => {
     const env1 = createHarness()
-    env1.clickEl(env1.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env1)
     await env1.sendText('persisted prompt')
     const compCall = env1.bridgeCalls.find(c => c.type === 'complete')
     env1.sandbox.__agySupplierHost.complete(compCall.requestId, 'persisted answer', 'convA', '')
@@ -1270,10 +1284,98 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       },
       return: null,
     }
-    env.clickEl(env.panel.querySelector('[data-agy-supplier-item]'))
+    pickFirstSupplierModel(env)
     await env.sendText('edit local file')
     const req = env.bridgeCalls.find(c => c.type === 'complete')
     assert.equal(req.cwd, 'file:///D:/my-app')
+    env.cleanup()
+  })
+
+  it('attaches reasoning effort pill directly after selected model trigger and supports unified external executor submenu', () => {
+    const env = createHarness({ preferredLocale: 'zh-CN' })
+    assert.equal(env.panel.querySelectorAll('[data-agy-supplier-provider]').length, 1)
+    assert.equal(env.panel.querySelector('[data-agy-supplier-item]'), null)
+    pickFirstSupplierModel(env)
+
+    const effortPill = env.trigger.parentElement.querySelector('[data-agy-supplier-trigger-effort]')
+    assert.ok(effortPill, 'effort pill should attach after model trigger')
+    const triggerKids = env.trigger.parentElement.children
+    assert.equal(triggerKids[triggerKids.indexOf(env.trigger) + 1], effortPill)
+    assert.match(effortPill.textContent, /默认/)
+
+    env.clickEl(effortPill)
+    const portal = env.doc.querySelector('[data-agy-supplier-effort-portal]')
+    assert.ok(portal)
+    env.clickEl(portal.querySelector('[data-agy-supplier-effort="high"]'))
+    assert.equal(env.sandbox.__agySupplier.state().reasoning, 'high')
+    assert.match(effortPill.textContent, /高/)
+    assert.equal(env.doc.querySelector('[data-agy-supplier-effort-portal]'), null)
+
+    const execTrigger = env.panel.querySelector('[data-agy-supplier-exec-trigger]')
+    assert.ok(execTrigger)
+    env.clickEl(execTrigger)
+    const execPortal = env.doc.querySelector('[data-agy-supplier-portal]')
+    assert.ok(execPortal)
+    const execOpt = execPortal.querySelector('[data-agy-supplier-exec-item][data-ref="p1::glm-5.3"]')
+    assert.ok(execOpt)
+    env.clickEl(execOpt)
+    assert.equal(env.sandbox.__agySupplier.state().mixConfig.orchestratorExecutor, 'p1::glm-5.3')
+    assert.equal(env.bridgeCalls.at(-1).orchestratorExecutor, 'p1::glm-5.3')
+
+    env.sandbox.__agySupplier.dispose()
+    assert.equal(env.doc.querySelector('[data-agy-supplier-trigger-effort]'), null)
+    env.cleanup()
+  })
+
+  it('anchors historical supplier turns chronologically before later native turns and respects user scroll-up', async () => {
+    const env = createHarness({
+      seedLocalStorage: {
+        'agySupplierHistory:convA': JSON.stringify([
+          { id: 'sup_mid', prompt: 'mid supplier Q', answer: 'mid supplier A', at: 1000, nativeCountAtSend: 1 },
+        ]),
+      },
+    })
+    env.setFakeSteps([
+      { step: { case: 'userInput', value: { userResponse: 'native 1' } } },
+      { step: { case: 'plannerResponse', value: { response: 'ans 1' } } },
+      { step: { case: 'userInput', value: { userResponse: 'native 2' } } },
+      { step: { case: 'plannerResponse', value: { response: 'ans 2' } } },
+    ])
+    const makeNativeNode = txt => {
+      const wrap = env.doc.createElement('div')
+      const u = env.doc.createElement('div')
+      u.setAttribute('data-testid', 'user-input-step')
+      u.textContent = txt
+      wrap.appendChild(u)
+      return wrap
+    }
+    const n1 = makeNativeNode('native 1')
+    const n2 = makeNativeNode('native 2')
+    const viewport = env.doc.createElement('div')
+    viewport.setAttribute('data-testid', 'autoscroll-viewport')
+    env.view.replaceChildren(viewport)
+    viewport.appendChild(env.thread)
+    env.thread.replaceChildren(n1, n2)
+
+    // Scroll test: outer view is non-scrollable (scrollHeight === clientHeight), inner viewport is scrolled UP
+    env.view.clientHeight = 800
+    env.view.scrollHeight = 800
+    env.view.scrollTop = 0
+    viewport.clientHeight = 800
+    viewport.scrollHeight = 3000
+    viewport.scrollTop = 400
+
+    env.sandbox.__agySupplier.setCatalog([{ id: 'p1', name: 'workbuddy', models: [{ ref: 'p1::glm-5.3', label: 'workbuddy / glm-5.3', provider: 'workbuddy', model: 'glm-5.3' }] }])
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    const supNode = env.thread.querySelector('[data-agy-supplier-turn="sup_mid"]')
+    assert.ok(supNode)
+    const kids = [...env.thread.children]
+    // Must sit between native 1 and native 2, NOT locked at the bottom after native 2!
+    assert.equal(kids.indexOf(n1) < kids.indexOf(supNode), true)
+    assert.equal(kids.indexOf(supNode) < kids.indexOf(n2), true)
+    // Must NOT force viewport scrollTop back to bottom when user scrolled up
+    assert.equal(viewport.scrollTop, 400)
     env.cleanup()
   })
 })

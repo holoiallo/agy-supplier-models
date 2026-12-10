@@ -1,12 +1,108 @@
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { loadHealthStore } from './health.mjs'
 import { loadCatalog, publicCatalog } from './provider.mjs'
+
+export function defaultExecutorRulePath() {
+  return process.env.AGY_SUPPLIER_RULE_FILE
+    || resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'rules', 'AGENTS.md')
+}
+
+export function buildExecutorRuleMarkdown(mixCfg) {
+  const ref = String(mixCfg?.orchestratorExecutor || '').trim()
+  if (!ref) return ''
+  return [
+    '# 外接执行模型自动委派规则（agy-supplier-models）',
+    '',
+    `用户已在左下角模型面板「外接执行」中指定默认第三方执行模型：\`${ref}\`。`,
+    '',
+    '执行规范：',
+    `1. 对于需要扫描目录、阅读多个文件、检索代码、编写/修改代码或运行命令的任务，由你负责规划拆解与最终审核，并**主动优先**通过 MCP 服务 \`agy-supplier-models_supplier_models\` 的 \`supplier_agent_run\`（或多个独立子任务并发用 \`supplier_agent_start\` + \`supplier_agent_wait\` + \`supplier_agent_merge\`）将具体执行委派给 \`ref: "${ref}"\`（只读查看/调研传 \`mode: "read_only"\`，修改代码传 \`mode: "workspace_write"\`，不传 \`cwd\` 默认跟随当前工作区）。`,
+    '2. 简单事实问答、纯文字对话或单步闲聊可直接回答，无需强行委派。',
+    '3. 若该模型冷却或调用失败，可先调 `supplier_list_models` 换用其他健康模型或回退原生工具，并在回复中简要说明。',
+    '4. 防套娃：若当前环境无 `agy-supplier-models_supplier_models` MCP 工具或本身已处于受委派子任务，请直接完成本职工作。',
+    '',
+  ].join('\n')
+}
+
+export function syncExecutorRuleFile(mixCfg, rulePath = defaultExecutorRulePath()) {
+  const content = buildExecutorRuleMarkdown(mixCfg)
+  if (!content) {
+    try { if (existsSync(rulePath)) unlinkSync(rulePath) } catch {}
+    return { active: false, path: rulePath }
+  }
+  try {
+    if (existsSync(rulePath) && readFileSync(rulePath, 'utf8') === content) {
+      return { active: true, path: rulePath }
+    }
+  } catch {}
+  mkdirSync(dirname(rulePath), { recursive: true })
+  const tmp = `${rulePath}.${process.pid}.${Date.now()}.tmp`
+  try {
+    writeFileSync(tmp, content, 'utf8')
+    renameSync(tmp, rulePath)
+  } catch {
+    try { unlinkSync(tmp) } catch {}
+    writeFileSync(rulePath, content, 'utf8')
+  }
+  return { active: true, path: rulePath }
+}
 
 export function defaultMixStore() {
   return process.env.AGY_SUPPLIER_MIX_STORE
     || join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'mix-settings.json')
+}
+
+export function defaultHostConfigPath() {
+  return process.env.AGY_HOST_CONFIG_PATH
+    || join(homedir(), '.gemini', 'config', 'config.json')
+}
+
+export function defaultActiveWorkspacePath() {
+  return process.env.AGY_SUPPLIER_ACTIVE_WORKSPACE_STORE
+    || join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'active-workspace.json')
+}
+
+export function readHostPermissions(configPath = defaultHostConfigPath()) {
+  try {
+    const raw = JSON.parse(readFileSync(configPath, 'utf8'))
+    const us = raw?.userSettings && typeof raw.userSettings === 'object' ? raw.userSettings : {}
+    const permissionPreset = String(us.permissionPreset || '')
+    const nonWorkspaceFileAccessPolicy = String(us.nonWorkspaceFileAccessPolicy || '')
+    const isTurbo = permissionPreset === 'AGENT_PERMISSION_PRESET_TURBO'
+    const allowExternalPaths = isTurbo || nonWorkspaceFileAccessPolicy === 'AGENT_SETTING_POLICY_ALLOW'
+    return { permissionPreset, nonWorkspaceFileAccessPolicy, isTurbo, allowExternalPaths }
+  } catch {
+    return { permissionPreset: '', nonWorkspaceFileAccessPolicy: '', isTurbo: false, allowExternalPaths: false }
+  }
+}
+
+export function loadActiveWorkspace(storePath = defaultActiveWorkspacePath()) {
+  try {
+    const parsed = JSON.parse(readFileSync(storePath, 'utf8'))
+    return typeof parsed?.cwd === 'string' ? parsed.cwd.trim() : ''
+  } catch {
+    return ''
+  }
+}
+
+export function saveActiveWorkspace(cwd, storePath = defaultActiveWorkspacePath()) {
+  const clean = typeof cwd === 'string' ? cwd.trim() : ''
+  if (loadActiveWorkspace(storePath) === clean) return clean
+  const dir = dirname(storePath)
+  mkdirSync(dir, { recursive: true })
+  const tmp = `${storePath}.${process.pid}.${Date.now()}.tmp`
+  const payload = JSON.stringify({ cwd: clean, updatedAt: new Date().toISOString() }, null, 2)
+  try {
+    writeFileSync(tmp, payload, 'utf8')
+    renameSync(tmp, storePath)
+  } catch {
+    try { unlinkSync(tmp) } catch {}
+    writeFileSync(storePath, payload, 'utf8')
+  }
+  return clean
 }
 
 const CHAT_TOOLS_MODES = new Set(['off', 'web_readonly', 'full'])
@@ -32,17 +128,34 @@ export function normalizeMixConfig(raw) {
   const excludeFromAutoMix = cleanRefList(raw?.excludeFromAutoMix)
   const maxChatToolTurns = clampChatToolTurns(raw?.maxChatToolTurns)
   const defaultWorkspace = typeof raw?.defaultWorkspace === 'string' ? raw.defaultWorkspace.trim() : ''
+  const orchestratorPlanner = typeof raw?.orchestratorPlanner === 'string' ? raw.orchestratorPlanner.trim() : ''
+  const orchestratorExecutor = typeof raw?.orchestratorExecutor === 'string' ? raw.orchestratorExecutor.trim() : ''
   return {
     blindReviewMix: Boolean(raw?.blindReviewMix),
     swarmMix: Boolean(raw?.swarmMix),
     chatToolsMode: CHAT_TOOLS_MODES.has(mode) ? mode : 'web_readonly',
     updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : '',
+    ...(typeof raw?.followHostPermissions === 'boolean' ? { followHostPermissions: raw.followHostPermissions } : {}),
+    ...(typeof raw?.allowExternalPaths === 'boolean' ? { allowExternalPaths: raw.allowExternalPaths } : {}),
+    ...(typeof raw?.orchestratorWorktree === 'boolean' ? { orchestratorWorktree: raw.orchestratorWorktree } : {}),
+    ...(orchestratorPlanner ? { orchestratorPlanner } : {}),
+    ...(orchestratorExecutor ? { orchestratorExecutor } : {}),
     ...(maxChatToolTurns ? { maxChatToolTurns } : {}),
     ...(defaultWorkspace ? { defaultWorkspace } : {}),
     ...(blindReviewPreferred.length ? { blindReviewPreferred } : {}),
     ...(swarmPreferred.length ? { swarmPreferred } : {}),
     ...(excludeFromAutoMix.length ? { excludeFromAutoMix } : {}),
   }
+}
+
+export function resolveEffectivePermissions(mixCfg, { hostConfigPath = defaultHostConfigPath() } = {}) {
+  const host = readHostPermissions(hostConfigPath)
+  const followHostPermissions = mixCfg?.followHostPermissions !== false
+  const allowExternalPaths = Boolean(mixCfg?.allowExternalPaths) || (followHostPermissions && host.allowExternalPaths)
+  const isolateWorktree = mixCfg?.orchestratorWorktree !== false
+  const planner = typeof mixCfg?.orchestratorPlanner === 'string' ? mixCfg.orchestratorPlanner.trim() : ''
+  const executor = typeof mixCfg?.orchestratorExecutor === 'string' ? mixCfg.orchestratorExecutor.trim() : ''
+  return { host, followHostPermissions, allowExternalPaths, isolateWorktree, planner, executor }
 }
 
 export function loadMixConfig(storePath = defaultMixStore()) {
@@ -54,7 +167,7 @@ export function loadMixConfig(storePath = defaultMixStore()) {
   }
 }
 
-export function saveMixConfig(patch = {}, storePath = defaultMixStore()) {
+export function saveMixConfig(patch = {}, storePath = defaultMixStore(), { rulePath } = {}) {
   const prev = loadMixConfig(storePath)
   const next = normalizeMixConfig({
     ...prev,
@@ -71,6 +184,9 @@ export function saveMixConfig(patch = {}, storePath = defaultMixStore()) {
   } catch {
     try { unlinkSync(tmp) } catch {}
     writeFileSync(storePath, payload, 'utf8')
+  }
+  if (rulePath || storePath === defaultMixStore()) {
+    try { syncExecutorRuleFile(next, rulePath || defaultExecutorRulePath()) } catch {}
   }
   return next
 }

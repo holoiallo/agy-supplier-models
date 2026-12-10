@@ -6,9 +6,12 @@ import { webFetch, webSearch } from './web_tools.mjs'
 
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.next', 'dist', 'build'])
 const MAX_READ_BYTES = 32 * 1024
+const MAX_READ_FILE_BYTES = 5 * 1024 * 1024
 const MAX_SEARCH_FILE_BYTES = 1024 * 1024
+const MAX_WALK_ENTRIES = 10_000
 const MAX_CMD_BYTES = 24 * 1024
 const MAX_DIFF_PREVIEW_CHARS = 1200
+const SENSITIVE_PATH_RE = /(?:^|[\\/])(?:\.ssh[\\/]id_[^\\/]*|\.aws[\\/]credentials|ai-providers\.json|\.gemini[\\/](?:antigravity[\\/](?:plugin_data|sidecar_data|lib|browser_sandbox)|config[\\/]))/i
 
 const DANGEROUS_COMMAND_PATTERNS = [
   { re: /\brm\s+-[a-z]*r[a-z]*f\s+(?:\/|~|\.\.|[a-z]:\\)/i, reason: '禁止递归强制删除根目录、上级目录或盘符路径' },
@@ -19,7 +22,8 @@ const DANGEROUS_COMMAND_PATTERNS = [
   { re: /\bgit\s+push\s+(?:--force|-f)\b/i, reason: '禁止 git 强推 (push --force)' },
   { re: /\bgit\s+reset\s+--hard\b/i, reason: '禁止 git reset --hard 破坏工作区' },
   { re: /\bgit\s+clean\s+-[a-z]*f[a-z]*d/i, reason: '禁止 git clean 强制清扫未跟踪文件' },
-  { re: /ai-providers\.json|\.gemini[\\/](?:antigravity[\\/](?:plugin_data|sidecar_data|lib|browser_sandbox)|config[\\/])|\.ssh[\\/]id_|\.aws[\\/]credentials|ANTIGRAVITY_CSRF_TOKEN/i, reason: '禁止访问敏感凭据或 Antigravity 内部配置路径' },
+  { re: /\s-(?:e|ec|en|enc|encodedcommand)\s+[A-Za-z0-9+/=]{16,}/i, reason: '禁止执行 Base64 编码的 PowerShell 命令' },
+  { re: /ai-providers\.json|\.gemini[\\/](?:antigravity[\\/](?:plugin_data|sidecar_data|lib|browser_sandbox)|config[\\/])|\.ssh[\\/]id_|\.aws[\\/]credentials|ANTIGRAVITY_CSRF_TOKEN/i, reason: '禁止访问敏感凭据或 Antigravity 内部配置路径（硬性安全边界，请勿尝试绕过，直接告知用户即可）' },
 ]
 
 export function checkCommandPolicy(command) {
@@ -52,13 +56,42 @@ function appendCommandAudit(entry, auditLog = defaultAuditLog()) {
   } catch {}
 }
 
-export function resolveSafePath(rootDir, targetPath = '.') {
-  if (!rootDir) throw new Error('cwd 不能为空')
-  const rootReal = realpathSync(String(rootDir))
-  if (!statSync(rootReal).isDirectory()) throw new Error(`cwd 不是目录：${rootDir}`)
-
+export function resolveSafePath(rootDir, targetPath = '.', { allowExternalPaths = false } = {}) {
   const raw = String(targetPath || '.').trim() || '.'
-  const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(rootReal, raw)
+  if (!allowExternalPaths) {
+    if (!rootDir) throw new Error('cwd 不能为空')
+    const rootReal = realpathSync(String(rootDir))
+    if (!statSync(rootReal).isDirectory()) throw new Error(`cwd 不是目录：${rootDir}`)
+
+    const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(rootReal, raw)
+
+    const tail = []
+    let cur = resolved
+    while (!existsSync(cur)) {
+      const parent = path.dirname(cur)
+      if (parent === cur) break
+      tail.unshift(path.basename(cur))
+      cur = parent
+    }
+    const baseReal = existsSync(cur) ? realpathSync(cur) : cur
+    const canonical = tail.length ? path.join(baseReal, ...tail) : baseReal
+
+    const rel = path.relative(rootReal, canonical)
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new Error(`路径越界：禁止访问工作区之外的路径 (${raw})`)
+    }
+    return {
+      absPath: canonical,
+      relPath: rel ? rel.replace(/\\/g, '/') : '.',
+    }
+  }
+
+  let rootReal = ''
+  if (rootDir && existsSync(String(rootDir)) && statSync(String(rootDir)).isDirectory()) {
+    rootReal = realpathSync(String(rootDir))
+  }
+  const baseDir = rootReal || homedir()
+  const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(baseDir, raw)
 
   const tail = []
   let cur = resolved
@@ -71,18 +104,22 @@ export function resolveSafePath(rootDir, targetPath = '.') {
   const baseReal = existsSync(cur) ? realpathSync(cur) : cur
   const canonical = tail.length ? path.join(baseReal, ...tail) : baseReal
 
-  const rel = path.relative(rootReal, canonical)
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    throw new Error(`路径越界：禁止访问工作区之外的路径 (${raw})`)
+  if (SENSITIVE_PATH_RE.test(canonical)) {
+    throw new Error('安全策略拦截：禁止读写敏感凭据或 Antigravity 内部配置路径（硬性安全边界，请勿通过其他工具或命令绕过，直接告知用户无法访问该内部路径即可）')
   }
+
+  const rel = rootReal ? path.relative(rootReal, canonical) : ''
+  const insideWorkspace = Boolean(rootReal) && !rel.startsWith('..') && !path.isAbsolute(rel)
   return {
     absPath: canonical,
-    relPath: rel ? rel.replace(/\\/g, '/') : '.',
+    relPath: insideWorkspace ? (rel ? rel.replace(/\\/g, '/') : '.') : canonical.replace(/\\/g, '/'),
   }
 }
 
-export function getToolDefinitions({ mode = 'read_only', allowCommands = false, allowWeb = true, hasWorkspace = true } = {}) {
+export function getToolDefinitions({ mode = 'read_only', allowCommands = false, allowWeb = true, hasWorkspace = true, allowExternalPaths = false } = {}) {
   const defs = []
+  const hasLocalTools = hasWorkspace || allowExternalPaths
+  const scopeNote = allowExternalPaths ? ' (workspace-relative or any absolute path on host)' : ' inside the workspace'
 
   if (allowWeb) {
     defs.push(
@@ -113,15 +150,15 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
     )
   }
 
-  if (hasWorkspace) {
+  if (hasLocalTools) {
     defs.push(
       {
         name: 'list_dir',
-        description: 'List files and subdirectories inside the workspace.',
+        description: `List files and subdirectories${scopeNote}.`,
         parameters: {
           type: 'object',
           properties: {
-            path: { type: 'string', description: 'Relative directory path inside workspace (default ".").' },
+            path: { type: 'string', description: `Directory path${scopeNote} (default ".").` },
             maxDepth: { type: 'integer', description: 'Max recursion depth (1-5, default 2).' },
             maxEntries: { type: 'integer', description: 'Max entries to return (1-500, default 200).' },
           },
@@ -129,12 +166,12 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
       },
       {
         name: 'find_files',
-        description: 'Find files in the workspace by filename substring or glob pattern (e.g. "*.mjs", "config").',
+        description: `Find files${scopeNote} by filename substring or glob pattern (e.g. "*.mjs", "config").`,
         parameters: {
           type: 'object',
           properties: {
             pattern: { type: 'string', description: 'Filename glob (with * / ?) or case-insensitive substring.' },
-            path: { type: 'string', description: 'Relative subdirectory inside workspace (default ".").' },
+            path: { type: 'string', description: `Directory path${scopeNote} (default ".").` },
             maxResults: { type: 'integer', description: 'Max paths to return (1-200, default 60).' },
           },
           required: ['pattern'],
@@ -142,12 +179,12 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
       },
       {
         name: 'search_files',
-        description: 'Search text or regex matches across files inside the workspace.',
+        description: `Search text or regex matches across files${scopeNote}.`,
         parameters: {
           type: 'object',
           properties: {
             query: { type: 'string', description: 'Search string or regex pattern.' },
-            path: { type: 'string', description: 'Relative subdirectory or file path (default ".").' },
+            path: { type: 'string', description: `Directory or file path${scopeNote} (default ".").` },
             isRegex: { type: 'boolean', description: 'Interpret query as RegExp (default false).' },
             maxResults: { type: 'integer', description: 'Max matched lines (1-200, default 50).' },
           },
@@ -156,11 +193,11 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
       },
       {
         name: 'read_file',
-        description: 'Read line-numbered UTF-8 file contents from the workspace.',
+        description: `Read line-numbered UTF-8 file contents${scopeNote}.`,
         parameters: {
           type: 'object',
           properties: {
-            path: { type: 'string', description: 'Relative file path inside workspace.' },
+            path: { type: 'string', description: `File path${scopeNote}.` },
             startLine: { type: 'integer', description: '1-based start line (default 1).' },
             endLine: { type: 'integer', description: '1-based inclusive end line (default startLine + 199).' },
           },
@@ -173,11 +210,11 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
       defs.push(
         {
           name: 'write_file',
-          description: 'Create or overwrite a UTF-8 file inside the workspace.',
+          description: `Create or overwrite a UTF-8 file${scopeNote}.`,
           parameters: {
             type: 'object',
             properties: {
-              path: { type: 'string', description: 'Relative file path inside workspace.' },
+              path: { type: 'string', description: `File path${scopeNote}.` },
               content: { type: 'string', description: 'Full file content to write.' },
             },
             required: ['path', 'content'],
@@ -185,11 +222,11 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
         },
         {
           name: 'edit_file',
-          description: 'Replace an exact target string in an existing workspace file.',
+          description: `Replace an exact target string in an existing file${scopeNote}.`,
           parameters: {
             type: 'object',
             properties: {
-              path: { type: 'string', description: 'Relative file path inside workspace.' },
+              path: { type: 'string', description: `File path${scopeNote}.` },
               target: { type: 'string', description: 'Exact existing text to replace.' },
               replacement: { type: 'string', description: 'Replacement text.' },
               replaceAll: { type: 'boolean', description: 'Replace all occurrences (default false).' },
@@ -199,11 +236,11 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
         },
         {
           name: 'delete_file',
-          description: 'Delete an existing file inside the workspace.',
+          description: `Delete an existing file${scopeNote}.`,
           parameters: {
             type: 'object',
             properties: {
-              path: { type: 'string', description: 'Relative file path inside workspace.' },
+              path: { type: 'string', description: `File path${scopeNote}.` },
             },
             required: ['path'],
           },
@@ -307,18 +344,22 @@ export function createToolExecutor({
   mode = 'read_only',
   allowCommands = false,
   allowWeb = true,
+  allowExternalPaths = false,
   redact = s => s,
   auditLog = defaultAuditLog(),
   fetchFn,
 } = {}) {
   const hasWorkspace = Boolean(String(cwd || '').trim())
-  const rootReal = hasWorkspace ? resolveSafePath(cwd, '.').absPath : ''
+  const extPaths = Boolean(allowExternalPaths)
+  const rootReal = hasWorkspace ? resolveSafePath(cwd, '.').absPath : (extPaths ? homedir() : '')
+  const hasLocalTools = hasWorkspace || extPaths
   const normalizedMode = mode === 'workspace_write' ? 'workspace_write' : 'read_only'
-  const canCmd = hasWorkspace && normalizedMode === 'workspace_write' && Boolean(allowCommands)
+  const canCmd = hasLocalTools && normalizedMode === 'workspace_write' && Boolean(allowCommands)
   const canWeb = allowWeb !== false
-  const definitions = getToolDefinitions({ mode: normalizedMode, allowCommands: canCmd, allowWeb: canWeb, hasWorkspace })
+  const definitions = getToolDefinitions({ mode: normalizedMode, allowCommands: canCmd, allowWeb: canWeb, hasWorkspace, allowExternalPaths: extPaths })
   const filesModified = new Set()
   const originalSnapshots = new Map()
+  const pathOpts = { allowExternalPaths: extPaths }
 
   const captureSnapshot = (absPath, relPath) => {
     if (originalSnapshots.has(relPath)) return
@@ -348,12 +389,12 @@ export function createToolExecutor({
         }
       }
 
-      if (!hasWorkspace) {
+      if (!hasLocalTools) {
         return { ok: false, output: `Tool unavailable (${name}): 当前未关联本地工作区，仅可使用联网工具 (web_search / web_fetch)。`, summary: '无工作区' }
       }
 
       if (name === 'list_dir') {
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.')
+        const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.', pathOpts)
         const maxDepth = clamp(args.maxDepth, 1, 5, 2)
         const maxEntries = clamp(args.maxEntries, 1, 500, 200)
         const lines = []
@@ -379,16 +420,19 @@ export function createToolExecutor({
       if (name === 'find_files') {
         const pattern = String(args.pattern || '').trim()
         if (!pattern) return { ok: false, output: 'Error: pattern 不能为空', summary: '空模式' }
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.')
+        const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.', pathOpts)
         const maxResults = clamp(args.maxResults, 1, 200, 60)
         const globRe = globToRegex(pattern)
         const lower = pattern.toLowerCase()
         const hits = []
+        let visited = 0
+        let scanLimited = false
         const walk = (dir, prefix) => {
-          if (hits.length >= maxResults) return
+          if (hits.length >= maxResults || scanLimited) return
           for (const ent of readdirSync(dir, { withFileTypes: true })) {
-            if (hits.length >= maxResults) break
+            if (hits.length >= maxResults || scanLimited) break
             if (ent.isDirectory() && SKIP_DIRS.has(ent.name)) continue
+            if (++visited > MAX_WALK_ENTRIES) { scanLimited = true; break }
             const childRel = prefix === '.' ? ent.name : `${prefix}/${ent.name}`
             if (ent.isDirectory()) {
               walk(path.join(dir, ent.name), childRel)
@@ -401,9 +445,10 @@ export function createToolExecutor({
           }
         }
         walk(absPath, relPath)
+        const baseOut = hits.length ? hits.join('\n') : `No files matched "${pattern}".`
         return {
           ok: true,
-          output: hits.length ? hits.join('\n') : `No files matched "${pattern}".`,
+          output: scanLimited ? `${baseOut}\n... [scan limit reached: ${MAX_WALK_ENTRIES} entries]` : baseOut,
           summary: `${hits.length} 个文件`,
         }
       }
@@ -411,10 +456,12 @@ export function createToolExecutor({
       if (name === 'search_files') {
         const query = String(args.query || '')
         if (!query) return { ok: false, output: 'Error: query 不能为空', summary: '空查询' }
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.')
+        const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.', pathOpts)
         const maxResults = clamp(args.maxResults, 1, 200, 50)
         const regex = args.isRegex ? new RegExp(query) : null
         const matches = []
+        let visited = 0
+        let scanLimited = false
         const scanFile = (fileAbs, fileRel) => {
           if (matches.length >= maxResults) return
           const st = statSync(fileAbs)
@@ -432,15 +479,16 @@ export function createToolExecutor({
           }
         }
         const walk = (dir, prefix) => {
-          if (matches.length >= maxResults) return
+          if (matches.length >= maxResults || scanLimited) return
           const st = statSync(dir)
           if (st.isFile()) {
             scanFile(dir, relPath)
             return
           }
           for (const ent of readdirSync(dir, { withFileTypes: true })) {
-            if (matches.length >= maxResults) break
+            if (matches.length >= maxResults || scanLimited) break
             if (ent.isDirectory() && SKIP_DIRS.has(ent.name)) continue
+            if (++visited > MAX_WALK_ENTRIES) { scanLimited = true; break }
             const childAbs = path.join(dir, ent.name)
             const childRel = prefix === '.' ? ent.name : `${prefix}/${ent.name}`
             if (ent.isDirectory()) walk(childAbs, childRel)
@@ -448,21 +496,29 @@ export function createToolExecutor({
           }
         }
         walk(absPath, relPath)
+        const baseOut = matches.length ? matches.join('\n') : 'No matches found.'
         return {
           ok: true,
-          output: matches.length ? matches.join('\n') : 'No matches found.',
+          output: scanLimited ? `${baseOut}\n... [scan limit reached: ${MAX_WALK_ENTRIES} entries]` : baseOut,
           summary: `${matches.length} 处匹配`,
         }
       }
 
       if (name === 'read_file') {
         if (!args.path) return { ok: false, output: 'Error: path 不能为空', summary: '缺少路径' }
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path)
+        const { absPath, relPath } = resolveSafePath(rootReal, args.path, pathOpts)
         if (!existsSync(absPath)) {
           return { ok: false, output: `File not found: ${relPath}. Use find_files or list_dir to locate the right path.`, summary: '文件不存在' }
         }
         const st = statSync(absPath)
         if (!st.isFile()) return { ok: false, output: `Error: ${relPath} 是目录而非文件，请改用 list_dir`, summary: '非文件' }
+        if (st.size > MAX_READ_FILE_BYTES) {
+          return {
+            ok: false,
+            output: `Error: 文件过大 (${Math.round(st.size / 1024 / 1024 * 10) / 10} MB > 5 MB)，请使用命令查看局部内容或先过滤。`,
+            summary: '文件过大',
+          }
+        }
         const lines = readFileSync(absPath, 'utf8').split(/\r?\n/)
         const start = clamp(args.startLine, 1, Math.max(1, lines.length), 1)
         const end = clamp(args.endLine, start, lines.length, Math.min(lines.length, start + 199))
@@ -483,7 +539,7 @@ export function createToolExecutor({
           return { ok: false, output: 'Permission denied: 当前处于 read_only 模式，禁止写入文件。', summary: '权限拒绝' }
         }
         if (!args.path) return { ok: false, output: 'Error: path 不能为空', summary: '缺少路径' }
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path)
+        const { absPath, relPath } = resolveSafePath(rootReal, args.path, pathOpts)
         captureSnapshot(absPath, relPath)
         const content = String(args.content ?? '')
         mkdirSync(path.dirname(absPath), { recursive: true })
@@ -497,7 +553,7 @@ export function createToolExecutor({
           return { ok: false, output: 'Permission denied: 当前处于 read_only 模式，禁止编辑文件。', summary: '权限拒绝' }
         }
         if (!args.path) return { ok: false, output: 'Error: path 不能为空', summary: '缺少路径' }
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path)
+        const { absPath, relPath } = resolveSafePath(rootReal, args.path, pathOpts)
         const target = String(args.target ?? '')
         const replacement = String(args.replacement ?? '')
         if (!target) return { ok: false, output: 'Error: target 不能为空', summary: '空目标' }
@@ -519,7 +575,7 @@ export function createToolExecutor({
           return { ok: false, output: 'Permission denied: 当前处于 read_only 模式，禁止删除文件。', summary: '权限拒绝' }
         }
         if (!args.path) return { ok: false, output: 'Error: path 不能为空', summary: '缺少路径' }
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path)
+        const { absPath, relPath } = resolveSafePath(rootReal, args.path, pathOpts)
         if (!existsSync(absPath) || !statSync(absPath).isFile()) {
           return { ok: false, output: `Error: 文件不存在或不是文件: ${relPath}`, summary: '未找到文件' }
         }
@@ -564,7 +620,7 @@ export function createToolExecutor({
       let after = null
       let deleted = false
       try {
-        const { absPath } = resolveSafePath(rootReal, relPath)
+        const { absPath } = resolveSafePath(rootReal, relPath, pathOpts)
         if (existsSync(absPath)) after = readFileSync(absPath, 'utf8')
         else deleted = true
       } catch {
@@ -585,6 +641,8 @@ export function createToolExecutor({
   return {
     cwd: rootReal,
     hasWorkspace,
+    hasLocalTools,
+    allowExternalPaths: extPaths,
     mode: normalizedMode,
     allowCommands: canCmd,
     allowWeb: canWeb,

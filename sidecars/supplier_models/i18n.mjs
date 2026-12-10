@@ -1,10 +1,23 @@
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { EN, EN_DIAGNOSTICS } from './i18n-en.mjs'
 import { VI, VI_DIAGNOSTICS } from './i18n-vi.mjs'
 
-const RUNTIME = readFileSync(new URL('./runtime.js', import.meta.url), 'utf8')
+let cachedRuntime = null
+let cachedRuntimeHash = null
+function getRuntimeSource() {
+  if (cachedRuntime === null) {
+    cachedRuntime = readFileSync(new URL('./runtime.js', import.meta.url), 'utf8')
+    cachedRuntimeHash = createHash('sha256').update(cachedRuntime).digest('hex').slice(0, 12)
+  }
+  return cachedRuntime
+}
+export function runtimeSourceHash() {
+  if (cachedRuntimeHash === null) getRuntimeSource()
+  return cachedRuntimeHash
+}
 const CATALOGS = {
   en: { messages: EN, diagnostics: EN_DIAGNOSTICS },
   vi: { messages: VI, diagnostics: VI_DIAGNOSTICS },
@@ -74,5 +87,6 @@ export function localeExpression(preferred) {
 }
 
 export function renderSupplierRuntime(preferred) {
-  return `${RUNTIME.trimEnd()}(${localeExpression(preferred)})`
+  const hash = scriptJson(runtimeSourceHash())
+  return `${getRuntimeSource().trimEnd()}(Object.assign(${localeExpression(preferred)}, { runtimeHash: ${hash} }))`
 }

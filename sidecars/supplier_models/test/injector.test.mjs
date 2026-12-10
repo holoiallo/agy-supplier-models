@@ -270,6 +270,8 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
       flushIntervalMs: 15,
       portFile: portFilePath,
       mixStore: mixStorePath,
+      activeWorkspaceStore: path.join(tmpAppData, 'active-ws.json'),
+      hostConfigPath: path.join(tmpAppData, 'host-config.json'),
       healthStore: path.join(tmpAppData, 'health.json'),
       historyDir: path.join(tmpAppData, 'history'),
       uiStatePath: path.join(tmpAppData, 'ui-state.json'),

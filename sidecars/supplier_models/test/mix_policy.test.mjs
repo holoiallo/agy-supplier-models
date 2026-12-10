@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { buildMixPolicyMessage, loadMixConfig, saveMixConfig } from '../mix_settings.mjs'
+import { buildMixPolicyMessage, loadMixConfig, saveMixConfig, syncExecutorRuleFile } from '../mix_settings.mjs'
 
 const HOOK_PATH = fileURLToPath(new URL('../../../hooks/mix_policy_hook.mjs', import.meta.url))
 
@@ -80,13 +80,16 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     }
 
     // 1. Both switches off -> {}
-    const r0 = await runHook({ conversationId: 'conv-1', invocationNum: 1 }, env)
+    const r0 = await runHook({ conversationId: 'conv-1', invocationNum: 0 }, env)
     assert.equal(r0.code, 0)
     assert.deepEqual(r0.output, {})
 
-    // 2. Enable blindReviewMix -> injects directive without leaking key
+    // 2. Enable blindReviewMix -> injects directive without leaking key on invocationNum 0
     saveMixConfig({ blindReviewMix: true, swarmMix: false }, mixStore)
-    const r1 = await runHook({ conversationId: 'conv-1', invocationNum: 2 }, env)
+    const rFollowUp = await runHook({ conversationId: 'conv-1', invocationNum: 1 }, env)
+    assert.deepEqual(rFollowUp.output, {})
+
+    const r1 = await runHook({ conversationId: 'conv-1', invocationNum: 0 }, env)
     assert.equal(r1.code, 0)
     assert.equal(r1.output.injectSteps.length, 1)
     const injected1 = r1.output.injectSteps[0].systemMessage.systemMessage
@@ -95,22 +98,25 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     assert.equal(injected1.includes('sk-hook-secret'), false)
 
     // 3. Same conversation & unchanged state -> {} (no spam)
-    const r2 = await runHook({ conversationId: 'conv-1', invocationNum: 3 }, env)
+    const r2 = await runHook({ conversationId: 'conv-1', invocationNum: 0 }, env)
     assert.deepEqual(r2.output, {})
 
     // 4. Enable swarmMix too -> injects updated directive
     saveMixConfig({ blindReviewMix: true, swarmMix: true }, mixStore)
-    const r3 = await runHook({ conversationId: 'conv-1', invocationNum: 4 }, env)
+    const r3 = await runHook({ conversationId: 'conv-1', invocationNum: 0 }, env)
     const injected3 = r3.output.injectSteps[0].systemMessage.systemMessage
     assert.match(injected3, /蜂群模式混合启用第三方=开启/)
     assert.match(injected3, /supplier_agent_run/)
 
     // 5. Turn both off -> injects one-time deactivation notice, then {}
     saveMixConfig({ blindReviewMix: false, swarmMix: false }, mixStore)
-    const r4 = await runHook({ conversationId: 'conv-1', invocationNum: 5 }, env)
+    const r4 = await runHook({ conversationId: 'conv-1', invocationNum: 0 }, env)
     assert.match(r4.output.injectSteps[0].systemMessage.systemMessage, /已关闭/)
-    const r5 = await runHook({ conversationId: 'conv-1', invocationNum: 6 }, env)
+    const r5 = await runHook({ conversationId: 'conv-1', invocationNum: 0 }, env)
     assert.deepEqual(r5.output, {})
+
+    const hooksJson = JSON.parse(fs.readFileSync(new URL('../../../hooks.json', import.meta.url), 'utf8'))
+    assert.equal(hooksJson['agy-supplier-mix-policy'].enabled, false)
 
     fs.rmSync(tmp, { recursive: true, force: true })
   })
@@ -145,7 +151,7 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
       excludeFromAutoMix: ['gw::model-lite'],
     }, mixStore)
 
-    const r1 = await runHook({ conversationId: 'conv-p', invocationNum: 1 }, env)
+    const r1 = await runHook({ conversationId: 'conv-p', invocationNum: 0 }, env)
     const msg1 = r1.output.injectSteps[0].systemMessage.systemMessage
     assert.match(msg1, /盲评首选优先级.*1\) gw::model-pro → 2\) gw::model-mid/)
     assert.match(msg1, /蜂群首选优先级.*1\) gw::model-fast → 2\) gw::model-mid/)
@@ -155,9 +161,30 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     assert.equal(catalogLine.includes('gw::model-lite'), false)
 
     saveMixConfig({ blindReviewPreferred: ['gw::model-mid', 'gw::model-pro'] }, mixStore)
-    const r2 = await runHook({ conversationId: 'conv-p', invocationNum: 2 }, env)
+    const r2 = await runHook({ conversationId: 'conv-p', invocationNum: 0 }, env)
     const msg2 = r2.output.injectSteps[0].systemMessage.systemMessage
     assert.match(msg2, /1\) gw::model-mid → 2\) gw::model-pro/)
+
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('syncs and removes zero-hook AGENTS.md rule file when orchestratorExecutor is set or cleared', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-rule-'))
+    const store = path.join(tmp, 'mix.json')
+    const rulePath = path.join(tmp, 'rules', 'AGENTS.md')
+
+    saveMixConfig({ orchestratorExecutor: 'prov_42c8cfeeef70::glm-5.3' }, store, { rulePath })
+    assert.equal(fs.existsSync(rulePath), true)
+    const content = fs.readFileSync(rulePath, 'utf8')
+    assert.match(content, /prov_42c8cfeeef70::glm-5\.3/)
+    assert.match(content, /supplier_agent_run/)
+
+    saveMixConfig({ orchestratorExecutor: '' }, store, { rulePath })
+    assert.equal(fs.existsSync(rulePath), false)
+
+    const direct = syncExecutorRuleFile({ orchestratorExecutor: 'wb::m1' }, rulePath)
+    assert.equal(direct.active, true)
+    assert.equal(fs.existsSync(rulePath), true)
 
     fs.rmSync(tmp, { recursive: true, force: true })
   })

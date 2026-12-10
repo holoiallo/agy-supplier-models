@@ -1,8 +1,17 @@
 import { readFileSync } from 'node:fs'
-import { continueSupplierAgent, getAgentSession, listAgentSessions, runSupplierAgent } from './agent.mjs'
+import {
+  cancelSupplierAgent,
+  continueSupplierAgent,
+  getAgentSession,
+  listAgentSessions,
+  mergeSupplierAgentWorktree,
+  runSupplierAgent,
+  startSupplierAgent,
+  waitSupplierAgents,
+} from './agent.mjs'
 import { defaultHealthStore, isCoolingDown, loadHealthStore, pickFallbackModel, recordFailure, recordSuccess } from './health.mjs'
-import { loadMixConfig } from './mix_settings.mjs'
-import { completeTurn, loadCatalog, publicCatalog, redactText, resolveModelRef } from './provider.mjs'
+import { loadActiveWorkspace, loadMixConfig, resolveEffectivePermissions } from './mix_settings.mjs'
+import { loadCatalog, publicCatalog, redactText, resolveModelRef, streamCompletion } from './provider.mjs'
 
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
 const DEFAULT_CALL_TIMEOUT_MS = 60_000
@@ -59,10 +68,11 @@ const TOOLS = [
       properties: {
         ref: { type: 'string', description: '模型标识（如 "prov_id::glm-5.3" 或模型名）。' },
         task: { type: 'string', description: '明确的子任务目标、文件范围与验收标准。' },
-        cwd: { type: 'string', description: '可选：目标工作区的绝对路径（不传时以纯联网研究模式运行）。' },
+        cwd: { type: 'string', description: '可选：目标工作区绝对路径（不传时默认跟随主会话当前工作区或默认工作目录；传 "" 表示纯联网模式）。' },
         mode: { type: 'string', enum: ['read_only', 'workspace_write'], description: '权限模式：read_only（默认）或 workspace_write。' },
         allowCommands: { type: 'boolean', description: '是否在 workspace_write 模式下允许执行 run_command（默认 false）。' },
         allowWeb: { type: 'boolean', description: '是否启用联网工具 web_search 与 web_fetch（默认 true）。' },
+        allowExternalPaths: { type: 'boolean', description: '是否允许跨工作区读写全盘文件（省略时自动跟随主会话 Turbo/跨目录权限）。' },
         reasoning: { type: 'string', enum: ['', 'low', 'medium', 'high', 'xhigh'], description: '可选推理强度。' },
         system: { type: 'string', description: '可选覆盖默认系统提示词。' },
         maxTurns: { type: 'integer', description: '最大工具调用轮次（1-100，默认 30）。' },
@@ -95,6 +105,70 @@ const TOOLS = [
       properties: {
         sessionId: { type: 'string', description: '可选；传入则返回该会话详情，不传则列出所有最近会话。' },
       },
+    },
+  },
+  {
+    name: 'supplier_agent_start',
+    description: '异步启动后台第三方子 Agent 工人（立即返回 sessionId，用于并发编排多个第三方工人；支持 isolateWorktree=true 创建独立 git worktree 隔离编辑）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string', description: '模型标识（如 "prov_id::glm-5.3" 或模型名）。' },
+        task: { type: 'string', description: '明确的子任务目标、负责文件范围与验收标准。' },
+        role: { type: 'string', description: '可选角色标签（如 "Frontend Worker"、"Security Auditor"），用于控制台进度展示。' },
+        cwd: { type: 'string', description: '可选：目标工作区绝对路径（省略时自动跟随主会话当前工作区或默认工作目录；开启 isolateWorktree 时须为 Git 仓库）。' },
+        mode: { type: 'string', enum: ['read_only', 'workspace_write'], description: '权限模式：read_only（默认）或 workspace_write。' },
+        allowCommands: { type: 'boolean', description: '是否在 workspace_write 模式下允许执行 run_command（默认 false）。' },
+        allowWeb: { type: 'boolean', description: '是否启用联网工具 web_search 与 web_fetch（默认 true）。' },
+        allowExternalPaths: { type: 'boolean', description: '是否允许跨工作区读写全盘文件（省略时自动跟随主会话 Turbo/跨目录权限；开启 isolateWorktree 时自动关闭以保证隔离）。' },
+        isolateWorktree: { type: 'boolean', description: '是否为该工人创建独立 git worktree 隔离写操作（多工人并发改代码时建议开启，默认 false）。' },
+        autoFallback: { type: 'boolean', description: '所选模型处于冷却期时是否自动降级到健康备选模型（默认 true）。' },
+        reasoning: { type: 'string', enum: ['', 'low', 'medium', 'high', 'xhigh'], description: '可选推理强度。' },
+        system: { type: 'string', description: '可选覆盖默认系统提示词。' },
+        maxTurns: { type: 'integer', description: '最大工具调用轮次（1-100，默认 30）。' },
+        timeoutMs: { type: 'integer', description: '总超时毫秒数（5000-1200000，默认 300000）。' },
+        includeReasoning: { type: 'boolean', description: '是否返回完整思考流（默认 false）。' },
+      },
+      required: ['ref', 'task'],
+    },
+  },
+  {
+    name: 'supplier_agent_wait',
+    description: '批量等待一个或多个异步启动的第三方子 Agent 完成并返回结果、修改文件与 fileDiffs（支持 waitAll 全部等待或任一完成即返回）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionIds: { type: 'array', items: { type: 'string' }, description: '要等待的 sessionId 列表（1-12 个）。' },
+        waitAll: { type: 'boolean', description: 'true 等待全部完成（默认），false 任一完成即返回。' },
+        timeoutMs: { type: 'integer', description: '最长等待毫秒数（1000-1200000，默认 300000）。' },
+      },
+      required: ['sessionIds'],
+    },
+  },
+  {
+    name: 'supplier_agent_merge',
+    description: '预检、合入或丢弃隔离 git worktree（isolateWorktree=true）子 Agent 的代码改动回主工作区。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: '开启了 isolateWorktree 的子 Agent sessionId。' },
+        dryRun: { type: 'boolean', description: 'true 时仅执行 git apply --check 预检与补丁预览，不改动主工作区（默认 false）。' },
+        cleanup: { type: 'boolean', description: '合入成功后是否自动清理该隔离 worktree 目录（默认 true）。' },
+        discard: { type: 'boolean', description: 'true 时直接放弃改动并清理隔离 worktree（默认 false）。' },
+      },
+      required: ['sessionId'],
+    },
+  },
+  {
+    name: 'supplier_agent_cancel',
+    description: '中止正在运行的异步第三方子 Agent，可选是否同时清理其隔离工作树。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: '要中止的子 Agent sessionId。' },
+        cleanupWorktree: { type: 'boolean', description: '中止后是否清理关联的隔离 worktree（默认 false）。' },
+      },
+      required: ['sessionId'],
     },
   },
 ]
@@ -140,23 +214,24 @@ async function askSingleWithFallback({
     const perCallTimeout = AbortSignal.timeout(clampTimeout(timeoutMs))
     const combinedSignal = signal ? AbortSignal.any([signal, perCallTimeout]) : perCallTimeout
     const t0 = Date.now()
+    let fullReasoning = ''
     try {
-      const res = await completeTurn({
+      const answer = await streamCompletion({
         ref: targetRef,
         messages: [{ role: 'user', content: prompt }],
         system,
         reasoning,
         signal: combinedSignal,
         providers,
+        onReasoning: (_chunk, fullR) => { fullReasoning = fullR },
       })
       const ms = Date.now() - t0
       recordSuccess(targetRef, ms, healthStore)
-      const fullReasoning = res.reasoning || ''
       return {
         ref: targetRef,
         ...(fallbackFrom ? { fallbackFrom } : {}),
         ok: true,
-        answer: res.text,
+        answer,
         ...(includeReasoning ? { reasoning: fullReasoning } : {}),
         reasoningChars: fullReasoning.length,
         ms,
@@ -207,10 +282,13 @@ async function callTool(name, args = {}, { onProgress } = {}) {
         }
       }),
     }))
+    const mixConfig = loadMixConfig()
     return {
       providers: catalog.length,
       models: catalog.reduce((sum, p) => sum + p.models.length, 0),
-      mixConfig: loadMixConfig(),
+      activeWorkspace: loadActiveWorkspace() || mixConfig.defaultWorkspace || '',
+      mixConfig,
+      effectivePermissions: resolveEffectivePermissions(mixConfig),
       catalog,
     }
   }
@@ -288,7 +366,14 @@ async function callTool(name, args = {}, { onProgress } = {}) {
     }
   }
   if (name === 'supplier_agent_run') {
-    return runSupplierAgent({ ...args, includeReasoning: Boolean(args.includeReasoning), providers, onProgress, healthStore })
+    return runSupplierAgent({
+      ...args,
+      allowExternalPaths: typeof args.allowExternalPaths === 'boolean' ? args.allowExternalPaths : undefined,
+      includeReasoning: Boolean(args.includeReasoning),
+      providers,
+      onProgress,
+      healthStore,
+    })
   }
   if (name === 'supplier_agent_continue') {
     return continueSupplierAgent({ ...args, includeReasoning: Boolean(args.includeReasoning), providers, onProgress, healthStore })
@@ -300,6 +385,36 @@ async function callTool(name, args = {}, { onProgress } = {}) {
       return session
     }
     return { sessions: listAgentSessions() }
+  }
+  if (name === 'supplier_agent_start') {
+    return startSupplierAgent({
+      ...args,
+      allowExternalPaths: typeof args.allowExternalPaths === 'boolean' ? args.allowExternalPaths : undefined,
+      autoFallback: args.autoFallback !== false,
+      includeReasoning: Boolean(args.includeReasoning),
+      providers,
+      onProgress,
+      healthStore,
+    })
+  }
+  if (name === 'supplier_agent_wait') {
+    return waitSupplierAgents({
+      sessionIds: args.sessionIds,
+      waitAll: args.waitAll !== false,
+      timeoutMs: args.timeoutMs,
+    })
+  }
+  if (name === 'supplier_agent_merge') {
+    return mergeSupplierAgentWorktree(args.sessionId, {
+      dryRun: Boolean(args.dryRun),
+      cleanup: args.cleanup !== false,
+      discard: Boolean(args.discard),
+    })
+  }
+  if (name === 'supplier_agent_cancel') {
+    return cancelSupplierAgent(args.sessionId, {
+      cleanupWorktree: Boolean(args.cleanupWorktree),
+    })
   }
   throw new Error(`Unknown tool: ${name}`)
 }

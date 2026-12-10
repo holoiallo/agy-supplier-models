@@ -1,6 +1,6 @@
-(({ locale, setting, t, diagnostic }) => {
+(({ locale, setting, t, diagnostic, runtimeHash = '' }) => {
   const VERSION = '1.7.6'
-  if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
+  if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting && (!runtimeHash || globalThis.__agySupplier.runtimeHash === runtimeHash)) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
   const MIX_KEY = 'agySupplierMixConfig'
@@ -35,13 +35,21 @@
     observers: [],
     timer: null,
     landingTimer: null,
+    observerTimer: null,
     lastConversationId: '',
     lastSyncedWorkspace: '',
     hydratedConvs: new Set(),
     historySyncTimers: new Map(),
+    historyIdsCache: new Map(),
     uiState: { lastSelection: '', selections: {}, reasoning: {} },
     bridgeReady: false,
     creating: false,
+    openSubmenu: null,
+    submenuCloseTimer: null,
+    effortPopoverOpen: false,
+    nativeCountCache: new Map(),
+    nativeCountInflight: new Set(),
+    lastDomNativeCount: new Map(),
   }
 
   const conversationId = () => {
@@ -471,6 +479,21 @@
     state.hydratedConvs.add(clean)
     try { globalThis.__agySupplierBridge(JSON.stringify({ type: 'loadHistory', conversationId: clean })) } catch {}
   }
+  function readHistoryIds(key = historyKey()) {
+    try {
+      const raw = localStorage.getItem(key)
+      if (!raw || raw === '[]') return []
+      const cached = state.historyIdsCache.get(key)
+      if (cached && cached.raw === raw) return cached.ids
+      const parsed = JSON.parse(raw)
+      const ids = Array.isArray(parsed)
+        ? parsed.filter(x => x && typeof x === 'object' && x.id).map(x => x.id)
+        : []
+      if (state.historyIdsCache.size > 50) state.historyIdsCache.clear()
+      state.historyIdsCache.set(key, { raw, ids })
+      return ids
+    } catch { return [] }
+  }
   function readHistory(key = historyKey()) {
     try {
       const value = JSON.parse(localStorage.getItem(key) || '[]')
@@ -497,17 +520,38 @@
     try {
       const parsed = JSON.parse(localStorage.getItem(MIX_KEY) || '{}')
       const mode = CHAT_TOOLS.some(t => t.value === parsed?.chatToolsMode) ? parsed.chatToolsMode : 'web_readonly'
-      return { blindReviewMix: Boolean(parsed?.blindReviewMix), swarmMix: Boolean(parsed?.swarmMix), chatToolsMode: mode }
+      const exec = typeof parsed?.orchestratorExecutor === 'string' ? parsed.orchestratorExecutor.trim() : ''
+      return {
+        blindReviewMix: Boolean(parsed?.blindReviewMix),
+        swarmMix: Boolean(parsed?.swarmMix),
+        chatToolsMode: mode,
+        ...(exec ? { orchestratorExecutor: exec } : {}),
+      }
     } catch {
       return { blindReviewMix: false, swarmMix: false, chatToolsMode: 'web_readonly' }
     }
   }
   function saveMixConfigLocal(cfg) {
     const mode = CHAT_TOOLS.some(t => t.value === cfg?.chatToolsMode) ? cfg.chatToolsMode : (state.mixConfig?.chatToolsMode || 'web_readonly')
-    const next = { blindReviewMix: Boolean(cfg?.blindReviewMix), swarmMix: Boolean(cfg?.swarmMix), chatToolsMode: mode }
+    const exec = typeof cfg?.orchestratorExecutor === 'string'
+      ? cfg.orchestratorExecutor.trim()
+      : (typeof state.mixConfig?.orchestratorExecutor === 'string' ? state.mixConfig.orchestratorExecutor.trim() : '')
+    const next = {
+      blindReviewMix: Boolean(cfg?.blindReviewMix),
+      swarmMix: Boolean(cfg?.swarmMix),
+      chatToolsMode: mode,
+      ...(exec ? { orchestratorExecutor: exec } : {}),
+    }
     state.mixConfig = next
     try { localStorage.setItem(MIX_KEY, JSON.stringify(next)) } catch {}
     return next
+  }
+  function setOrchestratorExecutor(ref) {
+    const clean = String(ref || '').trim()
+    const next = saveMixConfigLocal({ ...state.mixConfig, orchestratorExecutor: clean })
+    try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'setMixConfig', ...next, orchestratorExecutor: clean })) } catch {}
+    closeSubmenuPortal()
+    refreshMenu(true)
   }
   function toggleMixConfig(key) {
     if (key !== 'blindReviewMix' && key !== 'swarmMix') return
@@ -597,6 +641,25 @@
       [data-agy-supplier-effort]:hover{color:var(--foreground,inherit)}
       [data-agy-supplier-effort][data-active]{background:var(--card,var(--background,#fff));color:var(--foreground,inherit);font-weight:500;box-shadow:0 1px 2px rgba(0,0,0,.08)}
       [data-agy-supplier-effort-badge]{font-size:10.5px;line-height:16px;padding:0 5px;border-radius:4px;background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 10%,transparent));color:var(--muted-foreground,#71717a);flex:none}
+      [data-agy-supplier-effort-host="true"]{display:inline-flex!important;align-items:center!important;gap:4px!important;max-width:100%!important;min-width:0!important}
+      [data-agy-supplier-effort-host="true"] > [data-testid="model-selector-trigger"]{min-width:0!important;flex:1 1 auto!important}
+      [data-agy-supplier-trigger-effort]{appearance:none;display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 8px;margin-left:2px;border-radius:999px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 18%,transparent));background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent));color:var(--muted-foreground,#71717a);font-size:11.5px;line-height:16px;cursor:pointer;white-space:nowrap;flex:none;transition:background-color .15s ease,color .15s ease}
+      [data-agy-supplier-trigger-effort]:hover{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 14%,transparent));color:var(--foreground,inherit)}
+      [data-agy-supplier-effort-portal]{position:fixed;z-index:2147483641;pointer-events:auto!important;min-width:118px;padding:4px;border-radius:10px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 20%,transparent));background:var(--popover,var(--card,var(--background,#1c1f26)));color:var(--foreground,#e4e4e7);box-shadow:0 10px 28px rgba(0,0,0,.28);display:flex;flex-direction:column;gap:2px}
+      [data-agy-supplier-effort-portal] [data-agy-supplier-effort]{text-align:left;padding:5px 9px;border-radius:6px;flex:none}
+      [data-agy-supplier-provider],[data-agy-supplier-exec-trigger]{appearance:none;border:0;background:transparent;color:inherit;text-align:left;width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:7px;cursor:pointer;font-size:13px;line-height:18px;outline:none;transition:background-color .12s ease}
+      [data-agy-supplier-provider]:hover,[data-agy-supplier-provider][data-open="true"],[data-agy-supplier-exec-trigger]:hover,[data-agy-supplier-exec-trigger][data-open="true"]{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent));color:var(--foreground,inherit)}
+      .agy-sup-prov-left{display:flex;align-items:center;gap:7px;min-width:0;flex:1}
+      .agy-sup-prov-dot{width:6px;height:6px;border-radius:50%;background:#16a34a;flex:none}
+      .agy-sup-prov-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+      .agy-sup-prov-right{display:flex;align-items:center;gap:6px;flex:none;font-size:11px;color:var(--muted-foreground,#71717a)}
+      .agy-sup-prov-active{max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 6px;border-radius:999px;background:color-mix(in srgb,#16a34a 15%,transparent);color:var(--foreground,inherit)}
+      [data-agy-supplier-portal]{position:fixed;z-index:2147483640;pointer-events:auto!important;min-width:215px;max-width:min(300px,82vw);max-height:min(62vh,380px);overflow-y:auto;padding:5px;border-radius:10px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 20%,transparent));background:var(--popover,var(--card,var(--background,#1c1f26)));color:var(--foreground,#e4e4e7);box-shadow:0 10px 28px rgba(0,0,0,.3);display:flex;flex-direction:column;gap:2px}
+      .agy-sup-portal-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px 5px;font-size:11px;font-weight:600;color:var(--muted-foreground,#71717a);border-bottom:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));margin-bottom:2px}
+      .agy-sup-inline-effort{padding:5px 7px 6px;margin:2px 2px 4px;border-radius:7px;background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 7%,transparent));display:flex;flex-direction:column;gap:4px}
+      .agy-sup-inline-effort-head{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--muted-foreground,#71717a)}
+      [data-agy-supplier-exec-item]{appearance:none;border:0;background:transparent;color:inherit;text-align:left;width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:7px;cursor:pointer;font-size:12.5px;line-height:17px}
+      [data-agy-supplier-exec-item]:hover,[data-agy-supplier-exec-item][data-active="true"]{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent))}
       [data-agy-supplier-suppress-native-check]{display:none!important}
       [data-agy-supplier-item]{appearance:none;border:0;background:transparent;color:inherit;text-align:left;width:100%;display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:7px;cursor:pointer;font-size:13px;line-height:18px;outline:none;transition:background-color .12s ease}
       [data-agy-supplier-item]:hover,[data-agy-supplier-item][data-active="true"]{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent));color:var(--foreground,inherit)}
@@ -675,15 +738,49 @@
     }
   }
 
+  function renderEffortPortal(anchorBtn) {
+    document.querySelectorAll('[data-agy-supplier-effort-portal]').forEach(el => el.remove())
+    if (!state.effortPopoverOpen || !state.selected) return
+    const portal = document.createElement('div')
+    portal.setAttribute('data-agy-supplier-effort-portal', 'true')
+    portal.setAttribute('data-agy-ext-root', 'true')
+    portal.setAttribute('translate', 'no')
+    portal.setAttribute('role', 'menu')
+    for (const option of EFFORTS) {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.setAttribute('role', 'menuitemradio')
+      btn.setAttribute('data-agy-supplier-effort', option.value)
+      if ((state.reasoning || '') === option.value) btn.setAttribute('data-active', 'true')
+      btn.textContent = option.label
+      if (option.hint) btn.title = option.hint
+      portal.appendChild(btn)
+    }
+    document.body.appendChild(portal)
+    const rect = anchorBtn?.getBoundingClientRect?.()
+    if (rect && (rect.width > 0 || rect.height > 0)) {
+      const top = Math.max(8, rect.top - 160)
+      const left = Math.max(8, Math.min((globalThis.innerWidth || 1200) - 140, rect.left))
+      portal.style.left = `${left}px`
+      portal.style.top = `${top}px`
+    }
+  }
+
   function applyTrigger() {
     const trigger = findTrigger()
     if (!trigger) return
     const selected = state.selected
     const mixOn = Boolean(state.mixConfig?.blindReviewMix || state.mixConfig?.swarmMix)
     let label = trigger.querySelector(':scope > .agy-supplier-selected-label')
+    const parent = trigger.parentElement
+    const existingEffortPill = parent?.querySelector?.('[data-agy-supplier-trigger-effort]')
     if (!selected) {
       trigger.removeAttribute('data-agy-supplier-active')
+      parent?.removeAttribute?.('data-agy-supplier-effort-host')
       label?.remove()
+      existingEffortPill?.remove()
+      state.effortPopoverOpen = false
+      renderEffortPortal(null)
       restoreTriggerAttributes(trigger)
       if (mixOn) trigger.setAttribute('data-agy-supplier-mix-on', 'true')
       else trigger.removeAttribute('data-agy-supplier-mix-on')
@@ -724,8 +821,23 @@
     const effortEl = label.querySelector('em')
     if (effortEl) {
       effortEl.textContent = ''
-      if (state.reasoning) effortEl.setAttribute('data-agy-effort', effortLabel(state.reasoning))
-      else effortEl.removeAttribute('data-agy-effort')
+      effortEl.removeAttribute('data-agy-effort')
+    }
+    if (parent) {
+      parent.setAttribute('data-agy-supplier-effort-host', 'true')
+      let pill = existingEffortPill
+      if (!pill) {
+        pill = document.createElement('button')
+        pill.type = 'button'
+        pill.setAttribute('data-agy-supplier-trigger-effort', 'true')
+        pill.setAttribute('data-agy-ext-root', 'true')
+        pill.setAttribute('translate', 'no')
+        const idx = Array.prototype.indexOf.call(parent.children, trigger)
+        parent.insertBefore(pill, idx >= 0 ? (parent.children[idx + 1] || null) : null)
+      }
+      pill.textContent = `${effortLabel(state.reasoning)} ▾`
+      pill.title = `${t("思考深度")} · ${t("点击切换思考深度")}`
+      pill.setAttribute('aria-expanded', state.effortPopoverOpen ? 'true' : 'false')
     }
     trigger.setAttribute('aria-label', t("Select model, current: {0}{1}", selected.label, state.reasoning ? t(", reasoning {0}", effortLabel(state.reasoning)) : ''))
     trigger.setAttribute('title', t("外接模型：{0} · 思考深度：{1}", selected.label, effortLabel(state.reasoning)))
@@ -759,13 +871,165 @@
     return { container: panel.querySelector('.flex.flex-col.flex-grow.min-h-0') || panel, selfScroll: true }
   }
 
+  function closeSubmenuPortal() {
+    if (state.submenuCloseTimer) { clearTimeout(state.submenuCloseTimer); state.submenuCloseTimer = null }
+    state.openSubmenu = null
+    document.querySelectorAll('[data-agy-supplier-portal]').forEach(el => el.remove())
+  }
+
+  function buildInlineEffortStrip() {
+    const activeEffort = state.selected ? (state.reasoning || '') : (state.pendingReasoning ?? '')
+    const wrap = document.createElement('div')
+    wrap.className = 'agy-sup-inline-effort'
+    wrap.setAttribute('data-agy-supplier-effort-row', '')
+    wrap.title = t("部分模型不支持调节，会自动按默认处理")
+    const head = document.createElement('div')
+    head.className = 'agy-sup-inline-effort-head'
+    const ttl = document.createElement('span')
+    ttl.textContent = t("思考深度")
+    head.appendChild(ttl)
+    const cur = document.createElement('span')
+    cur.textContent = effortLabel(activeEffort)
+    head.appendChild(cur)
+    wrap.appendChild(head)
+    const seg = document.createElement('div')
+    seg.setAttribute('data-agy-supplier-effort-segment', '')
+    for (const option of EFFORTS) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.setAttribute('data-agy-supplier-effort', option.value)
+      if (activeEffort === option.value) button.setAttribute('data-active', 'true')
+      button.textContent = option.label
+      if (option.hint) button.title = option.hint
+      seg.appendChild(button)
+    }
+    wrap.appendChild(seg)
+    return wrap
+  }
+
+  function renderSubmenuPortal(anchorEl) {
+    document.querySelectorAll('[data-agy-supplier-portal]').forEach(el => el.remove())
+    const panel = document.querySelector('[data-testid="model-selector-panel"]')
+    if (!state.openSubmenu || !panel) {
+      state.openSubmenu = null
+      return
+    }
+    const portal = document.createElement('div')
+    portal.setAttribute('data-agy-supplier-portal', 'true')
+    portal.setAttribute('data-agy-ext-root', 'true')
+    portal.setAttribute('translate', 'no')
+    portal.setAttribute('role', 'menu')
+
+    if (state.openSubmenu.kind === 'provider') {
+      const provider = state.catalog.find(p => p.id === state.openSubmenu.id)
+      if (!provider || !provider.models?.length) {
+        state.openSubmenu = null
+        return
+      }
+      const head = document.createElement('div')
+      head.className = 'agy-sup-portal-head'
+      const hTitle = document.createElement('span')
+      hTitle.textContent = provider.name
+      const hCount = document.createElement('span')
+      hCount.textContent = t("{0} 个", provider.models.length)
+      head.append(hTitle, hCount)
+      portal.appendChild(head)
+
+      let hasSelectedInProvider = false
+      for (const model of provider.models) {
+        const isActive = state.selected?.ref === model.ref
+        if (isActive) hasSelectedInProvider = true
+        const button = document.createElement('button')
+        button.type = 'button'
+        button.setAttribute('role', 'menuitem')
+        button.setAttribute('data-agy-supplier-item', '')
+        button.setAttribute('data-ref', model.ref)
+        if (isActive) button.setAttribute('data-active', 'true')
+        const text = document.createElement('span')
+        text.className = 'model'
+        text.textContent = model.model
+        text.title = model.label
+        button.appendChild(text)
+        if (isActive) {
+          const badge = document.createElement('span')
+          badge.setAttribute('data-agy-supplier-effort-badge', '')
+          badge.textContent = effortLabel(state.reasoning)
+          button.appendChild(badge)
+        }
+        const tick = document.createElement('span')
+        tick.className = 'tick'
+        tick.setAttribute('aria-hidden', 'true')
+        tick.textContent = isActive ? '✓' : ''
+        button.appendChild(tick)
+        portal.appendChild(button)
+        if (isActive) {
+          portal.appendChild(buildInlineEffortStrip())
+        }
+      }
+      if (!hasSelectedInProvider) {
+        portal.appendChild(buildInlineEffortStrip())
+      }
+    } else if (state.openSubmenu.kind === 'executor') {
+      const head = document.createElement('div')
+      head.className = 'agy-sup-portal-head'
+      const hTitle = document.createElement('span')
+      hTitle.textContent = t("默认执行模型")
+      head.appendChild(hTitle)
+      portal.appendChild(head)
+
+      const curExec = String(state.mixConfig?.orchestratorExecutor || '')
+      const addExecItem = (ref, label) => {
+        const b = document.createElement('button')
+        b.type = 'button'
+        b.setAttribute('role', 'menuitem')
+        b.setAttribute('data-agy-supplier-exec-item', '')
+        b.setAttribute('data-ref', ref)
+        if (curExec === ref) b.setAttribute('data-active', 'true')
+        const s = document.createElement('span')
+        s.className = 'model'
+        s.textContent = label
+        const tick = document.createElement('span')
+        tick.className = 'tick'
+        tick.textContent = curExec === ref ? '✓' : ''
+        b.append(s, tick)
+        portal.appendChild(b)
+      }
+      addExecItem('', t("关闭（手动调用）"))
+      for (const p of state.catalog) {
+        if (!p.models?.length) continue
+        const grp = document.createElement('div')
+        grp.setAttribute('data-agy-supplier-group', '')
+        grp.textContent = p.name
+        portal.appendChild(grp)
+        for (const m of p.models) addExecItem(m.ref, m.model)
+      }
+    }
+
+    document.body.appendChild(portal)
+    const pRect = panel.getBoundingClientRect?.()
+    const aRect = anchorEl?.getBoundingClientRect?.()
+    if (pRect && (pRect.width > 0 || pRect.height > 0)) {
+      const vw = globalThis.innerWidth || 1200
+      const vh = globalThis.innerHeight || 800
+      const left = pRect.right + 230 <= vw ? pRect.right + 6 : Math.max(8, pRect.left - 226)
+      const anchorTop = aRect && aRect.height > 0 ? aRect.top : pRect.top
+      const top = Math.max(8, Math.min(vh - 280, anchorTop - 6))
+      portal.style.left = `${left}px`
+      portal.style.top = `${top}px`
+    }
+  }
+
   function refreshMenu(force = false) {
     const panel = document.querySelector('[data-testid="model-selector-panel"]')
-    if (!panel) return
+    if (!panel) {
+      if (state.openSubmenu) closeSubmenuPortal()
+      return
+    }
     const { container: scroll, selfScroll } = findMenuMount(panel)
     let section = panel.querySelector('[data-agy-supplier-menu]')
     const activeEffort = state.selected ? (state.reasoning || '') : (state.pendingReasoning ?? '')
-    const signature = JSON.stringify([state.catalog, state.selected?.ref || '', activeEffort, state.pendingReasoning, state.mixConfig])
+    const openKey = state.openSubmenu ? `${state.openSubmenu.kind}:${state.openSubmenu.id || ''}` : ''
+    const signature = JSON.stringify([state.catalog, state.selected?.ref || '', activeEffort, state.pendingReasoning, state.mixConfig, openKey])
     if (section && section.parentElement !== scroll) {
       scroll.appendChild(section)
     }
@@ -792,40 +1056,79 @@
     heading.append(title, count)
     section.appendChild(heading)
 
+    if (!state.catalog.length) {
+      const empty = document.createElement('div')
+      empty.setAttribute('data-agy-supplier-empty', '')
+      empty.textContent = t("暂无外接模型，请先在 Powertools → 高级功能中添加，或编辑 ~/.gemini/antigravity/plugin_data/agy-supplier-models/config.json。")
+      section.appendChild(empty)
+    } else {
+      for (const provider of state.catalog) {
+        if (!provider.models?.length) continue
+        const isProvSelected = state.selected?.providerId === provider.id
+        const isOpen = state.openSubmenu?.kind === 'provider' && state.openSubmenu.id === provider.id
+        const row = document.createElement('button')
+        row.type = 'button'
+        row.setAttribute('role', 'menuitem')
+        row.setAttribute('data-agy-supplier-provider', provider.id)
+        if (isOpen) row.setAttribute('data-open', 'true')
+        const left = document.createElement('span')
+        left.className = 'agy-sup-prov-left'
+        if (isProvSelected) {
+          const dot = document.createElement('span')
+          dot.className = 'agy-sup-prov-dot'
+          left.appendChild(dot)
+        }
+        const name = document.createElement('span')
+        name.className = 'agy-sup-prov-name'
+        name.textContent = provider.name
+        left.appendChild(name)
+
+        const right = document.createElement('span')
+        right.className = 'agy-sup-prov-right'
+        if (isProvSelected && state.selected?.model) {
+          const activePill = document.createElement('span')
+          activePill.className = 'agy-sup-prov-active'
+          activePill.textContent = state.selected.model
+          right.appendChild(activePill)
+        } else {
+          const num = document.createElement('span')
+          num.textContent = String(provider.models.length)
+          right.appendChild(num)
+        }
+        const arrow = document.createElement('span')
+        arrow.textContent = '▸'
+        right.appendChild(arrow)
+        row.append(left, right)
+        section.appendChild(row)
+      }
+    }
+
+    const execBtn = document.createElement('button')
+    execBtn.type = 'button'
+    execBtn.setAttribute('role', 'menuitem')
+    execBtn.setAttribute('data-agy-supplier-exec-trigger', 'true')
+    if (state.openSubmenu?.kind === 'executor') execBtn.setAttribute('data-open', 'true')
+    const execLeft = document.createElement('span')
+    execLeft.className = 'agy-sup-prov-left'
+    const execTitle = document.createElement('span')
+    execTitle.className = 'agy-sup-prov-name'
+    execTitle.textContent = t("外接执行")
+    execLeft.appendChild(execTitle)
+    const execRight = document.createElement('span')
+    execRight.className = 'agy-sup-prov-right'
+    const execCurRef = String(state.mixConfig?.orchestratorExecutor || '')
+    const execCurModel = execCurRef ? modelByRef(execCurRef) : null
+    const execVal = document.createElement('span')
+    execVal.className = execCurModel ? 'agy-sup-prov-active' : ''
+    execVal.textContent = execCurModel ? execCurModel.model : t("关闭（手动调用）")
+    const execArrow = document.createElement('span')
+    execArrow.textContent = '▸'
+    execRight.append(execVal, execArrow)
+    execBtn.append(execLeft, execRight)
+    section.appendChild(execBtn)
+
     const mixBox = document.createElement('div')
     mixBox.setAttribute('data-agy-supplier-mix-box', '')
-    const mixItems = [
-      { key: 'blindReviewMix', title: t("交叉复核"), note: t("复杂任务自动找其他模型一起把关") },
-      { key: 'swarmMix', title: t("蜂群协作"), note: t("开蜂群时自动让外接模型参与分工") },
-    ]
-    for (const item of mixItems) {
-      const checked = Boolean(state.mixConfig?.[item.key])
-      const row = document.createElement('div')
-      row.className = 'agy-sup-mix-row'
-      row.setAttribute('data-agy-supplier-mix-row', item.key)
-      const copy = document.createElement('div')
-      copy.className = 'agy-sup-mix-copy'
-      const t = document.createElement('div')
-      t.className = 'agy-sup-mix-title'
-      t.textContent = item.title
-      const n = document.createElement('div')
-      n.className = 'agy-sup-mix-note'
-      n.textContent = item.note
-      copy.append(t, n)
-      const btn = document.createElement('button')
-      btn.type = 'button'
-      btn.className = 'agy-sup-switch'
-      btn.setAttribute('role', 'switch')
-      btn.setAttribute('aria-checked', checked ? 'true' : 'false')
-      btn.setAttribute('aria-label', item.title)
-      btn.setAttribute('data-agy-supplier-mix-toggle', item.key)
-      const thumb = document.createElement('span')
-      thumb.className = 'agy-sup-switch-thumb'
-      thumb.setAttribute('aria-hidden', 'true')
-      btn.appendChild(thumb)
-      row.append(copy, btn)
-      mixBox.appendChild(row)
-    }
     const toolsRow = document.createElement('div')
     toolsRow.setAttribute('data-agy-supplier-tools-row', '')
     const toolsLabel = document.createElement('span')
@@ -845,82 +1148,39 @@
     toolsRow.append(toolsLabel, toolsSeg)
     mixBox.appendChild(toolsRow)
 
-    const effortRow = document.createElement('div')
-    effortRow.setAttribute('data-agy-supplier-effort-row', '')
-    effortRow.title = t("部分模型不支持调节，会自动按默认处理")
-    const effortHead = document.createElement('div')
-    effortHead.setAttribute('data-agy-supplier-effort-head', '')
-    const effortTitle = document.createElement('span')
-    effortTitle.textContent = t("思考深度")
-    effortHead.appendChild(effortTitle)
-    if (state.selected) {
-      const effortCurrent = document.createElement('em')
-      effortCurrent.textContent = t("当前：{0}", effortLabel(state.reasoning))
-      effortCurrent.style.fontStyle = 'normal'
-      effortHead.appendChild(effortCurrent)
-    } else if (state.pendingReasoning !== null && state.pendingReasoning !== '') {
-      const effortCurrent = document.createElement('em')
-      effortCurrent.textContent = t("预选：{0}", effortLabel(state.pendingReasoning))
-      effortCurrent.style.fontStyle = 'normal'
-      effortHead.appendChild(effortCurrent)
+    const mixItems = [
+      { key: 'blindReviewMix', title: t("交叉复核"), note: t("复杂任务自动找其他模型一起把关") },
+      { key: 'swarmMix', title: t("蜂群协作"), note: t("开蜂群时自动让外接模型参与分工") },
+    ]
+    for (const item of mixItems) {
+      const checked = Boolean(state.mixConfig?.[item.key])
+      const row = document.createElement('div')
+      row.className = 'agy-sup-mix-row'
+      row.setAttribute('data-agy-supplier-mix-row', item.key)
+      const copy = document.createElement('div')
+      copy.className = 'agy-sup-mix-copy'
+      const titleEl = document.createElement('div')
+      titleEl.className = 'agy-sup-mix-title'
+      titleEl.textContent = item.title
+      const noteEl = document.createElement('div')
+      noteEl.className = 'agy-sup-mix-note'
+      noteEl.textContent = item.note
+      copy.append(titleEl, noteEl)
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'agy-sup-switch'
+      btn.setAttribute('role', 'switch')
+      btn.setAttribute('aria-checked', checked ? 'true' : 'false')
+      btn.setAttribute('aria-label', item.title)
+      btn.setAttribute('data-agy-supplier-mix-toggle', item.key)
+      const thumb = document.createElement('span')
+      thumb.className = 'agy-sup-switch-thumb'
+      thumb.setAttribute('aria-hidden', 'true')
+      btn.appendChild(thumb)
+      row.append(copy, btn)
+      mixBox.appendChild(row)
     }
-    effortRow.appendChild(effortHead)
-    const segment = document.createElement('div')
-    segment.setAttribute('data-agy-supplier-effort-segment', '')
-    for (const option of EFFORTS) {
-      const button = document.createElement('button')
-      button.type = 'button'
-      button.setAttribute('data-agy-supplier-effort', option.value)
-      if (activeEffort === option.value) button.setAttribute('data-active', 'true')
-      button.textContent = option.label
-      if (option.hint) button.title = option.hint
-      segment.appendChild(button)
-    }
-    effortRow.appendChild(segment)
-    mixBox.appendChild(effortRow)
     section.appendChild(mixBox)
-
-    if (!state.catalog.length) {
-      const empty = document.createElement('div')
-      empty.setAttribute('data-agy-supplier-empty', '')
-      empty.textContent = t("暂无外接模型，请先在 Powertools → 高级功能中添加，或编辑 ~/.gemini/antigravity/plugin_data/agy-supplier-models/config.json。")
-      section.appendChild(empty)
-      return
-    }
-
-    for (const provider of state.catalog) {
-      if (!provider.models?.length) continue
-      const group = document.createElement('div')
-      group.setAttribute('data-agy-supplier-group', '')
-      group.textContent = provider.name
-      section.appendChild(group)
-      for (const model of provider.models) {
-        const isActive = state.selected?.ref === model.ref
-        const button = document.createElement('button')
-        button.type = 'button'
-        button.setAttribute('role', 'menuitem')
-        button.setAttribute('data-agy-supplier-item', '')
-        button.setAttribute('data-ref', model.ref)
-        if (isActive) button.setAttribute('data-active', 'true')
-        const text = document.createElement('span')
-        text.className = 'model'
-        text.textContent = model.model
-        text.title = model.label
-        button.appendChild(text)
-        if (isActive) {
-          const badge = document.createElement('span')
-          badge.setAttribute('data-agy-supplier-effort-badge', '')
-          badge.textContent = effortLabel(state.reasoning)
-          button.appendChild(badge)
-        }
-        const tick = document.createElement('span')
-        tick.className = 'tick'
-        tick.setAttribute('aria-hidden', 'true')
-        tick.textContent = isActive ? '✓' : ''
-        button.appendChild(tick)
-        section.appendChild(button)
-      }
-    }
   }
 
   function closeMenu() {
@@ -1194,16 +1454,37 @@
     if (!containers.length) return true
     for (const c of containers) {
       const clientH = c.clientHeight || 0
-      if (!clientH || !c.scrollHeight) continue
-      if (c.scrollHeight - c.scrollTop - clientH <= threshold) return true
+      const scrollH = c.scrollHeight || 0
+      if (!clientH || scrollH <= clientH + 4) continue
+      // Only check the primary scrollable container (viewport) so outer wrappers
+      // with minor overflow don't falsely trigger auto-scroll when user scrolled up.
+      return scrollH - c.scrollTop - clientH <= threshold
     }
-    return false
+    return true
   }
 
   function scrollConversationToBottom() {
     for (const c of getScrollContainers()) {
       c.scrollTop = c.scrollHeight
     }
+  }
+
+  function refreshNativeTurnCount(convId = conversationId()) {
+    if (!convId || convId === '/' || state.nativeCountInflight.has(convId)) return
+    const service = nativeService()
+    if (typeof service?.getCascadeTrajectory !== 'function') return
+    state.nativeCountInflight.add(convId)
+    void service.getCascadeTrajectory({ cascadeId: convId })
+      .then(res => {
+        const flags = dialogFromSteps(res?.trajectory?.steps).map(m => m.role === 'user')
+        const prev = state.nativeCountCache.get(convId)
+        if (flags.length > 0 && (!prev || prev.length !== flags.length)) {
+          state.nativeCountCache.set(convId, flags)
+          if (convId === conversationId()) syncTurns()
+        }
+      })
+      .catch(() => {})
+      .finally(() => { state.nativeCountInflight.delete(convId) })
   }
 
   function renderTurn(turn, { live = false, convId = conversationId() } = {}) {
@@ -1739,21 +2020,61 @@
     } else {
       view.querySelectorAll('[data-agy-supplier-thread]').forEach(el => { if (el !== thread && !el.children.length) el.remove() })
     }
-    let changed = false
+    const wasNearBottom = isNearBottom()
+    const domNativeTurns = [...thread.children].filter(
+      el => !el.hasAttribute('data-agy-supplier-turn') && Boolean(el.querySelector?.('[data-testid="user-input-step"]')),
+    )
+    const cachedFlags = state.nativeCountCache.get(current)
+    const sliceFlags = collectNativeDialog().map(m => m.role === 'user')
+    if (domNativeTurns.length > 0 && (!cachedFlags || state.lastDomNativeCount.get(current) !== domNativeTurns.length)) {
+      state.lastDomNativeCount.set(current, domNativeTurns.length)
+      refreshNativeTurnCount(current)
+    }
+    const flags = (Array.isArray(cachedFlags) && cachedFlags.length >= sliceFlags.length) ? cachedFlags : sliceFlags
+    const totalUserTurns = Math.max(flags.filter(Boolean).length, domNativeTurns.length)
+    const offset = Math.max(0, totalUserTurns - domNativeTurns.length)
+
+    const anchorFor = turn => {
+      if (typeof turn.nativeCountAtSend !== 'number' || !domNativeTurns.length) return null
+      const userIdx = flags.length
+        ? flags.slice(0, Math.max(0, turn.nativeCountAtSend)).filter(Boolean).length
+        : turn.nativeCountAtSend
+      const domIdx = userIdx - offset
+      if (domIdx <= 0) return domNativeTurns[0]
+      if (domIdx < domNativeTurns.length) return domNativeTurns[domIdx]
+      return null
+    }
+
+    const groups = new Map()
     for (const stored of history) {
       const liveEntry = state.liveTurns.get(stored.id)
       const turn = liveEntry && liveEntry.convId === current ? liveEntry.turn : stored
-      let node = document.querySelector(`[data-agy-supplier-turn="${safeEscape(turn.id)}"][data-agy-supplier-conversation="${safeEscape(current)}"]`)
-      if (!node) {
-        node = renderTurn(turn, { convId: current })
-        thread.appendChild(node)
-        changed = true
-      } else if (node.parentElement !== thread) {
-        thread.appendChild(node)
-        changed = true
+      const beforeNode = anchorFor(turn)
+      if (!groups.has(beforeNode)) groups.set(beforeNode, [])
+      groups.get(beforeNode).push(turn)
+    }
+
+    let changed = false
+    for (const [beforeNode, turnsInGroup] of groups.entries()) {
+      let expectedNext = beforeNode
+      for (let i = turnsInGroup.length - 1; i >= 0; i--) {
+        const turn = turnsInGroup[i]
+        let node = document.querySelector(`[data-agy-supplier-turn="${safeEscape(turn.id)}"][data-agy-supplier-conversation="${safeEscape(current)}"]`)
+        if (!node) {
+          node = renderTurn(turn, { convId: current })
+        }
+        const siblings = thread.children
+        const curIdx = Array.prototype.indexOf.call(siblings, node)
+        const expIdx = expectedNext ? Array.prototype.indexOf.call(siblings, expectedNext) : siblings.length
+        const inRightPlace = node.parentElement === thread && curIdx !== -1 && expIdx !== -1 && curIdx + 1 === expIdx
+        if (!inRightPlace) {
+          thread.insertBefore(node, expectedNext || null)
+          changed = true
+        }
+        expectedNext = node
       }
     }
-    if (changed) scrollConversationToBottom()
+    if (changed && wasNearBottom) scrollConversationToBottom()
     applyTrigger()
   }
 
@@ -2210,6 +2531,7 @@
     version: VERSION,
     locale,
     localeSetting: setting,
+    runtimeHash,
     setCatalog(catalog) {
       state.catalog = Array.isArray(catalog) ? catalog : []
       state.lastConversationId = conversationId()
@@ -2520,15 +2842,24 @@
     ping() { ensureBindings(); return true },
     dispose() {
       clearInterval(state.timer)
+      if (state.observerTimer) { clearTimeout(state.observerTimer); state.observerTimer = null }
       if (state.landingTimer) { clearTimeout(state.landingTimer); state.landingTimer = null }
+      state.historyIdsCache.clear()
+      state.nativeCountCache.clear()
+      state.nativeCountInflight.clear()
+      state.lastDomNativeCount.clear()
       for (const t of state.historySyncTimers.values()) clearTimeout(t)
       state.historySyncTimers.clear()
       for (const id of [...state.stopTimers.keys()]) clearRequestTimers(id)
       for (const observer of state.observers) observer.disconnect()
       document.removeEventListener('keydown', onKeyDown, true)
       document.removeEventListener('input', onInput, true)
+      document.removeEventListener?.('mouseover', onMouseOver, true)
       window.removeEventListener('click', onClick, true)
       window.removeEventListener?.('popstate', onPopState)
+      closeSubmenuPortal()
+      state.effortPopoverOpen = false
+      renderEffortPortal(null)
       document.querySelectorAll('[data-agy-supplier-active]').forEach(el => {
         el.removeAttribute('data-agy-supplier-active')
         el.querySelectorAll('.agy-supplier-selected-label').forEach(lbl => lbl.remove())
@@ -2555,14 +2886,17 @@
       document.querySelectorAll('[data-agy-supplier-has-floating]').forEach(el => {
         el.removeAttribute('data-agy-supplier-has-floating')
       })
-      document.querySelectorAll('[data-agy-supplier-menu],[data-agy-supplier-thread],[data-agy-supplier-turn],[data-agy-supplier-status],[data-agy-supplier-composer-stop],[data-agy-supplier-send],#agy-supplier-style').forEach(el => el.remove())
+      document.querySelectorAll('[data-agy-supplier-effort-host]').forEach(el => {
+        el.removeAttribute('data-agy-supplier-effort-host')
+      })
+      document.querySelectorAll('[data-agy-supplier-menu],[data-agy-supplier-portal],[data-agy-supplier-effort-portal],[data-agy-supplier-trigger-effort],[data-agy-supplier-thread],[data-agy-supplier-turn],[data-agy-supplier-status],[data-agy-supplier-composer-stop],[data-agy-supplier-send],#agy-supplier-style').forEach(el => el.remove())
       delete globalThis.__agySupplier
       delete globalThis.__agySupplierHost
     },
   }
 
   function isNativeModelPanelSelection(target) {
-    if (!target || target.closest?.('[data-agy-supplier-menu]')) return false
+    if (!target || target.closest?.('[data-agy-supplier-menu], [data-agy-supplier-portal], [data-agy-supplier-effort-portal], [data-agy-supplier-trigger-effort]')) return false
     if (target.closest?.('[data-testid="model-selector-effort-option"]')) return true
     const panel = target.closest?.('[data-testid="model-selector-panel"]')
     const radio = target.closest?.('[role="menuitemradio"]')
@@ -2620,6 +2954,16 @@
     }
     if (
       event.key === 'Escape'
+      && (state.effortPopoverOpen || state.openSubmenu)
+    ) {
+      state.effortPopoverOpen = false
+      renderEffortPortal(null)
+      closeSubmenuPortal()
+      refreshMenu(true)
+      return
+    }
+    if (
+      event.key === 'Escape'
       && !event.defaultPrevented
       && !event.isComposing
       && event.keyCode !== 229
@@ -2647,7 +2991,93 @@
     void submitCustom(composer)
   }
 
+  function onMouseOver(event) {
+    const target = event.target
+    if (!target) return
+    const provBtn = target.closest?.('[data-agy-supplier-provider]')
+    if (provBtn) {
+      if (state.submenuCloseTimer) { clearTimeout(state.submenuCloseTimer); state.submenuCloseTimer = null }
+      const id = provBtn.getAttribute('data-agy-supplier-provider')
+      if (state.openSubmenu?.kind !== 'provider' || state.openSubmenu.id !== id) {
+        state.openSubmenu = { kind: 'provider', id }
+        refreshMenu(true)
+        renderSubmenuPortal(provBtn)
+      }
+      return
+    }
+    const execBtn = target.closest?.('[data-agy-supplier-exec-trigger]')
+    if (execBtn) {
+      if (state.submenuCloseTimer) { clearTimeout(state.submenuCloseTimer); state.submenuCloseTimer = null }
+      if (state.openSubmenu?.kind !== 'executor') {
+        state.openSubmenu = { kind: 'executor' }
+        refreshMenu(true)
+        renderSubmenuPortal(execBtn)
+      }
+      return
+    }
+    if (target.closest?.('[data-agy-supplier-portal]')) {
+      if (state.submenuCloseTimer) { clearTimeout(state.submenuCloseTimer); state.submenuCloseTimer = null }
+      return
+    }
+    const panel = target.closest?.('[data-testid="model-selector-panel"]')
+    if (panel && state.openSubmenu && !target.closest?.('[data-agy-supplier-menu]')) {
+      if (!state.submenuCloseTimer) {
+        state.submenuCloseTimer = setTimeout(() => {
+          state.submenuCloseTimer = null
+          closeSubmenuPortal()
+          refreshMenu(true)
+        }, 160)
+        state.submenuCloseTimer.unref?.()
+      }
+    }
+  }
+
   function onClick(event) {
+    const triggerEffortBtn = event.target.closest?.('[data-agy-supplier-trigger-effort]')
+    if (triggerEffortBtn) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      state.effortPopoverOpen = !state.effortPopoverOpen
+      applyTrigger()
+      renderEffortPortal(triggerEffortBtn)
+      return
+    }
+    if (state.effortPopoverOpen && !event.target.closest?.('[data-agy-supplier-effort-portal]')) {
+      state.effortPopoverOpen = false
+      applyTrigger()
+      renderEffortPortal(null)
+    }
+    const provBtn = event.target.closest?.('[data-agy-supplier-provider]')
+    if (provBtn) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      if (state.submenuCloseTimer) { clearTimeout(state.submenuCloseTimer); state.submenuCloseTimer = null }
+      const id = provBtn.getAttribute('data-agy-supplier-provider')
+      state.openSubmenu = { kind: 'provider', id }
+      refreshMenu(true)
+      renderSubmenuPortal(provBtn)
+      return
+    }
+    const execTrigger = event.target.closest?.('[data-agy-supplier-exec-trigger]')
+    if (execTrigger) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      if (state.submenuCloseTimer) { clearTimeout(state.submenuCloseTimer); state.submenuCloseTimer = null }
+      state.openSubmenu = { kind: 'executor' }
+      refreshMenu(true)
+      renderSubmenuPortal(execTrigger)
+      return
+    }
+    const execItem = event.target.closest?.('[data-agy-supplier-exec-item]')
+    if (execItem) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      setOrchestratorExecutor(execItem.getAttribute('data-ref') || '')
+      return
+    }
     const closeStatus = event.target.closest?.('[data-agy-supplier-close-status]')
     if (closeStatus) {
       event.preventDefault()
@@ -2764,7 +3194,16 @@
     if (effort) {
       event.preventDefault()
       event.stopImmediatePropagation()
+      const fromTriggerPortal = Boolean(effort.closest?.('[data-agy-supplier-effort-portal]'))
       setReasoning(effort.getAttribute('data-agy-supplier-effort') || '')
+      if (fromTriggerPortal) {
+        state.effortPopoverOpen = false
+        applyTrigger()
+        renderEffortPortal(null)
+      } else if (state.openSubmenu?.kind === 'provider') {
+        const anchor = document.querySelector(`[data-agy-supplier-provider="${safeEscape(state.openSubmenu.id)}"]`)
+        renderSubmenuPortal(anchor)
+      }
       return
     }
     const custom = event.target.closest?.('[data-agy-supplier-item]')
@@ -2772,7 +3211,11 @@
       event.preventDefault()
       event.stopImmediatePropagation()
       selectFromMenu(custom.getAttribute('data-ref'))
+      closeSubmenuPortal()
       return
+    }
+    if (state.openSubmenu && !event.target.closest?.('[data-agy-supplier-portal], [data-agy-supplier-menu]')) {
+      closeSubmenuPortal()
     }
     if (isNativeModelPanelSelection(event.target)) {
       clearSupplierSelection()
@@ -2817,6 +3260,7 @@
 
   document.addEventListener('keydown', onKeyDown, true)
   document.addEventListener('input', onInput, true)
+  document.addEventListener?.('mouseover', onMouseOver, true)
   window.addEventListener('click', onClick, true)
   window.addEventListener?.('popstate', onPopState)
   let menuScheduled = false
@@ -2832,17 +3276,21 @@
     composerScheduled = true
     setTimeout(() => { composerScheduled = false; syncComposerGenerating() }, 30)
   }
-  state.observers.push(new MutationObserver(() => {
-    syncConversationChange()
+  const flushObserverWork = () => {
+    state.observerTimer = null
     if (activePendingForConversation() || state.selected) scheduleComposerSync()
     const view = document.querySelector('[data-testid="conversation-view"]')
     if (view) {
       const current = conversationId()
-      const hist = readHistory(historyKeyFor(current))
-      if (hist.length) {
+      const histIds = readHistoryIds(historyKeyFor(current))
+      if (histIds.length) {
         const thread = findThread()
-        const needsSync = !thread || hist.some(t => {
-          const el = document.querySelector(`[data-agy-supplier-turn="${safeEscape(t.id)}"][data-agy-supplier-conversation="${safeEscape(current)}"]`)
+        const domNativeCount = thread
+          ? [...thread.children].filter(el => !el.hasAttribute('data-agy-supplier-turn') && Boolean(el.querySelector?.('[data-testid="user-input-step"]'))).length
+          : 0
+        const nativeCountChanged = thread && state.lastDomNativeCount.get(current) !== domNativeCount
+        const needsSync = !thread || nativeCountChanged || histIds.some(id => {
+          const el = document.querySelector(`[data-agy-supplier-turn="${safeEscape(id)}"][data-agy-supplier-conversation="${safeEscape(current)}"]`)
           return !el || el.parentElement !== thread
         })
         if (needsSync) scheduleTurnsSync()
@@ -2855,6 +3303,12 @@
       menuScheduled = true
       setTimeout(() => { menuScheduled = false; refreshMenu(true); syncNativeModelMarks() }, 30)
     }
+  }
+  state.observers.push(new MutationObserver(() => {
+    syncConversationChange()
+    if (state.observerTimer) return
+    state.observerTimer = setTimeout(flushObserverWork, 25)
+    state.observerTimer.unref?.()
   }))
   state.observers[0].observe(document.documentElement, { childList: true, subtree: true })
   state.timer = setInterval(tick, 1200)

@@ -28,9 +28,15 @@ description: 通过 supplier_models MCP 工具让 Gemini 原生模型（主代�
 | `supplier_list_models` | 列出可用供应商、`ref`、健康状态与混合开关 | 查看当前模型目录、冷却与开关 |
 | `supplier_ask` | 单轮直答（无工具） | 让第三方模型给建议、翻译、总结或审查片段 |
 | `supplier_parallel` | 多模型并发同题作答 | 方案对比、多模型交叉 Code Review、盲评表决（支持 `quorum` 早停） |
-| `supplier_agent_run` | **带联网+文件/命令工具循环的子 Agent** | 联网检索/抓网页 + 读写工作区代码/跑命令验证（默认 20 轮 / 300 秒） |
+| `supplier_agent_run` | **带联网+文件/命令工具循环的子 Agent** | 联网检索/抓网页 + 读写工作区代码/跑命令验证（默认 30 轮 / 300 秒） |
+| `supplier_agent_start` | **异步并发启动**第三方子 Agent 工人 | 立即返回 `sessionId`，支持 `role` 与 `isolateWorktree: true` 隔离工作树 |
+| `supplier_agent_wait` | 批量等待多个异步子 Agent 完成 | 配合 `supplier_agent_start` 并行编排（支持 `waitAll` 全部/任一返回） |
+| `supplier_agent_merge` | 预检/合入/丢弃隔离 worktree 改动 | 支持 `dryRun: true` 冲突预检、`cleanup: true` 合入清理与 `discard: true` 丢弃 |
+| `supplier_agent_cancel` | 中止正在运行的异步子 Agent | 及时止损跑偏或超时工人，可选清理其隔离 worktree |
 | `supplier_agent_continue` | 续接已有子 Agent 会话 | 基于 `sessionId` 追问或要求子 Agent 修复问题 |
 | `supplier_agent_status` | 查询会话轨迹、Diff 或列出会话 | 查看工具调用记录、`fileDiffs` 与状态 |
+
+> 若需采用「原生主力总指挥 + 第三方并发工人池 + git worktree 隔离」的混合 Orchestrator 编排工作流，可一并参阅 `supplier-orchestrator` 技能。
 
 ## 写边界与安全规范
 

@@ -2,16 +2,16 @@ import { createHash } from 'node:crypto'
 import { readdirSync, readFileSync, realpathSync, watch } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { listAgentSessions } from './agent.mjs'
+import { getAgentSession, listAgentSessions, mergeSupplierAgentWorktree } from './agent.mjs'
 import { loadHealthStore, resetHealth } from './health.mjs'
 import { createSupplierInjector } from './injector.mjs'
-import { saveMixConfig } from './mix_settings.mjs'
+import { loadMixConfig, saveMixConfig, syncExecutorRuleFile } from './mix_settings.mjs'
 import { loadCatalog, probeModel, publicCatalog } from './provider.mjs'
 import { localeExpression, readPreferredLocale } from './i18n.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
-const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|history_store\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
+const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|history_store\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|worktree\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
 
 export function snapshotCoreFiles(dir = here) {
   const out = {}
@@ -115,6 +115,8 @@ code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-bre
 .badge.ok{color:var(--ag-ok-fg)}.badge.warn{color:var(--ag-warn-fg)}.badge.bad{color:var(--ag-bad-fg)}
 .note-line{min-height:16px}
 .note-line:empty{display:none}
+.session-card{display:flex;flex-direction:column;gap:4px;padding:4px 0}
+.session-detail{margin:2px 0 4px;padding:6px 8px;border-radius:6px;background:var(--ag-surface);border:1px solid var(--ag-border);font:11px/16px ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:180px;overflow:auto}
 :is(button):focus-visible{outline:2px solid color-mix(in srgb,var(--ag-fg) 45%,transparent);outline-offset:1px}
 @media (prefers-reduced-motion: reduce){
   .btn,.seg-btn,.switch,.pill,.pill::after{transition:none!important}
@@ -123,19 +125,22 @@ code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-bre
 <header class="topbar"><div class="brand"><span id="connDot" class="dot"></span><h1 id="panelTitle">供应商模型控制台</h1><span id="connBadge" class="conn">…</span></div><span id="ver" class="muted"></span></header>
 <section class="sec"><div id="statusMain" class="kv-list muted">读取状态中…</div></section>
 <section class="sec"><div id="mixBox"></div></section>
+<section class="sec"><div class="head"><h2 id="orchTitle">外接执行与权限</h2><span id="hostPermBadge" class="conn">…</span></div><div id="orchBox"></div></section>
 <section class="sec"><div class="head"><h2 id="healthTitle">模型状态</h2><div class="btns"><button id="probeAll" type="button" class="btn">全部测速</button><button id="resetHealth" type="button" class="btn">重置状态</button></div></div><div id="probeNote" class="muted note-line"></div><div id="healthList"></div></section>
 <section class="sec"><div class="head"><h2 id="sessionTitle">协作记录</h2></div><div id="sessionList" class="muted">暂无记录</div></section>
 </main><script>
 const { locale, t, diagnostic } = ${localeExpression(preferredLocale)}
 document.documentElement.lang = locale
 document.title = t('供应商模型控制台')
-for (const [selector, label] of Object.entries({"#panelTitle": "供应商模型控制台", "#statusMain": "读取状态中…", "#healthTitle": "模型状态", "#probeAll": "全部测速", "#resetHealth": "重置状态", "#sessionTitle": "协作记录", "#sessionList": "暂无记录"})) {
+for (const [selector, label] of Object.entries({"#panelTitle": "供应商模型控制台", "#statusMain": "读取状态中…", "#orchTitle": "外接执行与权限", "#healthTitle": "模型状态", "#probeAll": "全部测速", "#resetHealth": "重置状态", "#sessionTitle": "协作记录", "#sessionList": "暂无记录"})) {
   document.querySelector(selector).textContent = t(label)
 }
 const statusLabel = value => value == null ? '' : t(value)
 const token = new URLSearchParams(location.search).get('token') || ''
 let probing = false
 let lastSig = ''
+const expandedSessions = new Set()
+const sessionDetails = new Map()
 function syncTheme() {
   try {
     const bg = getComputedStyle(document.body).backgroundColor
@@ -309,14 +314,116 @@ function renderHealth(d) {
   }
   box.replaceChildren(...(nodes.length ? nodes : [el('div', 'muted', t("暂无外接模型"))]))
 }
+function renderOrchestrator(d) {
+  const box = document.getElementById('orchBox')
+  const badge = document.getElementById('hostPermBadge')
+  if (!box || !badge) return
+  const ep = d.effectivePermissions || {}
+  const host = d.hostPermissions || ep.host || {}
+  const extAllowed = Boolean(ep.allowExternalPaths)
+  badge.className = 'conn ' + (extAllowed ? 'ok' : '')
+  badge.textContent = host.isTurbo
+    ? (extAllowed ? t("主会话 Turbo 全盘") : t("仅工作区"))
+    : (extAllowed ? t("允许全盘读写") : t("仅工作区"))
+
+  const mix = d.mixConfig || {}
+  const execRef = String(mix.orchestratorExecutor || '')
+  let execLabel = t("自动选择（左下角切换）")
+  if (execRef) {
+    for (const p of (d.catalog || [])) {
+      for (const m of (p.models || [])) {
+        if ((p.id + '::' + m) === execRef) execLabel = p.name + ' / ' + m
+      }
+    }
+    if (execLabel === t("自动选择（左下角切换）")) execLabel = execRef
+  }
+
+  box.replaceChildren(
+    makeRow(t("默认执行模型"), execLabel, execRef ? 'ok' : '', execRef),
+    makeSwitch('followHostPermissions', t("跟随主会话权限 (Turbo 全盘)"), t("主会话开启 Turbo 时自动允许第三方模型全盘读写，保留密钥保护"), mix.followHostPermissions !== false),
+    makeSwitch('orchestratorWorktree', t("并发写任务隔离 Worktree"), t("多工人并行改代码时自动创建独立 git worktree 避免冲突"), mix.orchestratorWorktree !== false),
+  )
+}
 function renderSessions(d) {
   const box = document.getElementById('sessionList')
   const list = d.sessions || []
   if (!list.length) { box.replaceChildren(el('div', 'muted', t("暂无记录"))); return }
-  const nodes = list.slice(0, 6).map(s => {
-    const dotCls = s.status === 'completed' ? 'ok' : (s.status === 'error' ? 'bad' : 'warn')
-    const desc = statusLabel(s.status) + ' · ' + (s.toolCalls || 0) + t("步 · 改") + ((s.filesModified || []).length) + t("文件")
-    return makeRow(s.ref || s.sessionId, desc, dotCls)
+  const nodes = list.slice(0, 8).map(s => {
+    const card = el('div', 'session-card')
+    const dotCls = s.status === 'completed' ? 'ok' : ((s.status === 'error' || s.status === 'cancelled') ? 'bad' : 'warn')
+    let desc = s.status === 'running'
+      ? statusLabel('running') + ' · ' + t("第 {0}/{1} 轮", s.currentTurn || 1, s.maxTurns || 30) + (s.lastTool ? ' · ' + s.lastTool : '')
+      : statusLabel(s.status) + ' · ' + (s.toolCalls || 0) + t("步 · 改") + ((s.filesModified || []).length) + t("文件")
+    if (s.isolated) {
+      const wtLabel = (s.worktreeStatus === 'merged_cleaned' || s.worktreeStatus === 'merged')
+        ? t("已合入")
+        : (s.worktreeStatus === 'discarded' ? t("已丢弃") : t("隔离工作树"))
+      desc += ' · ' + wtLabel
+    }
+    const label = (s.role ? s.role + ' · ' : '') + (s.ref || s.sessionId)
+    const row = makeRow(label, desc, dotCls, s.sessionId)
+    const actions = el('div', 'btns')
+    const detailBtn = el('button', 'btn', expandedSessions.has(s.sessionId) ? t("收起") : t("详情"))
+    detailBtn.type = 'button'
+    detailBtn.addEventListener('click', async () => {
+      if (expandedSessions.has(s.sessionId)) {
+        expandedSessions.delete(s.sessionId)
+        renderSessions(d)
+        return
+      }
+      detailBtn.disabled = true
+      try {
+        const res = await postApi('/api/session/detail', { sessionId: s.sessionId })
+        if (res?.session) sessionDetails.set(s.sessionId, res.session)
+        expandedSessions.add(s.sessionId)
+        renderSessions(d)
+      } catch (e) {
+        document.getElementById('probeNote').textContent = t("更新失败：") + e.message
+      } finally {
+        detailBtn.disabled = false
+      }
+    })
+    actions.appendChild(detailBtn)
+    if (s.isolated && s.status !== 'running' && !['merged_cleaned', 'discarded'].includes(s.worktreeStatus)) {
+      if (s.status === 'completed') {
+        const mergeBtn = el('button', 'btn', t("合入"))
+        mergeBtn.type = 'button'
+        mergeBtn.addEventListener('click', async () => {
+          mergeBtn.disabled = true
+          try {
+            const res = await postApi('/api/session/merge-worktree', { sessionId: s.sessionId })
+            document.getElementById('probeNote').textContent = res.ok ? t("已合入主工作区并清理 worktree") : (res.error || t("合入冲突"))
+            await tick(true)
+          } catch (e) {
+            document.getElementById('probeNote').textContent = t("更新失败：") + e.message
+          } finally {
+            mergeBtn.disabled = false
+          }
+        })
+        actions.appendChild(mergeBtn)
+      }
+      const btn = el('button', 'btn', t("丢弃工作树"))
+      btn.type = 'button'
+      btn.addEventListener('click', async () => {
+        btn.disabled = true
+        try { await postApi('/api/session/discard-worktree', { sessionId: s.sessionId }); await tick(true) }
+        catch (e) { document.getElementById('probeNote').textContent = t("更新失败：") + e.message }
+        finally { btn.disabled = false }
+      })
+      actions.appendChild(btn)
+    }
+    row.appendChild(actions)
+    card.appendChild(row)
+    if (expandedSessions.has(s.sessionId)) {
+      const det = sessionDetails.get(s.sessionId)
+      const lines = []
+      if (det?.lastError) lines.push('Error: ' + det.lastError)
+      if (det?.filesModified?.length) lines.push('Files: ' + det.filesModified.join(', '))
+      if (det?.lastAnswer) lines.push(det.lastAnswer.slice(0, 1200))
+      if (!lines.length) lines.push(t("暂无输出内容"))
+      card.appendChild(el('pre', 'session-detail', lines.join('\\n\\n')))
+    }
+    return card
   })
   box.replaceChildren(...nodes)
 }
@@ -325,7 +432,7 @@ async function tick(force = false) {
   try {
     const d = await (await fetch('/api/status', { cache: 'no-store' })).json()
     const nowMin = Math.floor(Date.now() / 60000)
-    const sig = JSON.stringify([d.version, d.cdpState, d.installedPages, d.activeWorkspace, d.models, d.lastRequest, d.lastError, d.mixConfig, d.catalog, d.health, d.sessions, nowMin])
+    const sig = JSON.stringify([d.version, d.cdpState, d.installedPages, d.activeWorkspace, d.models, d.lastRequest, d.lastError, d.mixConfig, d.effectivePermissions, d.catalog, d.health, d.sessions, nowMin])
     if (!force && sig === lastSig) return
     lastSig = sig
 
@@ -369,6 +476,7 @@ async function tick(force = false) {
       }
       document.getElementById('mixBox').replaceChildren(...mixNodes)
     }
+    renderOrchestrator(d)
     renderHealth(d)
     renderSessions(d)
   } catch (e) {
@@ -431,6 +539,7 @@ async function probeAllCatalog(providers) {
 if (isMain) {
   const preferredLocale = readPreferredLocale()
   const injector = createSupplierInjector({ preferredLocale })
+  syncExecutorRuleFile(loadMixConfig())
   console.log('[agy-supplier] sidecar started')
 
   const status = () => {
@@ -465,6 +574,11 @@ if (isMain) {
           ...(data?.chatToolsMode ? { chatToolsMode: String(data.chatToolsMode) } : {}),
           ...(data?.maxChatToolTurns !== undefined ? { maxChatToolTurns: data.maxChatToolTurns } : {}),
           ...(typeof data?.defaultWorkspace === 'string' ? { defaultWorkspace: data.defaultWorkspace } : {}),
+          ...(typeof data?.followHostPermissions === 'boolean' ? { followHostPermissions: data.followHostPermissions } : {}),
+          ...(typeof data?.allowExternalPaths === 'boolean' ? { allowExternalPaths: data.allowExternalPaths } : {}),
+          ...(typeof data?.orchestratorWorktree === 'boolean' ? { orchestratorWorktree: data.orchestratorWorktree } : {}),
+          ...(typeof data?.orchestratorPlanner === 'string' ? { orchestratorPlanner: data.orchestratorPlanner } : {}),
+          ...(typeof data?.orchestratorExecutor === 'string' ? { orchestratorExecutor: data.orchestratorExecutor } : {}),
           ...(Array.isArray(data?.blindReviewPreferred) ? { blindReviewPreferred: data.blindReviewPreferred } : {}),
           ...(Array.isArray(data?.swarmPreferred) ? { swarmPreferred: data.swarmPreferred } : {}),
           ...(Array.isArray(data?.excludeFromAutoMix) ? { excludeFromAutoMix: data.excludeFromAutoMix } : {}),
@@ -484,6 +598,19 @@ if (isMain) {
       app.api('/api/health/reset', data => {
         const health = resetHealth(String(data?.ref || ''))
         return { ok: true, health }
+      }, 'POST')
+      app.api('/api/session/detail', data => {
+        const session = getAgentSession(String(data?.sessionId || ''))
+        return { ok: Boolean(session), session }
+      }, 'POST')
+      app.api('/api/session/merge-worktree', async data => {
+        return mergeSupplierAgentWorktree(String(data?.sessionId || ''), {
+          dryRun: Boolean(data?.dryRun),
+          cleanup: data?.cleanup !== false,
+        })
+      }, 'POST')
+      app.api('/api/session/discard-worktree', async data => {
+        return mergeSupplierAgentWorktree(String(data?.sessionId || ''), { discard: true })
       }, 'POST')
       app.run()
     } catch (error) {

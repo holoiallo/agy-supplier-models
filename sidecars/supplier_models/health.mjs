@@ -20,17 +20,39 @@ export function loadHealthStore(storePath = defaultHealthStore()) {
   }
 }
 
-export function saveHealthStore(data, storePath = defaultHealthStore()) {
-  const entries = Object.entries(data && typeof data === 'object' ? data : {})
+export function saveHealthStore(data, storePath = defaultHealthStore(), { replace = false } = {}) {
+  const incoming = data && typeof data === 'object' && !Array.isArray(data) ? data : {}
+  const merged = replace ? { ...incoming } : { ...loadHealthStore(storePath) }
+  if (!replace) {
+    for (const [ref, entry] of Object.entries(incoming)) {
+      if (!entry || typeof entry !== 'object') continue
+      const existing = merged[ref]
+      if (!existing || (Number(entry.updatedAt) || 0) >= (Number(existing.updatedAt) || 0)) {
+        merged[ref] = entry
+      }
+    }
+  }
+  const entries = Object.entries(merged)
     .sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
     .slice(0, MAX_HEALTH_ENTRIES)
   const pruned = Object.fromEntries(entries)
   mkdirSync(dirname(storePath), { recursive: true })
   const tmp = `${storePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`
   const payload = JSON.stringify(pruned, null, 2)
+  let renamed = false
   try {
     writeFileSync(tmp, payload, 'utf8')
-    renameSync(tmp, storePath)
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        renameSync(tmp, storePath)
+        renamed = true
+        break
+      } catch {}
+    }
+    if (!renamed) {
+      try { unlinkSync(tmp) } catch {}
+      writeFileSync(storePath, payload, 'utf8')
+    }
   } catch {
     try { unlinkSync(tmp) } catch {}
     writeFileSync(storePath, payload, 'utf8')
@@ -118,11 +140,11 @@ export function isCoolingDown(ref, storePath = defaultHealthStore(), now = Date.
 
 export function resetHealth(ref = '', storePath = defaultHealthStore()) {
   if (!ref) {
-    return saveHealthStore({}, storePath)
+    return saveHealthStore({}, storePath, { replace: true })
   }
   const store = loadHealthStore(storePath)
   delete store[ref]
-  return saveHealthStore(store, storePath)
+  return saveHealthStore(store, storePath, { replace: true })
 }
 
 export function normalizeFamily(modelName) {

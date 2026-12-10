@@ -154,5 +154,48 @@ describe('web_tools.mjs SSRF guard, Bing/Wiki search, and HTML readable fetch', 
     })
     assert.equal(fetched.ok, true)
     assert.equal(fetched.text, 'Doc body')
+
+    // Blocks 302 redirect to localhost BEFORE issuing a second fetch
+    let redirectCalls = 0
+    await assert.rejects(webFetch({
+      url: 'https://public.example.com/start',
+      fetchFn: async () => {
+        redirectCalls++
+        return {
+          ok: false,
+          status: 302,
+          headers: { get: k => (k.toLowerCase() === 'location' ? 'http://127.0.0.1:8080/admin' : null) },
+          text: async () => '',
+        }
+      },
+    }), /安全策略拦截/)
+    assert.equal(redirectCalls, 1)
+
+    // Caps streaming response bodies at 2MB
+    const bigChunk = new Uint8Array(1024 * 1024 + 512).fill(65)
+    let reads = 0
+    let canceled = false
+    const capped = await webFetch({
+      url: 'https://example.com/big.txt',
+      maxChars: 40_000,
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        url: 'https://example.com/big.txt',
+        headers: { get: () => 'text/plain' },
+        body: {
+          getReader: () => ({
+            async read() {
+              if (reads++ < 3) return { done: false, value: bigChunk }
+              return { done: true }
+            },
+            async cancel() { canceled = true },
+            releaseLock() {},
+          }),
+        },
+      }),
+    })
+    assert.equal(canceled, true)
+    assert.equal(capped.truncated, true)
   })
 })

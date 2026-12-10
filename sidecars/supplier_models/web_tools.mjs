@@ -1,6 +1,10 @@
+import { lookup } from 'node:dns/promises'
 import http from 'node:http'
 import https from 'node:https'
+import { isIP } from 'node:net'
 import tls from 'node:tls'
+
+const MAX_WEB_FETCH_BYTES = 2 * 1024 * 1024
 
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
@@ -160,14 +164,32 @@ function requestViaHttpProxy(targetUrl, options = {}, proxyUrl, redirectLeft = 3
   })
 }
 
-export async function proxyAwareFetch(url, options = {}) {
-  const proxyUrl = getProxyUrl()
-  if (proxyUrl && process.env.NODE_USE_ENV_PROXY !== '1') {
-    const parsed = new URL(url)
-    if (!isBlockedWebHost(parsed.hostname)) {
-      return requestViaHttpProxy(url, options, proxyUrl)
+async function assertPublicDns(hostname) {
+  const host = String(hostname || '').replace(/^\[|\]$/g, '').trim()
+  if (!host || isIP(host)) return
+  let records
+  try {
+    records = await lookup(host, { all: true })
+  } catch {
+    return
+  }
+  for (const rec of records || []) {
+    if (rec?.address && isBlockedWebHost(rec.address)) {
+      throw new Error(`安全策略拦截：域名 ${host} 解析到内网或本地地址 (${rec.address})`)
     }
   }
+}
+
+export async function proxyAwareFetch(url, options = {}) {
+  const parsed = new URL(url)
+  if (isBlockedWebHost(parsed.hostname)) {
+    throw new Error(`安全策略拦截：禁止抓取内网或本地回环地址 (${parsed.hostname})`)
+  }
+  const proxyUrl = getProxyUrl()
+  if (proxyUrl && process.env.NODE_USE_ENV_PROXY !== '1') {
+    return requestViaHttpProxy(url, options, proxyUrl)
+  }
+  await assertPublicDns(parsed.hostname)
   return fetch(url, options)
 }
 
@@ -336,32 +358,87 @@ export async function webSearch({ query, maxResults = 6, timeoutMs = 12_000, fet
   throw new Error(`联网搜索未获取到结果 (${errors.join('; ')})`)
 }
 
+async function readTextLimited(res, maxBytes = MAX_WEB_FETCH_BYTES) {
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    const parts = []
+    let total = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        const bytes = value instanceof Uint8Array ? value : new Uint8Array(value)
+        const remaining = maxBytes - total
+        if (remaining <= 0) {
+          await reader.cancel().catch(() => {})
+          break
+        }
+        if (bytes.byteLength > remaining) {
+          parts.push(decoder.decode(bytes.subarray(0, remaining), { stream: true }))
+          total += remaining
+          await reader.cancel().catch(() => {})
+          break
+        }
+        parts.push(decoder.decode(bytes, { stream: true }))
+        total += bytes.byteLength
+      }
+      parts.push(decoder.decode())
+      return parts.join('')
+    } finally {
+      try { reader.releaseLock() } catch {}
+    }
+  }
+  const text = await res.text()
+  return text.length > maxBytes ? text.slice(0, maxBytes) : text
+}
+
 export async function webFetch({ url, maxChars = 16_000, timeoutMs = 15_000, fetchFn = proxyAwareFetch } = {}) {
   const rawUrl = String(url || '').trim()
   if (!rawUrl) throw new Error('url 不能为空')
-  let parsed
+  let current
   try {
-    parsed = new URL(rawUrl)
+    current = new URL(rawUrl)
   } catch {
     throw new Error(`无效 URL: ${rawUrl}`)
   }
-  if (!['http:', 'https:'].includes(parsed.protocol)) {
-    throw new Error(`仅支持 http/https 协议: ${parsed.protocol}`)
+  if (!['http:', 'https:'].includes(current.protocol)) {
+    throw new Error(`仅支持 http/https 协议: ${current.protocol}`)
   }
-  if (isBlockedWebHost(parsed.hostname)) {
-    throw new Error(`安全策略拦截：禁止抓取内网或本地回环地址 (${parsed.hostname})`)
+  if (isBlockedWebHost(current.hostname)) {
+    throw new Error(`安全策略拦截：禁止抓取内网或本地回环地址 (${current.hostname})`)
   }
   const limit = Math.max(500, Math.min(40_000, Math.floor(Number(maxChars) || 16_000)))
-  const res = await fetchFn(parsed.href, {
-    headers: {
-      'user-agent': DEFAULT_UA,
-      'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
-      accept: 'text/html,application/json,text/plain,*/*;q=0.8',
-    },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(timeoutMs),
-  })
-  const finalUrl = res.url || parsed.href
+  const signal = AbortSignal.timeout(timeoutMs)
+  const reqHeaders = {
+    'user-agent': DEFAULT_UA,
+    'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    accept: 'text/html,application/json,text/plain,*/*;q=0.8',
+  }
+  let res
+  for (let hop = 0; hop <= 5; hop++) {
+    res = await fetchFn(current.href, {
+      headers: reqHeaders,
+      redirect: 'manual',
+      signal,
+    })
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers?.get?.('location')
+      if (location) {
+        if (hop === 5) throw new Error('重定向次数过多')
+        const nextUrl = new URL(location, current.href)
+        if (!['http:', 'https:'].includes(nextUrl.protocol) || isBlockedWebHost(nextUrl.hostname)) {
+          await res.body?.cancel?.().catch(() => {})
+          throw new Error(`安全策略拦截：重定向到内网或本地地址 (${nextUrl.hostname})`)
+        }
+        await res.body?.cancel?.().catch(() => {})
+        current = nextUrl
+        continue
+      }
+    }
+    break
+  }
+  const finalUrl = res.url || current.href
   if (res.url) {
     try {
       const finalHost = new URL(res.url).hostname
@@ -373,7 +450,7 @@ export async function webFetch({ url, maxChars = 16_000, timeoutMs = 15_000, fet
     }
   }
   const contentType = (res.headers.get('content-type') || '').toLowerCase()
-  const rawText = await res.text()
+  const rawText = await readTextLimited(res, MAX_WEB_FETCH_BYTES)
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}: ${rawText.slice(0, 300)}`)
   }

@@ -2,14 +2,25 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { appendToolRoundToProtocol } from './agent.mjs'
+import { appendToolRoundToProtocol, compactProtocolToolOutputs } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import { defaultHistoryDir, defaultUiStatePath, loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from './history_store.mjs'
-import { defaultMixStore, DEFAULT_MAX_CHAT_TOOL_TURNS, clampChatToolTurns, loadMixConfig, saveMixConfig } from './mix_settings.mjs'
+import {
+  defaultActiveWorkspacePath,
+  defaultHostConfigPath,
+  defaultMixStore,
+  DEFAULT_MAX_CHAT_TOOL_TURNS,
+  clampChatToolTurns,
+  loadActiveWorkspace,
+  loadMixConfig,
+  resolveEffectivePermissions,
+  saveActiveWorkspace,
+  saveMixConfig,
+} from './mix_settings.mjs'
 import { cleanImages, formatProtocolMessages, loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
 
-import { createLocale, defaultLocalConfigPath, normalizePreferredLocale, renderSupplierRuntime } from './i18n.mjs'
+import { createLocale, defaultLocalConfigPath, normalizePreferredLocale, renderSupplierRuntime, runtimeSourceHash } from './i18n.mjs'
 
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
 
@@ -146,47 +157,7 @@ function isImagesUnsupportedError(errText) {
   return /\b(?:400|422)\b[\s\S]*(?:image|vision|multimodal|image_url|input_image|inlineData|content.*string)|not\s+support(?:ed)?[\s\S]*(?:image|vision|multimodal)|unsupported[\s\S]*(?:image|vision)/i.test(String(errText || ''))
 }
 
-export function compactProtocolToolOutputs(protocol, protocolMessages, { maxTotalChars = 100_000, keepRecent = 6, maxStaleChars = 600 } = {}) {
-  if (!Array.isArray(protocolMessages) || !protocolMessages.length) return 0
-  if (JSON.stringify(protocolMessages).length <= maxTotalChars) return 0
-  const slots = []
-  for (let i = 0; i < protocolMessages.length; i++) {
-    const msg = protocolMessages[i]
-    if (!msg) continue
-    if (protocol === 'openai' && msg.role === 'tool' && typeof msg.content === 'string') {
-      slots.push({ kind: 'openai', msg })
-    } else if (protocol === 'openai-responses' && msg.type === 'function_call_output' && typeof msg.output === 'string') {
-      slots.push({ kind: 'responses', msg })
-    } else if (protocol === 'anthropic' && msg.role === 'user' && Array.isArray(msg.content)) {
-      for (const block of msg.content) {
-        if (block?.type === 'tool_result' && typeof block.content === 'string') slots.push({ kind: 'anthropic', block })
-      }
-    } else if (protocol === 'gemini' && msg.role === 'user' && Array.isArray(msg.parts)) {
-      for (const part of msg.parts) {
-        if (part?.functionResponse?.response && typeof part.functionResponse.response.output === 'string') {
-          slots.push({ kind: 'gemini', part })
-        }
-      }
-    }
-  }
-  const cutoff = Math.max(0, slots.length - keepRecent)
-  let compacted = 0
-  for (let i = 0; i < cutoff; i++) {
-    const s = slots[i]
-    const trim = txt => {
-      if (txt.length <= maxStaleChars) return txt
-      compacted++
-      const marker = `\n[Earlier tool output truncated; original length: ${txt.length} characters]`
-      return marker.length >= maxStaleChars ? marker.slice(0, maxStaleChars)
-        : txt.slice(0, maxStaleChars - marker.length) + marker
-    }
-    if (s.kind === 'openai') s.msg.content = trim(s.msg.content)
-    else if (s.kind === 'responses') s.msg.output = trim(s.msg.output)
-    else if (s.kind === 'anthropic') s.block.content = trim(s.block.content)
-    else if (s.kind === 'gemini') s.part.functionResponse.response.output = trim(s.part.functionResponse.response.output)
-  }
-  return compacted
-}
+export { compactProtocolToolOutputs }
 
 function appendContinuation(protocol, messages, text) {
   const next = 'The answer hit the output limit. Continue the answer from where it stopped without repeating it.'
@@ -207,7 +178,10 @@ function buildChatSystem(baseSystem, executor) {
     parts.push(executor.mode === 'workspace_write'
       ? 'You have workspace file read/search/write/edit/delete and `run_command` tools available inside this workspace.'
       : 'You have read-only workspace inspection tools (`list_dir`, `find_files`, `search_files`, `read_file`) inside this workspace.')
-  } else {
+  }
+  if (executor.allowExternalPaths) {
+    parts.push('Full host filesystem access (Turbo mode) is enabled: in addition to the current workspace, you may read/write/edit/delete files and list/search directories anywhere on this computer using absolute paths. However, internal Antigravity config/credential paths (~/.gemini/config, ~/.gemini/antigravity, ~/.ssh, ~/.aws) are hard-blocked by security policy—if blocked, do NOT retry with other tools or shell commands; inform the user directly.')
+  } else if (!executor.hasWorkspace) {
     parts.push('No workspace folder is currently bound, so local file/command tools are unavailable; tell the user to open a project folder in Antigravity or set a default workspace in the Supplier Models Console to enable local read/write tools.')
   }
   parts.push('Never claim you cannot access the internet or files when these tools are provided—call the tools directly.')
@@ -219,8 +193,11 @@ export function createSupplierInjector({
   preferredLocale,
   log = console.error,
   flushIntervalMs = 45,
+  pollIntervalMs = 3000,
   portFile = defaultPortFile(),
   mixStore = defaultMixStore(),
+  activeWorkspaceStore = defaultActiveWorkspacePath(),
+  hostConfigPath = defaultHostConfigPath(),
   healthStore = defaultHealthStore(),
   historyDir = defaultHistoryDir(),
   uiStatePath = defaultUiStatePath(),
@@ -236,7 +213,7 @@ export function createSupplierInjector({
   let lastRequest = null
   let installedPages = 0
   let catalogPushRevision = 0
-  let activeWorkspace = ''
+  let activeWorkspace = loadActiveWorkspace(activeWorkspaceStore)
 
   const note = message => {
     const text = String(message || '')
@@ -288,7 +265,8 @@ export function createSupplierInjector({
 
   const runtime = renderSupplierRuntime(preferredLocale)
   const expectedSetting = JSON.stringify(normalizePreferredLocale(preferredLocale))
-  const runtimeMarker = `globalThis.__agySupplier?.localeSetting === ${expectedSetting} ? globalThis.__agySupplier.version : null`
+  const expectedHash = JSON.stringify(runtimeSourceHash())
+  const runtimeMarker = `globalThis.__agySupplier?.localeSetting === ${expectedSetting} && globalThis.__agySupplier?.runtimeHash === ${expectedHash} ? globalThis.__agySupplier.version : null`
 
   async function install(entry) {
     await entry.cdp.send('Runtime.enable', {}).catch(() => {})
@@ -327,6 +305,11 @@ export function createSupplierInjector({
         ...(payload.chatToolsMode ? { chatToolsMode: String(payload.chatToolsMode) } : {}),
         ...(payload.maxChatToolTurns !== undefined ? { maxChatToolTurns: payload.maxChatToolTurns } : {}),
         ...(typeof payload.defaultWorkspace === 'string' ? { defaultWorkspace: payload.defaultWorkspace } : {}),
+        ...(typeof payload.followHostPermissions === 'boolean' ? { followHostPermissions: payload.followHostPermissions } : {}),
+        ...(typeof payload.allowExternalPaths === 'boolean' ? { allowExternalPaths: payload.allowExternalPaths } : {}),
+        ...(typeof payload.orchestratorWorktree === 'boolean' ? { orchestratorWorktree: payload.orchestratorWorktree } : {}),
+        ...(typeof payload.orchestratorPlanner === 'string' ? { orchestratorPlanner: payload.orchestratorPlanner } : {}),
+        ...(typeof payload.orchestratorExecutor === 'string' ? { orchestratorExecutor: payload.orchestratorExecutor } : {}),
       }, mixStore)
       for (const targetEntry of sockets.values()) {
         await pushMixConfig(targetEntry, true).catch(() => {})
@@ -335,8 +318,13 @@ export function createSupplierInjector({
     }
     if (payload.type === 'setWorkspace') {
       const resolved = parseWorkspacePath(payload.cwd)
-      if (resolved) activeWorkspace = resolved
-      else if (payload.clear === true) activeWorkspace = ''
+      if (resolved) {
+        activeWorkspace = resolved
+        saveActiveWorkspace(activeWorkspace, activeWorkspaceStore)
+      } else if (payload.clear === true) {
+        activeWorkspace = ''
+        saveActiveWorkspace('', activeWorkspaceStore)
+      }
       return
     }
     if (payload.type === 'saveHistory') {
@@ -535,12 +523,16 @@ export function createSupplierInjector({
           catch { return '' }
         })()
         const fromPayloadCwd = parseWorkspacePath(payload.cwd)
-        if (fromPayloadCwd) activeWorkspace = fromPayloadCwd
+        if (fromPayloadCwd) {
+          activeWorkspace = fromPayloadCwd
+          saveActiveWorkspace(activeWorkspace, activeWorkspaceStore)
+        }
         const cwd = fromPayloadCwd
           || parseWorkspacePath(activeWorkspace)
           || parseWorkspacePath(mixCfg.defaultWorkspace)
           || parseWorkspacePath(localDefaultWs)
           || ''
+        const perms = resolveEffectivePermissions(mixCfg, { hostConfigPath })
         let executor = null
         try {
           executor = createToolExecutor({
@@ -548,14 +540,15 @@ export function createSupplierInjector({
             mode: toolsMode === 'full' ? 'workspace_write' : 'read_only',
             allowCommands: toolsMode === 'full',
             allowWeb: true,
+            allowExternalPaths: perms.allowExternalPaths,
             redact,
             auditLog,
           })
         } catch {
-          executor = createToolExecutor({ cwd: '', mode: 'read_only', allowCommands: false, allowWeb: true, redact, auditLog })
+          executor = createToolExecutor({ cwd: '', mode: 'read_only', allowCommands: false, allowWeb: true, allowExternalPaths: false, redact, auditLog })
         }
 
-        if (toolsMode === 'full' && !executor.hasWorkspace) {
+        if (toolsMode === 'full' && !executor.hasWorkspace && !executor.allowExternalPaths) {
           pushDelta(`> ${noticeText('未检测到已打开的工作目录，本次仅启用联网工具；请先打开项目文件夹或在右侧控制台设置工作目录。')}\n\n`)
         }
 
@@ -838,7 +831,7 @@ export function createSupplierInjector({
     }
   }
 
-  const timer = setInterval(() => void tick(), 1500)
+  const timer = setInterval(() => void tick(), pollIntervalMs)
   timer.unref?.()
   void tick()
 
@@ -851,6 +844,7 @@ export function createSupplierInjector({
     },
     setWorkspace(dir) {
       activeWorkspace = String(dir || '').trim()
+      saveActiveWorkspace(activeWorkspace, activeWorkspaceStore)
       return activeWorkspace
     },
     syncMixConfig() {
@@ -879,6 +873,7 @@ export function createSupplierInjector({
     status() {
       const pub = publicCatalog(getCatalog())
       const mix = loadMixConfig(mixStore)
+      const effectivePermissions = resolveEffectivePermissions(mix, { hostConfigPath })
       return {
         version: VERSION,
         cdpState,
@@ -888,6 +883,8 @@ export function createSupplierInjector({
         models: pub.reduce((count, p) => count + p.models.length, 0),
         providers: pub.map(p => ({ id: p.id, name: p.name, protocol: p.protocol, models: p.models.length })),
         mixConfig: mix,
+        hostPermissions: effectivePermissions.host,
+        effectivePermissions,
         lastRequest,
         lastError,
         portFile,
