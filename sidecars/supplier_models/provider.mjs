@@ -6,8 +6,18 @@ import { defaultLocalConfigPath } from './i18n.mjs'
 
 const SHARED_STORE = join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools', 'ai-providers.json')
 const PROTOCOLS = new Set(['openai', 'openai-responses', 'anthropic', 'gemini'])
-const REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh'])
-const REASONING_BUDGETS = { low: 2048, medium: 8192, high: 16384, xhigh: 24576 }
+const REASONING_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+const REASONING_EFFORTS = new Set(REASONING_ORDER)
+const REASONING_BUDGETS = { minimal: 1024, low: 2048, medium: 8192, high: 16384, xhigh: 24576, max: 32768 }
+const EFFORT_FALLBACK_ORDER = {
+  off: ['off'],
+  minimal: ['low', 'medium'],
+  low: ['minimal', 'medium'],
+  medium: ['high', 'low'],
+  high: ['xhigh', 'max', 'medium'],
+  xhigh: ['max', 'high'],
+  max: ['xhigh', 'high'],
+}
 
 function cleanReasoning(value) {
   const reasoning = String(value || '').trim().toLowerCase()
@@ -16,6 +26,87 @@ function cleanReasoning(value) {
 
 export function reasoningBudget(value) {
   return REASONING_BUDGETS[cleanReasoning(value)] || 0
+}
+
+function sortEfforts(items) {
+  const unique = new Set(items)
+  return REASONING_ORDER.filter(effort => unique.has(effort))
+}
+
+export function normalizeReasoningEfforts(raw) {
+  if (raw === false || raw === null) return []
+  if (Array.isArray(raw)) {
+    const out = []
+    for (const item of raw) {
+      const val = cleanReasoning(item)
+      if (val) out.push(val)
+    }
+    return sortEfforts(out)
+  }
+  if (raw && typeof raw === 'object') {
+    const out = []
+    for (const [k, v] of Object.entries(raw)) {
+      if (v === null || v === false || v === '') continue
+      const keyEffort = cleanReasoning(k)
+      const valEffort = typeof v === 'string' ? cleanReasoning(v) : ''
+      if (keyEffort) out.push(keyEffort)
+      else if (valEffort) out.push(valEffort)
+    }
+    return sortEfforts(out)
+  }
+  return null
+}
+
+export function inferReasoningEfforts(model, protocol = 'openai') {
+  const m = String(model || '').trim().toLowerCase()
+  if (/^dm-auto-model\//.test(m)) return []
+  if (/(?:^|[\/_-])(?:gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-3\.5|deepseek-chat|claude-3(?:\.5)?-(?:haiku|sonnet|opus)|ernie-4\.5|qwen2\.5|llama-3(?:\.\d)?)\b/.test(m)
+    && !/reasoner|thinking|\br1\b/.test(m)) {
+    return []
+  }
+  if (/(?:^|[\/_-])qwen[-_.]?4\b/.test(m)) return ['off', 'low', 'high', 'xhigh']
+  if (/(?:^|[\/_-])qwen[-_.]?3/.test(m)) return ['off', 'low', 'medium', 'high', 'max']
+  if (/(?:^|[\/_-])kimi[-_.]?k/.test(m)) return ['low', 'medium', 'high']
+  if (/(?:^|[\/_-])deepseek[-_.]?(?:v4|r1|reasoner)/.test(m)) return ['minimal', 'low', 'medium', 'high', 'max']
+  if (/(?:^|[\/_-])glm[-_.]?(?:5|4\.5|z1)/.test(m)) return ['minimal', 'low', 'medium', 'high', 'max']
+  if (/(?:^|[\/_-])hy4/.test(m)) return ['minimal', 'low', 'medium', 'high', 'max']
+  if (/(?:^|[\/_-])o[134](?:[-_.]|$)/.test(m)) return ['low', 'medium', 'high']
+  if (/(?:^|[\/_-])gpt-5/.test(m)) return ['minimal', 'low', 'medium', 'high']
+  if (/(?:^|[\/_-])claude[-_.]?(?:3\.7|4|sonnet-4|opus-4)/.test(m) || protocol === 'anthropic') {
+    return ['low', 'medium', 'high', 'max']
+  }
+  if (/(?:^|[\/_-])gemini[-_.]?[234]/.test(m) || protocol === 'gemini') {
+    return ['minimal', 'low', 'medium', 'high']
+  }
+  return ['low', 'medium', 'high', 'xhigh']
+}
+
+function hasExplicitReasoningConfig(provider, model = provider?.model) {
+  return (
+    provider?.meta?.reasoningEfforts !== undefined
+    || provider?.modelMeta?.[model]?.reasoningEfforts !== undefined
+    || provider?.reasoningEfforts !== undefined
+  )
+}
+
+export function modelReasoningEfforts(provider, model = provider?.model) {
+  const metaRaw = provider?.meta?.reasoningEfforts !== undefined
+    ? provider.meta.reasoningEfforts
+    : provider?.modelMeta?.[model]?.reasoningEfforts
+  if (metaRaw !== undefined) return normalizeReasoningEfforts(metaRaw) ?? []
+  if (provider?.reasoningEfforts !== undefined) return normalizeReasoningEfforts(provider.reasoningEfforts) ?? []
+  return inferReasoningEfforts(model, provider?.protocol)
+}
+
+export function resolveEffortForModel(provider, reasoning) {
+  const effort = cleanReasoning(reasoning)
+  if (!effort) return ''
+  if (!hasExplicitReasoningConfig(provider, provider?.model)) return effort
+  const allowed = modelReasoningEfforts(provider, provider?.model)
+  if (!allowed.length) return ''
+  if (allowed.includes(effort)) return effort
+  const candidates = EFFORT_FALLBACK_ORDER[effort] || []
+  return candidates.find(candidate => allowed.includes(candidate)) || ''
 }
 
 function readJson(file) {
@@ -36,6 +127,9 @@ function cleanProvider(raw) {
   const modelMeta = raw.modelMeta && typeof raw.modelMeta === 'object' && !Array.isArray(raw.modelMeta)
     ? raw.modelMeta
     : undefined
+  const reasoningEfforts = raw.reasoningEfforts !== undefined
+    ? (normalizeReasoningEfforts(raw.reasoningEfforts) ?? [])
+    : undefined
   return {
     id,
     name,
@@ -45,6 +139,7 @@ function cleanProvider(raw) {
     models: [...new Set(models)],
     ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { maxTokens: Math.floor(maxTokens) } : {}),
     ...(modelMeta ? { modelMeta } : {}),
+    ...(reasoningEfforts !== undefined ? { reasoningEfforts } : {}),
   }
 }
 
@@ -96,6 +191,7 @@ export function publicCatalog(providers = loadCatalog()) {
       label: `${p.name} / ${model}`,
       provider: p.name,
       model,
+      reasoningEfforts: modelReasoningEfforts(p, model),
     })),
   }))
 }
@@ -114,6 +210,7 @@ export function findModel(ref, providers = loadCatalog()) {
   return {
     ...provider,
     model,
+    reasoningEfforts: modelReasoningEfforts({ ...provider, meta }, model),
     ...(meta && typeof meta === 'object' ? { meta } : {}),
     ...(!provider.maxTokens && Number.isFinite(metaMaxTokens) && metaMaxTokens > 0
       ? { maxTokens: Math.floor(metaMaxTokens) }
@@ -260,7 +357,7 @@ export function normalizeMessages(messages, protocol) {
 }
 
 function bodyFor(provider, messages, system, reasoning = '') {
-  const effort = cleanReasoning(reasoning)
+  const effort = resolveEffortForModel(provider, reasoning)
   const budget = reasoningBudget(effort)
   const formatted = formatProtocolMessages(messages, provider.protocol)
   if (provider.protocol === 'openai') {
@@ -279,7 +376,7 @@ function bodyFor(provider, messages, system, reasoning = '') {
       input: formatted,
       stream: true,
       max_output_tokens: provider.maxTokens || 8192,
-      ...(effort ? { reasoning: { effort, summary: 'auto' } } : {}),
+      ...(effort && effort !== 'off' ? { reasoning: { effort, summary: 'auto' } } : {}),
     }
   }
   if (provider.protocol === 'anthropic') {
@@ -293,12 +390,15 @@ function bodyFor(provider, messages, system, reasoning = '') {
       ...(budget ? { temperature: 1, thinking: { type: 'enabled', budget_tokens: budget } } : {}),
     }
   }
+  const thinkingConfig = effort === 'off'
+    ? { thinkingBudget: 0 }
+    : (budget ? { thinkingBudget: budget, includeThoughts: true } : null)
   return {
     contents: formatted,
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
     generationConfig: {
       maxOutputTokens: provider.maxTokens || 8192,
-      ...(budget ? { thinkingConfig: { thinkingBudget: budget, includeThoughts: true } } : {}),
+      ...(thinkingConfig ? { thinkingConfig } : {}),
     },
   }
 }
@@ -727,7 +827,7 @@ export async function completeTurn({
 }
 
 function turnBodyFor(provider, messages, system = '', reasoning = '', tools = [], stream = false) {
-  const effort = cleanReasoning(reasoning)
+  const effort = resolveEffortForModel(provider, reasoning)
   const budget = reasoningBudget(effort)
   const toolDefs = Array.isArray(tools) ? tools : []
 
@@ -756,7 +856,7 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
       input: Array.isArray(messages) ? messages : [],
       stream,
       max_output_tokens: provider.maxTokens || 8192,
-      ...(effort ? { reasoning: { effort, summary: 'auto' } } : {}),
+      ...(effort && effort !== 'off' ? { reasoning: { effort, summary: 'auto' } } : {}),
       ...(toolDefs.length ? {
         tools: toolDefs.map(t => ({
           type: 'function',
@@ -789,12 +889,15 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
     if (Array.isArray(m?.parts)) return { role: m.role === 'assistant' ? 'model' : (m.role || 'user'), parts: m.parts }
     return { role: m?.role === 'assistant' || m?.role === 'model' ? 'model' : 'user', parts: [{ text: String(m?.content || '') }] }
   })
+  const thinkingConfig = effort === 'off'
+    ? { thinkingBudget: 0 }
+    : (budget ? { thinkingBudget: budget, includeThoughts: true } : null)
   return {
     contents,
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
     generationConfig: {
       maxOutputTokens: provider.maxTokens || 8192,
-      ...(budget ? { thinkingConfig: { thinkingBudget: budget, includeThoughts: true } } : {}),
+      ...(thinkingConfig ? { thinkingConfig } : {}),
     },
     ...(toolDefs.length ? {
       tools: [{

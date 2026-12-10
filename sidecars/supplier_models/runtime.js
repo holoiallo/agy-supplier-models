@@ -12,13 +12,18 @@
     { value: 'web_readonly', label: t("联网只读"), hint: t("允许联网搜索并读取当前目录文件") },
     { value: 'full', label: t("联网读写"), hint: t("允许联网、读写文件并执行命令") },
   ]
-  const EFFORTS = [
-    { value: '', label: t("默认"), hint: t("按模型默认设置") },
-    { value: 'low', label: t("低") },
-    { value: 'medium', label: t("中") },
-    { value: 'high', label: t("高") },
-    { value: 'xhigh', label: t("最高") },
-  ]
+  const DEFAULT_EFFORT_KEYS = ['low', 'medium', 'high', 'xhigh']
+  const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+  const EFFORT_CATALOG = {
+    '': { value: '', label: t("默认"), hint: t("按模型默认设置") },
+    off: { value: 'off', label: t("关闭") },
+    minimal: { value: 'minimal', label: t("极低") },
+    low: { value: 'low', label: t("低") },
+    medium: { value: 'medium', label: t("中") },
+    high: { value: 'high', label: t("高") },
+    xhigh: { value: 'xhigh', label: t("极高") },
+    max: { value: 'max', label: t("最高") },
+  }
 
   const state = {
     version: VERSION,
@@ -93,7 +98,34 @@
   const hasConversationView = () => Boolean(document.querySelector('[data-testid="conversation-view"]'))
   const allModels = () => state.catalog.flatMap(p => (p.models || []).map(m => ({ ...m, providerId: p.id, providerName: p.name })))
   const modelByRef = ref => allModels().find(m => m.ref === ref) || null
-  const effortLabel = value => EFFORTS.find(option => option.value === (value || ''))?.label || t("默认")
+  const effortLabel = value => EFFORT_CATALOG[value || '']?.label || t("默认")
+  const effortsForModel = model => {
+    if (!model) return [EFFORT_CATALOG[''], ...DEFAULT_EFFORT_KEYS.map(k => EFFORT_CATALOG[k])]
+    const raw = Array.isArray(model.reasoningEfforts) ? model.reasoningEfforts : DEFAULT_EFFORT_KEYS
+    const keys = EFFORT_ORDER.filter(k => raw.includes(k))
+    if (!keys.length) return []
+    return [EFFORT_CATALOG[''], ...keys.map(k => EFFORT_CATALOG[k])]
+  }
+  const effortsForProvider = provider => {
+    const models = Array.isArray(provider?.models) ? provider.models : []
+    if (!models.length) return []
+    if (models.length === 1) return effortsForModel(models[0])
+    const union = new Set()
+    for (const m of models) {
+      for (const opt of effortsForModel(m)) {
+        if (opt.value) union.add(opt.value)
+      }
+    }
+    if (!union.size) return []
+    return [EFFORT_CATALOG[''], ...EFFORT_ORDER.filter(k => union.has(k)).map(k => EFFORT_CATALOG[k])]
+  }
+  const normalizeEffortForModel = (value, model) => {
+    const v = String(value || '')
+    if (!v) return ''
+    if (!model) return Object.prototype.hasOwnProperty.call(EFFORT_CATALOG, v) ? v : ''
+    const opts = effortsForModel(model)
+    return opts.some(o => o.value === v) ? v : ''
+  }
   const formatSeconds = ms => {
     const sec = Math.max(0.1, Number(ms || 0) / 1000)
     return sec >= 10 ? `${Math.round(sec)}s` : `${sec.toFixed(1)}s`
@@ -383,13 +415,13 @@
     if (!ref) return ''
     try {
       const value = localStorage.getItem(reasoningKey(ref)) || ''
-      return EFFORTS.some(option => option.value === value) ? value : ''
+      return normalizeEffortForModel(value, modelByRef(ref))
     } catch { return '' }
   }
   function saveSelection(selection) {
     state.selected = selection
     if (selection && state.pendingReasoning !== null) {
-      const chosen = EFFORTS.some(o => o.value === state.pendingReasoning) ? state.pendingReasoning : ''
+      const chosen = normalizeEffortForModel(state.pendingReasoning, selection)
       state.reasoning = chosen
       try {
         if (chosen) localStorage.setItem(reasoningKey(selection.ref), chosen)
@@ -418,7 +450,9 @@
     syncComposerGenerating()
   }
   function setReasoning(value) {
-    const normalized = EFFORTS.some(option => option.value === value) ? value : ''
+    const normalized = state.selected
+      ? normalizeEffortForModel(value, state.selected)
+      : (Object.prototype.hasOwnProperty.call(EFFORT_CATALOG, String(value || '')) ? String(value || '') : '')
     if (!state.selected) {
       state.pendingReasoning = normalized
       refreshMenu(true)
@@ -636,8 +670,8 @@
       [data-agy-supplier-effort-row]{display:flex;flex-direction:column;gap:5px;padding:4px 8px 2px}
       [data-agy-supplier-effort-head]{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a)}
       [data-agy-supplier-effort-head] span{font-size:12px;font-weight:500;color:var(--foreground,inherit)}
-      [data-agy-supplier-effort-segment]{display:flex;gap:2px;padding:2px;border-radius:7px;background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent))}
-      [data-agy-supplier-effort]{flex:1;appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);border-radius:5px;padding:3px 6px;font-size:11px;line-height:15px;cursor:pointer;text-align:center;transition:color .15s ease,background-color .15s ease}
+      [data-agy-supplier-effort-segment]{display:flex;flex-wrap:wrap;gap:2px;padding:2px;border-radius:7px;background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent))}
+      [data-agy-supplier-effort]{flex:1 0 auto;min-width:30px;appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);border-radius:5px;padding:3px 6px;font-size:11px;line-height:15px;cursor:pointer;text-align:center;transition:color .15s ease,background-color .15s ease}
       [data-agy-supplier-effort]:hover{color:var(--foreground,inherit)}
       [data-agy-supplier-effort][data-active]{background:var(--card,var(--background,#fff));color:var(--foreground,inherit);font-weight:500;box-shadow:0 1px 2px rgba(0,0,0,.08)}
       [data-agy-supplier-effort-badge]{font-size:10.5px;line-height:16px;padding:0 5px;border-radius:4px;background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 10%,transparent));color:var(--muted-foreground,#71717a);flex:none}
@@ -740,13 +774,14 @@
 
   function renderEffortPortal(anchorBtn) {
     document.querySelectorAll('[data-agy-supplier-effort-portal]').forEach(el => el.remove())
-    if (!state.effortPopoverOpen || !state.selected) return
+    const options = effortsForModel(state.selected)
+    if (!state.effortPopoverOpen || !state.selected || !options.length) return
     const portal = document.createElement('div')
     portal.setAttribute('data-agy-supplier-effort-portal', 'true')
     portal.setAttribute('data-agy-ext-root', 'true')
     portal.setAttribute('translate', 'no')
     portal.setAttribute('role', 'menu')
-    for (const option of EFFORTS) {
+    for (const option of options) {
       const btn = document.createElement('button')
       btn.type = 'button'
       btn.setAttribute('role', 'menuitemradio')
@@ -759,7 +794,7 @@
     document.body.appendChild(portal)
     const rect = anchorBtn?.getBoundingClientRect?.()
     if (rect && (rect.width > 0 || rect.height > 0)) {
-      const top = Math.max(8, rect.top - 160)
+      const top = Math.max(8, rect.top - (options.length * 30 + 16))
       const left = Math.max(8, Math.min((globalThis.innerWidth || 1200) - 140, rect.left))
       portal.style.left = `${left}px`
       portal.style.top = `${top}px`
@@ -823,6 +858,16 @@
       effortEl.textContent = ''
       effortEl.removeAttribute('data-agy-effort')
     }
+    const effortOptions = effortsForModel(selected)
+    if (!effortOptions.length) {
+      existingEffortPill?.remove()
+      state.effortPopoverOpen = false
+      renderEffortPortal(null)
+      parent?.removeAttribute?.('data-agy-supplier-effort-host')
+      trigger.setAttribute('aria-label', t("Select model, current: {0}{1}", selected.label, ''))
+      trigger.setAttribute('title', t("外接模型：{0}", selected.label))
+      return
+    }
     if (parent) {
       parent.setAttribute('data-agy-supplier-effort-host', 'true')
       let pill = existingEffortPill
@@ -835,12 +880,14 @@
         const idx = Array.prototype.indexOf.call(parent.children, trigger)
         parent.insertBefore(pill, idx >= 0 ? (parent.children[idx + 1] || null) : null)
       }
-      pill.textContent = `${effortLabel(state.reasoning)} ▾`
+      const activeEffort = normalizeEffortForModel(state.reasoning, selected)
+      pill.textContent = `${effortLabel(activeEffort)} ▾`
       pill.title = `${t("思考深度")} · ${t("点击切换思考深度")}`
       pill.setAttribute('aria-expanded', state.effortPopoverOpen ? 'true' : 'false')
     }
-    trigger.setAttribute('aria-label', t("Select model, current: {0}{1}", selected.label, state.reasoning ? t(", reasoning {0}", effortLabel(state.reasoning)) : ''))
-    trigger.setAttribute('title', t("外接模型：{0} · 思考深度：{1}", selected.label, effortLabel(state.reasoning)))
+    const activeEffort = normalizeEffortForModel(state.reasoning, selected)
+    trigger.setAttribute('aria-label', t("Select model, current: {0}{1}", selected.label, activeEffort ? t(", reasoning {0}", effortLabel(activeEffort)) : ''))
+    trigger.setAttribute('title', t("外接模型：{0} · 思考深度：{1}", selected.label, effortLabel(activeEffort)))
   }
 
   function syncNativeModelMarks() {
@@ -877,8 +924,10 @@
     document.querySelectorAll('[data-agy-supplier-portal]').forEach(el => el.remove())
   }
 
-  function buildInlineEffortStrip() {
-    const activeEffort = state.selected ? (state.reasoning || '') : (state.pendingReasoning ?? '')
+  function buildInlineEffortStrip(options) {
+    if (!Array.isArray(options) || !options.length) return null
+    const rawActive = state.selected ? (state.reasoning || '') : (state.pendingReasoning ?? '')
+    const activeEffort = options.some(option => option.value === rawActive) ? rawActive : ''
     const wrap = document.createElement('div')
     wrap.className = 'agy-sup-inline-effort'
     wrap.setAttribute('data-agy-supplier-effort-row', '')
@@ -894,7 +943,7 @@
     wrap.appendChild(head)
     const seg = document.createElement('div')
     seg.setAttribute('data-agy-supplier-effort-segment', '')
-    for (const option of EFFORTS) {
+    for (const option of options) {
       const button = document.createElement('button')
       button.type = 'button'
       button.setAttribute('data-agy-supplier-effort', option.value)
@@ -950,10 +999,11 @@
         text.textContent = model.model
         text.title = model.label
         button.appendChild(text)
-        if (isActive) {
+        const modelEffortOpts = effortsForModel(model)
+        if (isActive && modelEffortOpts.length) {
           const badge = document.createElement('span')
           badge.setAttribute('data-agy-supplier-effort-badge', '')
-          badge.textContent = effortLabel(state.reasoning)
+          badge.textContent = effortLabel(normalizeEffortForModel(state.reasoning, model))
           button.appendChild(badge)
         }
         const tick = document.createElement('span')
@@ -963,11 +1013,13 @@
         button.appendChild(tick)
         portal.appendChild(button)
         if (isActive) {
-          portal.appendChild(buildInlineEffortStrip())
+          const strip = buildInlineEffortStrip(modelEffortOpts)
+          if (strip) portal.appendChild(strip)
         }
       }
       if (!hasSelectedInProvider) {
-        portal.appendChild(buildInlineEffortStrip())
+        const strip = buildInlineEffortStrip(effortsForProvider(provider))
+        if (strip) portal.appendChild(strip)
       }
     } else if (state.openSubmenu.kind === 'executor') {
       const head = document.createElement('div')
@@ -2540,6 +2592,7 @@
         state.reasoning = loadReasoning(state.selected?.ref)
       } else {
         state.selected = modelByRef(state.selected.ref) || state.selected
+        state.reasoning = normalizeEffortForModel(state.reasoning, state.selected)
       }
       reconcileStalePending(state.lastConversationId)
       requestHistoryFromSidecar(state.lastConversationId)

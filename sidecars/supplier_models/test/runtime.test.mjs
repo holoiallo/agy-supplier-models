@@ -1378,4 +1378,59 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.equal(viewport.scrollTop, 400)
     env.cleanup()
   })
+
+  it('renders model-specific reasoning options, hides controls for non-reasoning models, and resets invalid stored effort on switch', () => {
+    const catalog = [
+      {
+        id: 'p1',
+        name: 'workbuddy',
+        models: [
+          { ref: 'p1::glm-5.3', label: 'workbuddy / glm-5.3', provider: 'workbuddy', model: 'glm-5.3', reasoningEfforts: ['minimal', 'low', 'medium', 'high', 'max'] },
+          { ref: 'p1::dm-auto', label: 'workbuddy / dm-auto', provider: 'workbuddy', model: 'dm-auto', reasoningEfforts: [] },
+        ],
+      },
+      {
+        id: 'local-qwen4',
+        name: '本地 Qwen4',
+        models: [
+          { ref: 'local-qwen4::qwen4-35b-a3b', label: '本地 Qwen4 / qwen4-35b-a3b', provider: '本地 Qwen4', model: 'qwen4-35b-a3b', reasoningEfforts: ['off', 'low', 'high', 'xhigh'] },
+        ],
+      },
+    ]
+    const env = createHarness({
+      preferredLocale: 'zh-CN',
+      seedLocalStorage: { 'agySupplierReasoning:local-qwen4::qwen4-35b-a3b': 'medium' },
+    })
+    try {
+      env.sandbox.__agySupplier.setCatalog(catalog)
+      // 1. Pick glm-5.3 -> reopen submenu & check inline strip shows minimal..max (no off, no xhigh)
+      env.clickEl(env.panel.querySelectorAll('[data-agy-supplier-provider]')[0])
+      env.clickEl(env.doc.querySelector('[data-agy-supplier-portal] [data-ref="p1::glm-5.3"]'))
+      env.clickEl(env.panel.querySelectorAll('[data-agy-supplier-provider]')[0])
+      const glmLabels = env.doc.querySelectorAll('[data-agy-supplier-portal] [data-agy-supplier-effort]').map(b => b.textContent)
+      assert.deepEqual(glmLabels, ['默认', '极低', '低', '中', '高', '最高'])
+
+      // 2. Pick dm-auto (reasoningEfforts: []) -> effort pill & inline effort strip hidden
+      env.clickEl(env.doc.querySelector('[data-agy-supplier-portal] [data-ref="p1::dm-auto"]'))
+      assert.equal(env.doc.querySelector('[data-agy-supplier-trigger-effort]'), null)
+      env.clickEl(env.panel.querySelectorAll('[data-agy-supplier-provider]')[0])
+      assert.equal(env.doc.querySelector('[data-agy-supplier-portal] [data-agy-supplier-effort-row]'), null)
+
+      // 3. Pick qwen4-35b-a3b -> invalid 'medium' from localStorage resets to '', options show 默认/关闭/低/高/极高
+      env.clickEl(env.panel.querySelectorAll('[data-agy-supplier-provider]')[1])
+      env.clickEl(env.doc.querySelector('[data-agy-supplier-portal] [data-ref="local-qwen4::qwen4-35b-a3b"]'))
+      assert.equal(env.sandbox.__agySupplier.state().reasoning, '')
+      env.clickEl(env.panel.querySelectorAll('[data-agy-supplier-provider]')[1])
+      const qwenInlineLabels = env.doc.querySelectorAll('[data-agy-supplier-portal] [data-agy-supplier-effort]').map(b => b.textContent)
+      assert.deepEqual(qwenInlineLabels, ['默认', '关闭', '低', '高', '极高'])
+
+      const pill = env.trigger.parentElement.querySelector('[data-agy-supplier-trigger-effort]')
+      assert.ok(pill)
+      env.clickEl(pill)
+      const popLabels = env.doc.querySelectorAll('[data-agy-supplier-effort-portal] [data-agy-supplier-effort]').map(b => b.textContent)
+      assert.deepEqual(popLabels, ['默认', '关闭', '低', '高', '极高'])
+    } finally {
+      env.cleanup()
+    }
+  })
 })

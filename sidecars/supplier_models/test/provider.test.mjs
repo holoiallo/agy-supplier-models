@@ -173,6 +173,58 @@ describe('provider.mjs request building and message normalization', () => {
     const gem = buildRequestBody({ protocol: 'gemini', model: 'gemini-2.5' }, [{ role: 'user', content: 'hi' }], 'sys', 'medium')
     assert.deepEqual(gem.generationConfig.thinkingConfig, { thinkingBudget: 8192, includeThoughts: true })
   })
+
+  it('exposes per-model reasoningEfforts from modelMeta and inference, and sanitizes unsupported effort on request', () => {
+    const inferred = publicCatalog([{
+      id: 'p1', name: 'P1', protocol: 'openai', baseUrl: 'https://api.ex.com/v1', apiKey: 'k',
+      models: ['qwen4-35b-a3b', 'dm-auto-model/text.L1', 'kimi-k31', 'deepseek-v4.1-flash'],
+    }])
+    assert.deepEqual(inferred[0].models.map(m => [m.model, m.reasoningEfforts]), [
+      ['qwen4-35b-a3b', ['off', 'low', 'high', 'xhigh']],
+      ['dm-auto-model/text.L1', []],
+      ['kimi-k31', ['low', 'medium', 'high']],
+      ['deepseek-v4.1-flash', ['minimal', 'low', 'medium', 'high', 'max']],
+    ])
+
+    const explicit = publicCatalog([{
+      id: 'p2', name: 'P2', protocol: 'openai', baseUrl: 'https://api.ex.com/v1', apiKey: 'k',
+      models: ['custom-q', 'dsh-style', 'no-think'],
+      modelMeta: {
+        'custom-q': { reasoningEfforts: ['off', 'low', 'xhigh'] },
+        'dsh-style': { reasoningEfforts: { off: null, minimal: 'minimal', high: 'high', max: 'max' } },
+        'no-think': { reasoningEfforts: false },
+      },
+    }])
+    assert.deepEqual(explicit[0].models.map(m => [m.model, m.reasoningEfforts]), [
+      ['custom-q', ['off', 'low', 'xhigh']],
+      ['dsh-style', ['minimal', 'high', 'max']],
+      ['no-think', []],
+    ])
+
+    const qwenBody = buildRequestBody(
+      { protocol: 'openai', model: 'qwen4-35b-a3b', meta: { reasoningEfforts: ['off', 'low', 'high', 'xhigh'] } },
+      [{ role: 'user', content: 'hi' }],
+      '',
+      'medium',
+    )
+    assert.equal(qwenBody.reasoning_effort, 'high')
+
+    const offBody = buildRequestBody(
+      { protocol: 'openai', model: 'qwen4-35b-a3b', meta: { reasoningEfforts: ['off', 'low', 'high', 'xhigh'] } },
+      [{ role: 'user', content: 'hi' }],
+      '',
+      'off',
+    )
+    assert.equal(offBody.reasoning_effort, 'off')
+
+    const noThinkBody = buildRequestBody(
+      { protocol: 'openai', model: 'dm-auto-model/text.L1', meta: { reasoningEfforts: [] } },
+      [{ role: 'user', content: 'hi' }],
+      '',
+      'high',
+    )
+    assert.equal('reasoning_effort' in noThinkBody, false)
+  })
 })
 
 describe('provider.mjs streaming, reasoning, and error handling', () => {
