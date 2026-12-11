@@ -724,8 +724,8 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     fs.writeFileSync(mp4, 'fake')
     fs.writeFileSync(bat, '@echo off')
     try {
-      assert.equal(resolveLocalLinkTarget('https://example.com'), null)
       assert.equal(resolveLocalLinkTarget('javascript:alert(1)'), null)
+      assert.equal(resolveLocalLinkTarget('https://example.com')?.kind, 'web')
 
       const mp4Url = `file:///${mp4.replace(/\\/g, '/')}#L10`
       const resolved = resolveLocalLinkTarget(mp4Url)
@@ -736,19 +736,39 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
       const calls = []
       const fakeSpawn = (cmd, args, opts) => {
         calls.push({ cmd, args, opts })
-        return { unref() {} }
+        return { unref() {}, on() {} }
       }
-      const openMedia = openLocalLink(mp4Url, { platform: 'win32', spawnImpl: fakeSpawn })
+      const prevRunAsNode = process.env.ELECTRON_RUN_AS_NODE
+      process.env.ELECTRON_RUN_AS_NODE = '1'
+      let openMedia, openWeb
+      try {
+        openMedia = openLocalLink(mp4Url, { platform: 'win32', spawnImpl: fakeSpawn })
+        openWeb = openLocalLink('https://example.com/a', { platform: 'win32', spawnImpl: fakeSpawn })
+      } finally {
+        if (prevRunAsNode === undefined) delete process.env.ELECTRON_RUN_AS_NODE
+        else process.env.ELECTRON_RUN_AS_NODE = prevRunAsNode
+      }
       assert.equal(openMedia.ok, true)
       assert.equal(calls[0].cmd, 'powershell.exe')
-      assert.equal(path.resolve(calls[0].opts.env.AGY_OPEN_PATH), path.resolve(mp4))
+      assert.equal(calls[0].args[2], '-EncodedCommand')
+      assert.ok(Buffer.from(calls[0].args[3], 'base64').toString('utf16le').includes('Shell.Application'))
+      assert.equal(path.resolve(calls[0].opts.env.AGY_OPEN_TARGET), path.resolve(mp4))
+      assert.equal(calls[0].opts.env.AGY_OPEN_BROWSER, '0')
+      assert.equal(calls[0].opts.env.ELECTRON_RUN_AS_NODE, undefined)
+
+      assert.equal(openWeb.ok, true)
+      assert.equal(calls[1].cmd, 'powershell.exe')
+      assert.equal(calls[1].args[2], '-EncodedCommand')
+      assert.equal(calls[1].opts.env.AGY_OPEN_TARGET, 'https://example.com/a')
+      assert.equal(calls[1].opts.env.AGY_OPEN_BROWSER, '1')
+      assert.equal(calls[1].opts.env.ELECTRON_RUN_AS_NODE, undefined)
 
       const batUrl = `file:///${bat.replace(/\\/g, '/')}`
       const openExe = openLocalLink(batUrl, { platform: 'win32', spawnImpl: fakeSpawn })
       assert.equal(openExe.ok, true)
       assert.equal(openExe.revealOnly, true)
-      assert.equal(calls[1].cmd, 'explorer.exe')
-      assert.ok(calls[1].args[0].startsWith('/select,'))
+      assert.equal(calls[2].cmd, 'explorer.exe')
+      assert.ok(calls[2].args[0].startsWith('/select,'))
 
       const missing = openLocalLink(`file:///${path.join(tmp, 'missing.mp4').replace(/\\/g, '/')}`, { platform: 'win32', spawnImpl: fakeSpawn })
       assert.equal(missing.ok, false)

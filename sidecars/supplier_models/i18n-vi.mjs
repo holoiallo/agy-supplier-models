@@ -91,6 +91,7 @@ export const VI = {
   "正在创建新的供应商会话…": "Đang tạo cuộc trò chuyện với nhà cung cấp…",
   "正在思考…": "Đang suy luận…",
   "正在执行 {0}…": "Đang chạy {0}…",
+  "正在打开：{0}": "Đang mở: {0}",
   "正在测速…": "Đang đo tốc độ…",
   "正在调用 {0}… ({1})": "Đang gọi {0}… ({1})",
   "步 · 改": " bước · Sửa ",

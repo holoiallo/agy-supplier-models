@@ -773,7 +773,8 @@
       .agy-supplier-codehead{display:flex;justify-content:space-between;align-items:center;padding:4px 10px;font-size:11px;color:var(--muted-foreground,#71717a);border-bottom:1px solid var(--border,rgba(128,128,128,.16));background:var(--secondary,rgba(128,128,128,.08))}
       .agy-supplier-body pre{margin:0;padding:9px 11px;overflow:auto;white-space:pre}
       .agy-supplier-body pre code{padding:0;background:none;font-size:12px;line-height:18px}
-      .agy-supplier-body a{color:var(--primary,#2563eb);text-decoration:underline;cursor:pointer}
+      .agy-supplier-body a,.agy-supplier-body .agy-supplier-file-link{color:var(--primary,#2563eb);text-decoration:underline;cursor:pointer}
+      .agy-supplier-body .agy-supplier-file-link{appearance:none!important;border:0!important;background:transparent!important;padding:0!important;margin:0!important;font:inherit!important;line-height:inherit!important;display:inline!important;text-align:left!important;word-break:break-all;box-shadow:none!important;user-select:none!important}
       .agy-supplier-actions{display:flex;gap:8px;align-items:center;min-height:18px;flex-wrap:wrap}
       .agy-supplier-action{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);cursor:pointer;font-size:11px;line-height:18px;border-radius:4px;padding:0 4px}
       .agy-supplier-action:hover{color:var(--foreground,inherit);background:var(--secondary,rgba(128,128,128,.12))}
@@ -1368,9 +1369,9 @@
 
   function buildLinkHtml(labelHtml, url) {
     if (/^file:\/\//i.test(url)) {
-      return `<a href="${escapeHtml(url)}" data-agy-supplier-file-link="true">${labelHtml}</a>`
+      return `<button type="button" class="agy-supplier-file-link" data-agy-supplier-file-link="${escapeHtml(url)}" title="${escapeHtml(url)}">${labelHtml}</button>`
     }
-    return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${labelHtml}</a>`
+    return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" data-agy-supplier-ext-link="true">${labelHtml}</a>`
   }
 
   function trimTrailingUrlPunct(rawUrl) {
@@ -1407,7 +1408,9 @@
       if (!url) return full
       return hold(buildLinkHtml(formatInlineLabel(label), url))
     })
-    work = work.replace(/(^|[\s(>：:，,;；、【「『（])((?:https?:\/\/|file:\/\/\/)[^\s<>"'`\x00]+)/gi, (full, prefix, rawUrl) => {
+    work = work.replace(/(^|[\s(>：:，,;；、【「『（])((?:https?:\/\/|file:\/\/\/)[^\s<>"'`\x00]+)/gi, (full, prefix, rawUrl, offset, src) => {
+      // Do not turn an unclosed Markdown link `[label](url` into a premature link mid-stream.
+      if (prefix === '(' && offset > 0 && src[offset - 1] === ']') return full
       const [cleanUrl, trailing] = trimTrailingUrlPunct(rawUrl)
       if (!cleanUrl || /^(?:https?:\/\/|file:\/\/\/)$/i.test(cleanUrl)) return full
       return `${prefix}${hold(buildLinkHtml(escapeHtml(cleanUrl), cleanUrl))}${trailing}`
@@ -3056,6 +3059,10 @@
       }
       return { ok: true, mixConfig: { ...state.mixConfig } }
     },
+    notify(text, isError = false) {
+      showLandingStatus(String(text || ''), Boolean(isError), { timeoutMs: 4000 })
+      return true
+    },
     state() {
       return { version: VERSION, conversationId: conversationId(), selected: state.selected, reasoning: state.reasoning, pendingReasoning: state.pendingReasoning, mixConfig: { ...state.mixConfig }, models: allModels().length, pending: [...state.pending], bridgeReady: state.bridgeReady, creating: state.creating }
     },
@@ -3075,6 +3082,7 @@
       document.removeEventListener('keydown', onKeyDown, true)
       document.removeEventListener('input', onInput, true)
       document.removeEventListener?.('mouseover', onMouseOver, true)
+      window.removeEventListener?.('mouseup', onMouseUp, true)
       window.removeEventListener('click', onClick, true)
       window.removeEventListener?.('popstate', onPopState)
       closeSubmenuPortal()
@@ -3348,15 +3356,7 @@
       }
       return
     }
-    const localLink = event.target.closest?.('a[data-agy-supplier-file-link], .agy-supplier-body a[href^="file://"], .agy-supplier-body a[href^="FILE://"]')
-    if (localLink) {
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      try {
-        globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'openLocalLink', url: localLink.getAttribute('href') || '' }))
-      } catch {}
-      return
-    }
+    if (handleSupplierLinkEvent(event)) return
     const copyTrace = event.target.closest?.('[data-agy-supplier-copy-trace]')
     if (copyTrace) {
       event.preventDefault()
@@ -3494,9 +3494,61 @@
     syncComposerGenerating()
   }
 
+  let lastLinkOpen = { url: '', at: 0 }
+  function handleSupplierLinkEvent(event, { fromMouseUp = false } = {}) {
+    const rawTarget = event.target
+    const targetEl = rawTarget?.nodeType === 3 ? rawTarget.parentElement : rawTarget
+    if (!targetEl?.closest) return false
+    const localLink = targetEl.closest('[data-agy-supplier-file-link], .agy-supplier-body a[href^="file://"], .agy-supplier-body a[href^="FILE://"]')
+    const extLink = !localLink ? targetEl.closest('.agy-supplier-body a[data-agy-supplier-ext-link]') : null
+    if (!localLink && !extLink) return false
+    let url = ''
+    let label = ''
+    if (localLink) {
+      const attr = localLink.getAttribute('data-agy-supplier-file-link')
+      url = (attr && attr !== 'true') ? attr : (localLink.getAttribute('href') || '')
+      label = String(localLink.textContent || url).trim()
+    } else if (extLink && ensureBindings()) {
+      const href = extLink.getAttribute('href') || ''
+      if (/^https?:\/\//i.test(href)) {
+        url = href
+        label = String(extLink.textContent || url).trim()
+      }
+    }
+    if (!url) return false
+    event.preventDefault()
+    event.stopPropagation?.()
+    event.stopImmediatePropagation()
+    const now = Date.now()
+    if (fromMouseUp) {
+      try {
+        const sel = globalThis.getSelection?.()
+        if (sel && sel.isCollapsed === false && String(sel).trim()) return true
+      } catch {}
+    } else if (lastLinkOpen.url === url && now - lastLinkOpen.at < 400) {
+      return true
+    }
+    lastLinkOpen = { url, at: now }
+    if (!ensureBindings()) {
+      showLandingStatus(t("供应商标记桥未连接，请重启 Antigravity 让插件 sidecar 完成注入。"), true, { timeoutMs: 4000 })
+      return true
+    }
+    try {
+      globalThis.__agySupplierBridge(JSON.stringify({ type: 'openLocalLink', url }))
+      showLandingStatus(t("正在打开：{0}", label.slice(0, 48)), false, { timeoutMs: 2500 })
+    } catch {}
+    return true
+  }
+
+  function onMouseUp(event) {
+    if (event.button !== 0) return
+    handleSupplierLinkEvent(event, { fromMouseUp: true })
+  }
+
   document.addEventListener('keydown', onKeyDown, true)
   document.addEventListener('input', onInput, true)
   document.addEventListener?.('mouseover', onMouseOver, true)
+  window.addEventListener?.('mouseup', onMouseUp, true)
   window.addEventListener('click', onClick, true)
   window.addEventListener?.('popstate', onPopState)
   let menuScheduled = false

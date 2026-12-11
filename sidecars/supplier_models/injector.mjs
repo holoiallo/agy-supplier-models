@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, extname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { appendToolRoundToProtocol, compactProtocolToolOutputs } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
@@ -192,12 +192,17 @@ const REVEAL_ONLY_EXTS = new Set([
   '.msi', '.msp', '.scr', '.com', '.hta', '.cpl', '.lnk',
 ])
 
+const BROWSER_HTML_EXTS = new Set(['.html', '.htm', '.xhtml', '.mhtml'])
+
 export function resolveLocalLinkTarget(rawUrl) {
   let parsed
   try {
     parsed = new URL(String(rawUrl || '').trim())
   } catch {
     return null
+  }
+  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    return { kind: 'web', url: parsed.href, openUrl: parsed.href, exists: true, revealOnly: false, isBrowser: true }
   }
   if (parsed.protocol !== 'file:') return null
   parsed.hash = ''
@@ -209,36 +214,109 @@ export function resolveLocalLinkTarget(rawUrl) {
     return null
   }
   if (!localPath || !existsSync(localPath)) {
-    return { path: localPath, exists: false, revealOnly: false }
+    return { kind: 'file', path: localPath, exists: false, revealOnly: false, isBrowser: false }
   }
-  const revealOnly = REVEAL_ONLY_EXTS.has(extname(localPath).toLowerCase())
-  return { path: localPath, exists: true, revealOnly }
+  const ext = extname(localPath).toLowerCase()
+  const revealOnly = REVEAL_ONLY_EXTS.has(ext)
+  const isBrowser = BROWSER_HTML_EXTS.has(ext)
+  return { kind: 'file', path: localPath, openUrl: pathToFileURL(localPath).href, exists: true, revealOnly, isBrowser }
 }
 
-export function openLocalLink(rawUrl, { platform = process.platform, spawnImpl = spawn } = {}) {
+function cleanChildEnv(extra = {}) {
+  const env = { ...process.env, ...extra }
+  delete env.ELECTRON_RUN_AS_NODE
+  return env
+}
+
+const WIN_SHELL_OPEN_SCRIPT = [
+  "$ErrorActionPreference='Stop'",
+  "$ProgressPreference='SilentlyContinue'",
+  '$sh = New-Object -ComObject Shell.Application',
+  '$target = $env:AGY_OPEN_TARGET',
+  '$url = $env:AGY_OPEN_URL',
+  "if ($env:AGY_OPEN_BROWSER -eq '1') {",
+  "  $prog = ''",
+  "  try { $prog = (Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.html\\UserChoice' -ErrorAction SilentlyContinue).ProgId } catch {}",
+  "  if (-not $prog -or $prog -eq 'MSEdgeHTM') {",
+  "    $edges = @(Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -notmatch '--type=' })",
+  "    $onlyNoWin = ($edges.Count -gt 0) -and -not ($edges | Where-Object { $_.CommandLine -notmatch '--no-startup-window' })",
+  '    if ($onlyNoWin) {',
+  '      $chrome = @("$env:ProgramFiles\\Google\\Chrome\\Application\\chrome.exe", "${env:ProgramFiles(x86)}\\Google\\Chrome\\Application\\chrome.exe", "$env:LOCALAPPDATA\\Google\\Chrome\\Application\\chrome.exe") | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1',
+  '      if ($chrome) {',
+  "        $sh.ShellExecute($chrome, $url, '', 'open', 1)",
+  '        exit 0',
+  '      }',
+  '    }',
+  '  }',
+  '}',
+  "$sh.ShellExecute($target, '', '', 'open', 1)",
+].join('\n')
+
+const WIN_SHELL_OPEN_ENCODED = Buffer.from(WIN_SHELL_OPEN_SCRIPT, 'utf16le').toString('base64')
+
+export function openLocalLink(rawUrl, { platform = process.platform, spawnImpl = spawn, log = console.error, onError } = {}) {
   const target = resolveLocalLinkTarget(rawUrl)
-  if (!target) return { ok: false, error: '仅支持打开本地 file:// 链接' }
+  if (!target) return { ok: false, error: '仅支持打开本地 file:// 或 http(s):// 链接' }
   if (!target.exists) return { ok: false, error: `本地路径不存在：${target.path}` }
-  const { path: localPath, revealOnly } = target
+  const targetValue = target.kind === 'web' ? target.url : target.path
+  const revealOnly = Boolean(target.revealOnly)
   try {
-    let child
+    let cmd = ''
+    let args = []
+    let opts = { detached: true, stdio: ['ignore', 'ignore', 'pipe'], env: cleanChildEnv() }
     if (platform === 'win32') {
       if (revealOnly) {
-        child = spawnImpl('explorer.exe', [`/select,${localPath}`], { detached: true, stdio: 'ignore', windowsHide: true })
+        cmd = 'explorer.exe'
+        args = [`/select,${targetValue}`]
       } else {
-        child = spawnImpl(
-          'powershell.exe',
-          ['-NoProfile', '-NonInteractive', '-Command', 'Start-Process -LiteralPath $env:AGY_OPEN_PATH'],
-          { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, AGY_OPEN_PATH: localPath } },
-        )
+        cmd = 'powershell.exe'
+        args = ['-NoProfile', '-NonInteractive', '-EncodedCommand', WIN_SHELL_OPEN_ENCODED]
+        opts = {
+          detached: false,
+          stdio: ['ignore', 'ignore', 'pipe'],
+          windowsHide: true,
+          env: cleanChildEnv({
+            AGY_OPEN_TARGET: targetValue,
+            AGY_OPEN_URL: target.openUrl || targetValue,
+            AGY_OPEN_BROWSER: target.isBrowser ? '1' : '0',
+          }),
+        }
       }
     } else if (platform === 'darwin') {
-      child = spawnImpl('open', revealOnly ? ['-R', localPath] : [localPath], { detached: true, stdio: 'ignore' })
+      cmd = 'open'
+      args = revealOnly ? ['-R', targetValue] : [targetValue]
     } else {
-      child = spawnImpl('xdg-open', [revealOnly ? dirname(localPath) : localPath], { detached: true, stdio: 'ignore' })
+      cmd = 'xdg-open'
+      args = [revealOnly ? dirname(targetValue) : targetValue]
     }
+    const child = spawnImpl(cmd, args, opts)
+    let errBuf = ''
+    child?.stderr?.on?.('data', chunk => { if (errBuf.length < 2000) errBuf += String(chunk) })
+    child?.stderr?.unref?.()
+    child?.on?.('error', err => {
+      const msg = err?.message || String(err)
+      log?.('[agy-supplier] openLocalLink error:', msg)
+      onError?.(msg)
+    })
+    child?.on?.('close', code => {
+      const trimmedErr = errBuf.trim()
+      if ((trimmedErr || (typeof code === 'number' && code !== 0)) && !revealOnly) {
+        const msg = trimmedErr || `exit ${code}`
+        log?.('[agy-supplier] openLocalLink exit error:', msg)
+        if (platform === 'win32' && cmd === 'powershell.exe') {
+          try {
+            const fb = spawnImpl('explorer.exe', [targetValue], { detached: true, stdio: 'ignore', env: cleanChildEnv() })
+            fb?.unref?.()
+            return
+          } catch {}
+        }
+        onError?.(msg)
+      }
+    })
     child?.unref?.()
-    return { ok: true, path: localPath, revealOnly }
+    return target.kind === 'web'
+      ? { ok: true, url: target.url, revealOnly: false }
+      : { ok: true, path: target.path, revealOnly }
   } catch (err) {
     return { ok: false, error: err?.message || String(err) }
   }
@@ -411,7 +489,19 @@ export function createSupplierInjector({
       return
     }
     if (payload.type === 'openLocalLink') {
-      openLocalLink(payload.url)
+      const notifyErr = msg => {
+        void evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify(msg || '打开链接失败')}, true)`).catch(() => {})
+      }
+      const res = openLocalLink(payload.url, {
+        log,
+        onError: msg => notifyErr(`打开链接失败：${msg}`),
+      })
+      if (!res.ok) {
+        log?.('[agy-supplier] openLocalLink failed:', res.error)
+        notifyErr(res.error)
+      } else {
+        log?.('[agy-supplier] openLocalLink:', res.url || res.path)
+      }
       return
     }
     const id = String(payload.requestId || '').slice(0, 80)

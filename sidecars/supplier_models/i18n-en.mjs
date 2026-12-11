@@ -91,6 +91,7 @@ export const EN = {
   "正在创建新的供应商会话…": "Creating new supplier conversation…",
   "正在思考…": "Thinking…",
   "正在执行 {0}…": "Running {0}…",
+  "正在打开：{0}": "Opening: {0}",
   "正在测速…": "Probing models…",
   "正在调用 {0}… ({1})": "Calling {0}… ({1})",
   "步 · 改": " steps · edited ",

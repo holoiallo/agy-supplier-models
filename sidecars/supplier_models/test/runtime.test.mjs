@@ -1497,20 +1497,35 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
 
       const body = env.doc.querySelector('.agy-supplier-body')
       const html = body.innerHTML
-      assert.ok(html.includes('<a href="file:///C:/Users/Administrator/output.mp4" data-agy-supplier-file-link="true">output.mp4</a>'))
-      assert.ok(html.includes('<a href="file:///C:/Users/Administrator/My Videos/demo (1).mp4" data-agy-supplier-file-link="true">视频目录</a>'))
-      assert.ok(html.includes('<a href="https://en.wikipedia.org/wiki/Foo_(bar)" target="_blank" rel="noopener noreferrer">Foo</a>'))
-      assert.ok(html.includes('<a href="https://example.com/a*b" target="_blank" rel="noopener noreferrer">https://example.com/a*b</a>.'))
-      assert.ok(html.includes('<a href="file:///C:/Users/Administrator/preview.png" data-agy-supplier-file-link="true">file:///C:/Users/Administrator/preview.png</a>。'))
+      assert.ok(html.includes('<button type="button" class="agy-supplier-file-link" data-agy-supplier-file-link="file:///C:/Users/Administrator/output.mp4" title="file:///C:/Users/Administrator/output.mp4">output.mp4</button>'))
+      assert.ok(html.includes('<button type="button" class="agy-supplier-file-link" data-agy-supplier-file-link="file:///C:/Users/Administrator/My Videos/demo (1).mp4" title="file:///C:/Users/Administrator/My Videos/demo (1).mp4">视频目录</button>'))
+      assert.ok(html.includes('<a href="https://en.wikipedia.org/wiki/Foo_(bar)" target="_blank" rel="noopener noreferrer" data-agy-supplier-ext-link="true">Foo</a>'))
+      assert.ok(html.includes('<a href="https://example.com/a*b" target="_blank" rel="noopener noreferrer" data-agy-supplier-ext-link="true">https://example.com/a*b</a>.'))
+      assert.ok(html.includes('<button type="button" class="agy-supplier-file-link" data-agy-supplier-file-link="file:///C:/Users/Administrator/preview.png" title="file:///C:/Users/Administrator/preview.png">file:///C:/Users/Administrator/preview.png</button>。'))
 
-      const fileAnchor = env.doc.createElement('a')
-      fileAnchor.setAttribute('href', 'file:///C:/Users/Administrator/output.mp4')
-      fileAnchor.setAttribute('data-agy-supplier-file-link', 'true')
-      body.appendChild(fileAnchor)
-      env.clickEl(fileAnchor)
+      const fileBtn = env.doc.createElement('button')
+      fileBtn.setAttribute('data-agy-supplier-file-link', 'file:///C:/Users/Administrator/output.mp4')
+      body.appendChild(fileBtn)
+      env.clickEl(fileBtn)
       const openCall = env.bridgeCalls.at(-1)
       assert.equal(openCall.type, 'openLocalLink')
       assert.equal(openCall.url, 'file:///C:/Users/Administrator/output.mp4')
+
+      const webAnchor = env.doc.createElement('a')
+      webAnchor.setAttribute('href', 'https://example.com/a*b')
+      webAnchor.setAttribute('data-agy-supplier-ext-link', 'true')
+      body.appendChild(webAnchor)
+      env.clickEl(webAnchor)
+      const webCall = env.bridgeCalls.at(-1)
+      assert.equal(webCall.type, 'openLocalLink')
+      assert.equal(webCall.url, 'https://example.com/a*b')
+
+      // Partial unclosed markdown link mid-stream must not create a premature broken button
+      await env.sendText('stream partial')
+      const reqId2 = env.bridgeCalls.at(-1).requestId
+      env.sandbox.__agySupplierHost.delta(reqId2, '目录：[demo](file:///C:/project/user_15317', 'convA')
+      const streamBodies = env.doc.querySelectorAll('.agy-supplier-body')
+      assert.equal(streamBodies.at(-1).innerHTML.includes('data-agy-supplier-file-link'), false)
     } finally {
       env.cleanup()
     }
