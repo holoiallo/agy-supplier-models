@@ -1433,4 +1433,139 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       env.cleanup()
     }
   })
+
+  it('supports selecting and syncing reasoning effort for orchestrator external executor', () => {
+    const catalog = [
+      {
+        id: 'p1',
+        name: 'workbuddy',
+        models: [
+          { ref: 'p1::glm-5.3', label: 'workbuddy / glm-5.3', provider: 'workbuddy', model: 'glm-5.3', reasoningEfforts: ['minimal', 'low', 'medium', 'high', 'max'] },
+          { ref: 'p1::dm-auto', label: 'workbuddy / dm-auto', provider: 'workbuddy', model: 'dm-auto', reasoningEfforts: [] },
+        ],
+      },
+    ]
+    const env = createHarness({ preferredLocale: 'zh-CN' })
+    try {
+      env.sandbox.__agySupplier.setCatalog(catalog)
+      const execTrigger = env.panel.querySelector('[data-agy-supplier-exec-trigger]')
+      env.clickEl(execTrigger)
+      const portal = env.doc.querySelector('[data-agy-supplier-portal]')
+      assert.ok(portal)
+
+      // 1. Select p1::glm-5.3 -> submenu stays open and displays inline effort strip for executor
+      env.clickEl(portal.querySelector('[data-agy-supplier-exec-item][data-ref="p1::glm-5.3"]'))
+      assert.equal(env.sandbox.__agySupplier.state().mixConfig.orchestratorExecutor, 'p1::glm-5.3')
+      const execEffortBtns = env.doc.querySelectorAll('[data-agy-supplier-portal] [data-agy-supplier-effort-scope="executor"]')
+      assert.deepEqual(execEffortBtns.map(b => b.textContent), ['默认', '极低', '低', '中', '高', '最高'])
+
+      // 2. Pick high -> updates mixConfig, sends bridge message, shows badge on execTrigger
+      env.clickEl(env.doc.querySelector('[data-agy-supplier-portal] [data-agy-supplier-effort-scope="executor"][data-agy-supplier-effort="high"]'))
+      assert.equal(env.sandbox.__agySupplier.state().mixConfig.orchestratorExecutorReasoning, 'high')
+      assert.equal(env.bridgeCalls.at(-1).orchestratorExecutorReasoning, 'high')
+      assert.equal(env.panel.querySelector('[data-agy-supplier-exec-trigger] [data-agy-supplier-effort-badge]')?.textContent, '高')
+
+      // 3. Switch to non-reasoning model -> clears unsupported effort and closes submenu
+      env.clickEl(env.doc.querySelector('[data-agy-supplier-portal] [data-agy-supplier-exec-item][data-ref="p1::dm-auto"]'))
+      assert.equal(env.sandbox.__agySupplier.state().mixConfig.orchestratorExecutor, 'p1::dm-auto')
+      assert.equal(env.sandbox.__agySupplier.state().mixConfig.orchestratorExecutorReasoning, undefined)
+      assert.equal(env.doc.querySelector('[data-agy-supplier-portal]'), null)
+
+      // 4. Sidecar setMixConfig push clearing reasoning resets local state
+      env.sandbox.__agySupplier.setMixConfig({ blindReviewMix: false, swarmMix: false, chatToolsMode: 'web_readonly', orchestratorExecutor: 'p1::glm-5.3', orchestratorExecutorReasoning: 'medium' })
+      assert.equal(env.sandbox.__agySupplier.state().mixConfig.orchestratorExecutorReasoning, 'medium')
+      env.sandbox.__agySupplier.setMixConfig({ blindReviewMix: false, swarmMix: false, chatToolsMode: 'web_readonly', orchestratorExecutor: 'p1::glm-5.3' })
+      assert.equal(env.sandbox.__agySupplier.state().mixConfig.orchestratorExecutorReasoning, undefined)
+    } finally {
+      env.cleanup()
+    }
+  })
+
+  it('renders file://, Windows path, and bare URL links and dispatches openLocalLink on click', async () => {
+    const env = createHarness()
+    try {
+      pickFirstSupplierModel(env)
+      await env.sendText('show links')
+      const reqId = env.bridgeCalls[0].requestId
+      const md = [
+        '视频：[output.mp4](file:///C:/Users/Administrator/output.mp4)',
+        '目录：[视频目录](C:\\Users\\Administrator\\My Videos\\demo (1).mp4)',
+        '维基：[Foo](https://en.wikipedia.org/wiki/Foo_(bar))',
+        '裸网址：https://example.com/a*b. 以及本地 file:///C:/Users/Administrator/preview.png。',
+      ].join('\n')
+      env.sandbox.__agySupplierHost.complete(reqId, md, 'convA')
+
+      const body = env.doc.querySelector('.agy-supplier-body')
+      const html = body.innerHTML
+      assert.ok(html.includes('<a href="file:///C:/Users/Administrator/output.mp4" data-agy-supplier-file-link="true">output.mp4</a>'))
+      assert.ok(html.includes('<a href="file:///C:/Users/Administrator/My Videos/demo (1).mp4" data-agy-supplier-file-link="true">视频目录</a>'))
+      assert.ok(html.includes('<a href="https://en.wikipedia.org/wiki/Foo_(bar)" target="_blank" rel="noopener noreferrer">Foo</a>'))
+      assert.ok(html.includes('<a href="https://example.com/a*b" target="_blank" rel="noopener noreferrer">https://example.com/a*b</a>.'))
+      assert.ok(html.includes('<a href="file:///C:/Users/Administrator/preview.png" data-agy-supplier-file-link="true">file:///C:/Users/Administrator/preview.png</a>。'))
+
+      const fileAnchor = env.doc.createElement('a')
+      fileAnchor.setAttribute('href', 'file:///C:/Users/Administrator/output.mp4')
+      fileAnchor.setAttribute('data-agy-supplier-file-link', 'true')
+      body.appendChild(fileAnchor)
+      env.clickEl(fileAnchor)
+      const openCall = env.bridgeCalls.at(-1)
+      assert.equal(openCall.type, 'openLocalLink')
+      assert.equal(openCall.url, 'file:///C:/Users/Administrator/output.mp4')
+    } finally {
+      env.cleanup()
+    }
+  })
+
+  it('retains prior prompt, tool trace summary, and error status in context after interrupted or failed turns', async () => {
+    const env = createHarness({
+      seedLocalStorage: {
+        'agySupplierHistory:convA': JSON.stringify([
+          {
+            id: 't_interrupted',
+            prompt: '创建一个三维微缩场景',
+            answer: '',
+            error: '连接已中断或页面已刷新，请求未完成',
+            nativeCountAtSend: 0,
+            pending: false,
+            tools: [
+              { name: 'write_file', args: { path: 'src/scene.js' }, status: 'ok', summary: '写入 src/scene.js' },
+              { name: 'run_command', args: { command: 'npm run build' }, status: 'ok', summary: 'exit=0' },
+            ],
+          },
+          {
+            id: 't_len_err',
+            prompt: '继续完善材质',
+            answer: '',
+            error: '响应已达到长度限制，请继续提问或缩小请求范围。',
+            nativeCountAtSend: 0,
+            pending: false,
+            tools: [],
+          },
+          {
+            id: 't_empty_stopped',
+            prompt: '取消的无输出消息',
+            answer: '',
+            stopped: true,
+            nativeCountAtSend: 0,
+            pending: false,
+          },
+        ]),
+      },
+    })
+    try {
+      pickFirstSupplierModel(env)
+      await env.sendText('继续')
+      const sent = env.bridgeCalls.at(-1).messages
+      assert.deepEqual(sent.map(m => m.role), ['user', 'assistant', 'user', 'assistant', 'user'])
+      assert.equal(sent[0].content, '创建一个三维微缩场景')
+      assert.match(sent[1].content, /write_file\(src\/scene\.js\)/)
+      assert.match(sent[1].content, /run_command\(npm run build\)/)
+      assert.match(sent[1].content, /连接已中断或页面已刷新/)
+      assert.equal(sent[2].content, '继续完善材质')
+      assert.match(sent[3].content, /响应已达到长度限制/)
+      assert.equal(sent[4].content, '继续')
+    } finally {
+      env.cleanup()
+    }
+  })
 })

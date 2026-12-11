@@ -5,7 +5,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
-import { compactProtocolToolOutputs, createSupplierInjector, parseWorkspacePath, resolveMaxChatToolTurns } from '../injector.mjs'
+import { compactProtocolToolOutputs, createSupplierInjector, openLocalLink, parseWorkspacePath, resolveLocalLinkTarget, resolveMaxChatToolTurns } from '../injector.mjs'
 import { loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from '../history_store.mjs'
 import { SIDE_PANEL_HTML, snapshotCoreFiles } from '../main.mjs'
 
@@ -168,6 +168,17 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
           if (text === 'truncated-tool') {
             choice.delta.tool_calls = [{ index: 0, id: 'truncated', function: { name: 'read_file', arguments: '{' } }]
           }
+          res.write(`data: ${JSON.stringify({ choices: [choice] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        if (text.startsWith('thinking-hit-length')) {
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          const recovered = text.includes('exhausted the output token limit while thinking')
+            || text.includes('hit the max output token limit while thinking')
+          const choice = recovered
+            ? { delta: { content: `Recovered effort=${parsed.reasoning_effort || ''}` }, finish_reason: 'stop' }
+            : { delta: { reasoning_content: 'huge thinking trace...' }, finish_reason: 'length' }
           res.write(`data: ${JSON.stringify({ choices: [choice] })}\n\n`)
           res.end('data: [DONE]\n\n')
           return
@@ -599,6 +610,8 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     assert.equal(resolveMaxChatToolTurns({ localConfigPath: path.join(tmpAppData, 'missing.json'), env: { AGY_SUPPLIER_MAX_CHAT_TOOL_TURNS: '55' } }), 55)
     assert.equal(resolveMaxChatToolTurns({ localConfigPath: tmpCfg, env: { AGY_SUPPLIER_MAX_CHAT_TOOL_TURNS: '55' } }), 45)
     assert.equal(resolveMaxChatToolTurns({ mixCfg: { maxChatToolTurns: 60 }, localConfigPath: tmpCfg, env: {} }), 60)
+    assert.equal(resolveMaxChatToolTurns({ mixCfg: { maxChatToolTurns: -1 }, localConfigPath: tmpCfg, env: {} }), -1)
+    assert.equal(resolveMaxChatToolTurns({ payloadMax: 'unlimited', mixCfg: { maxChatToolTurns: 60 }, localConfigPath: tmpCfg, env: {} }), -1)
     assert.equal(resolveMaxChatToolTurns({ payloadMax: 999, mixCfg: { maxChatToolTurns: 60 }, localConfigPath: tmpCfg, env: {} }), 100)
 
     const wsDir = path.join(tmpAppData, 'ws-wrap')
@@ -702,5 +715,66 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     }
     const noWsEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r_no_ws"'))
     assert.ok(noWsEv && noWsEv.expr.includes('未检测到已打开的工作目录'))
+  })
+
+  it('validates and safely opens file:// local links without executing scripts/binaries', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-local-link-'))
+    const mp4 = path.join(tmp, 'demo video (1).mp4')
+    const bat = path.join(tmp, 'run.bat')
+    fs.writeFileSync(mp4, 'fake')
+    fs.writeFileSync(bat, '@echo off')
+    try {
+      assert.equal(resolveLocalLinkTarget('https://example.com'), null)
+      assert.equal(resolveLocalLinkTarget('javascript:alert(1)'), null)
+
+      const mp4Url = `file:///${mp4.replace(/\\/g, '/')}#L10`
+      const resolved = resolveLocalLinkTarget(mp4Url)
+      assert.equal(resolved.exists, true)
+      assert.equal(resolved.revealOnly, false)
+      assert.equal(path.resolve(resolved.path), path.resolve(mp4))
+
+      const calls = []
+      const fakeSpawn = (cmd, args, opts) => {
+        calls.push({ cmd, args, opts })
+        return { unref() {} }
+      }
+      const openMedia = openLocalLink(mp4Url, { platform: 'win32', spawnImpl: fakeSpawn })
+      assert.equal(openMedia.ok, true)
+      assert.equal(calls[0].cmd, 'powershell.exe')
+      assert.equal(path.resolve(calls[0].opts.env.AGY_OPEN_PATH), path.resolve(mp4))
+
+      const batUrl = `file:///${bat.replace(/\\/g, '/')}`
+      const openExe = openLocalLink(batUrl, { platform: 'win32', spawnImpl: fakeSpawn })
+      assert.equal(openExe.ok, true)
+      assert.equal(openExe.revealOnly, true)
+      assert.equal(calls[1].cmd, 'explorer.exe')
+      assert.ok(calls[1].args[0].startsWith('/select,'))
+
+      const missing = openLocalLink(`file:///${path.join(tmp, 'missing.mp4').replace(/\\/g, '/')}`, { platform: 'win32', spawnImpl: fakeSpawn })
+      assert.equal(missing.ok, false)
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('recovers from thinking-only max_tokens truncation by lowering reasoning effort', async () => {
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete', requestId: 'r_think_len', conversationId: 'convThinkLen',
+          ref: 'p1::m1', toolsMode: 'web_readonly', reasoning: 'xhigh',
+          messages: [{ role: 'user', content: 'thinking-hit-length' }],
+        }),
+      },
+    })
+    for (let i = 0; i < 100 && !evalLog.some(x => x.kind === 'complete' && x.expr.includes('"r_think_len"')); i++) {
+      await new Promise(resolve => setTimeout(resolve, 15))
+    }
+    const doneEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r_think_len"'))
+    assert.ok(doneEv, 'should recover after thinking-only length truncation')
+    assert.ok(doneEv.expr.includes('Recovered effort=low'))
   })
 })

@@ -141,6 +141,7 @@ export const EN = {
   "外接执行": "External Executor",
   "外接执行与权限": "External Executor & Permissions",
   "默认执行模型": "Default Executor",
+  "默认执行模型的思考强度": "Reasoning depth for default executor",
   "自动选择（左下角切换）": "Auto (switch in bottom-left)",
   "点击切换思考深度": "Click to change thinking depth",
   "详情": "Details",
@@ -149,6 +150,8 @@ export const EN = {
   "已合入主工作区并清理 worktree": "Merged into main workspace & cleaned worktree",
   "合入冲突": "Merge conflict",
   "暂无输出内容": "No output yet",
+  "不限": "Unlimited",
+  "不限工具调用轮次（内置防死循环保护）": "Unlimited tool rounds (with repeat-loop guard)",
 }
 
 export const EN_DIAGNOSTICS = {
@@ -196,6 +199,8 @@ export const EN_DIAGNOSTICS = {
   "安全策略拦截：重定向到内网或本地地址 ({0})": "Blocked by security policy: redirect to private or loopback address ({0})",
   "已达到工具调用轮次上限，请缩小请求范围或继续提问。": "Reached the tool call turn limit. Narrow the scope or send a follow-up.",
   "已达到本轮工具调用上限（{0} 轮），可回复「继续」接着执行。": "Reached the tool call limit for this turn ({0} rounds). Reply \"continue\" to keep going.",
+  "响应已达到长度限制，可回复「继续」接着输出。": "Response reached the output length limit. Reply \"continue\" to keep going.",
+  "检测到连续重复工具调用，已停止继续空转。": "Stopped due to repeated identical tool calls.",
   "已连接上游，等待模型输出首字… ({0})": "Connected to upstream, waiting for first token… ({0})",
   "已连接上游，等待首字（中转站保活中 · 已等待 {0}）": "Connected to upstream, waiting for first token (relay keepalive · {0})",
   "执行失败": "Execution failed",

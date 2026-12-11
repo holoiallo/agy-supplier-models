@@ -4,9 +4,9 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
-import { clearMemorySessionsForTest, continueSupplierAgent, getAgentSession, listAgentSessions, runSupplierAgent } from '../agent.mjs'
+import { clearMemorySessionsForTest, continueSupplierAgent, createAgentSession, getAgentSession, listAgentSessions, runSupplierAgent } from '../agent.mjs'
 import { buildSafeEnv, checkCommandPolicy, createToolExecutor, resolveSafePath } from '../agent_tools.mjs'
-import { loadActiveWorkspace, readHostPermissions, resolveEffectivePermissions, saveActiveWorkspace } from '../mix_settings.mjs'
+import { loadActiveWorkspace, readHostPermissions, resolveEffectivePermissions, saveActiveWorkspace, saveMixConfig } from '../mix_settings.mjs'
 import { resolveModelRef } from '../provider.mjs'
 
 let server
@@ -347,10 +347,11 @@ describe('agent_tools.mjs path sandboxing and permission modes', () => {
 
     const effDefault = resolveEffectivePermissions({}, { hostConfigPath: hostCfg })
     assert.equal(effDefault.allowExternalPaths, true)
-    const effRoles = resolveEffectivePermissions({ followHostPermissions: false, orchestratorPlanner: 'p1::m1', orchestratorExecutor: 'p2::m2' }, { hostConfigPath: hostCfg })
+    const effRoles = resolveEffectivePermissions({ followHostPermissions: false, orchestratorPlanner: 'p1::m1', orchestratorExecutor: 'p2::m2', orchestratorExecutorReasoning: 'high' }, { hostConfigPath: hostCfg })
     assert.equal(effRoles.allowExternalPaths, false)
     assert.equal(effRoles.planner, 'p1::m1')
     assert.equal(effRoles.executor, 'p2::m2')
+    assert.equal(effRoles.executorReasoning, 'high')
 
     saveActiveWorkspace(work, activeWsStore)
     assert.equal(loadActiveWorkspace(activeWsStore), work)
@@ -539,5 +540,36 @@ describe('provider.mjs resolveModelRef and agent.mjs 4-protocol tool loops', () 
     assert.equal(malformedRes.answer, 'Recovered: YES')
 
     fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('inherits orchestratorExecutorReasoning in createAgentSession unless explicit reasoning is given', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-exec-effort-'))
+    const mixStore = path.join(tmp, 'mix.json')
+    const sessDir = path.join(tmp, 'sessions')
+    const prevStore = process.env.AGY_SUPPLIER_MIX_STORE
+    const prevSessDir = process.env.AGY_SUPPLIER_SESSIONS_DIR
+    process.env.AGY_SUPPLIER_MIX_STORE = mixStore
+    process.env.AGY_SUPPLIER_SESSIONS_DIR = sessDir
+    try {
+      saveMixConfig({ orchestratorExecutor: 'oai::m-exec', orchestratorExecutorReasoning: 'xhigh' }, mixStore, { rulePath: path.join(tmp, 'AGENTS.md') })
+      const providers = [
+        { id: 'oai', name: 'OAI', protocol: 'openai', baseUrl: baseUrl, apiKey: 'k', models: ['m-exec', 'm-other'] },
+      ]
+      const sInherited = await createAgentSession({ ref: 'oai::m-exec', task: 'check', cwd: tmp, providers })
+      assert.equal(sInherited.reasoning, 'xhigh')
+
+      const sExplicit = await createAgentSession({ ref: 'oai::m-exec', task: 'check', cwd: tmp, reasoning: 'low', providers })
+      assert.equal(sExplicit.reasoning, 'low')
+
+      const sOther = await createAgentSession({ ref: 'oai::m-other', task: 'check', cwd: tmp, providers })
+      assert.equal(sOther.reasoning, '')
+    } finally {
+      clearMemorySessionsForTest()
+      if (prevStore === undefined) delete process.env.AGY_SUPPLIER_MIX_STORE
+      else process.env.AGY_SUPPLIER_MIX_STORE = prevStore
+      if (prevSessDir === undefined) delete process.env.AGY_SUPPLIER_SESSIONS_DIR
+      else process.env.AGY_SUPPLIER_SESSIONS_DIR = prevSessDir
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })

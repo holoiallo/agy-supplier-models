@@ -13,13 +13,18 @@ export function defaultExecutorRulePath() {
 export function buildExecutorRuleMarkdown(mixCfg) {
   const ref = String(mixCfg?.orchestratorExecutor || '').trim()
   if (!ref) return ''
+  const effort = EXECUTOR_REASONING_EFFORTS.has(String(mixCfg?.orchestratorExecutorReasoning || '').trim())
+    ? String(mixCfg.orchestratorExecutorReasoning).trim()
+    : ''
+  const effortNote = effort ? `（思考强度：\`${effort}\`）` : ''
+  const reasoningArg = effort ? `, reasoning: "${effort}"` : ''
   return [
     '# 外接执行模型自动委派规则（agy-supplier-models）',
     '',
-    `用户已在左下角模型面板「外接执行」中指定默认第三方执行模型：\`${ref}\`。`,
+    `用户已在左下角模型面板「外接执行」中指定默认第三方执行模型：\`${ref}\`${effortNote}。`,
     '',
     '执行规范：',
-    `1. 对于需要扫描目录、阅读多个文件、检索代码、编写/修改代码或运行命令的任务，由你负责规划拆解与最终审核，并**主动优先**通过 MCP 服务 \`agy-supplier-models_supplier_models\` 的 \`supplier_agent_run\`（或多个独立子任务并发用 \`supplier_agent_start\` + \`supplier_agent_wait\` + \`supplier_agent_merge\`）将具体执行委派给 \`ref: "${ref}"\`（只读查看/调研传 \`mode: "read_only"\`，修改代码传 \`mode: "workspace_write"\`，不传 \`cwd\` 默认跟随当前工作区）。`,
+    `1. 对于需要扫描目录、阅读多个文件、检索代码、编写/修改代码或运行命令的任务，由你负责规划拆解与最终审核，并**主动优先**通过 MCP 服务 \`agy-supplier-models_supplier_models\` 的 \`supplier_agent_run\`（或多个独立子任务并发用 \`supplier_agent_start\` + \`supplier_agent_wait\` + \`supplier_agent_merge\`）将具体执行委派给 \`ref: "${ref}"\`（只读查看/调研传 \`mode: "read_only"\`，修改代码传 \`mode: "workspace_write"\`，不传 \`cwd\` 默认跟随当前工作区${reasoningArg}）。`,
     '2. 简单事实问答、纯文字对话或单步闲聊可直接回答，无需强行委派。',
     '3. 若该模型冷却或调用失败，可先调 `supplier_list_models` 换用其他健康模型或回退原生工具，并在回复中简要说明。',
     '4. 防套娃：若当前环境无 `agy-supplier-models_supplier_models` MCP 工具或本身已处于受委派子任务，请直接完成本职工作。',
@@ -106,11 +111,39 @@ export function saveActiveWorkspace(cwd, storePath = defaultActiveWorkspacePath(
 }
 
 const CHAT_TOOLS_MODES = new Set(['off', 'web_readonly', 'full'])
+export const EXECUTOR_REASONING_EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 export const DEFAULT_MAX_CHAT_TOOL_TURNS = 30
 export const MAX_CHAT_TOOL_TURNS_CEILING = 100
+export const UNLIMITED_CHAT_TOOL_TURNS = -1
+
+export function normalizeExecutorReasoning(raw) {
+  const clean = String(raw || '').trim()
+  return EXECUTOR_REASONING_EFFORTS.has(clean) ? clean : ''
+}
+
+export function pickMixConfigPatch(data) {
+  if (!data || typeof data !== 'object') return {}
+  return {
+    ...(typeof data.blindReviewMix === 'boolean' ? { blindReviewMix: data.blindReviewMix } : {}),
+    ...(typeof data.swarmMix === 'boolean' ? { swarmMix: data.swarmMix } : {}),
+    ...(data.chatToolsMode ? { chatToolsMode: String(data.chatToolsMode) } : {}),
+    ...(data.maxChatToolTurns !== undefined ? { maxChatToolTurns: data.maxChatToolTurns } : {}),
+    ...(typeof data.defaultWorkspace === 'string' ? { defaultWorkspace: data.defaultWorkspace } : {}),
+    ...(typeof data.followHostPermissions === 'boolean' ? { followHostPermissions: data.followHostPermissions } : {}),
+    ...(typeof data.allowExternalPaths === 'boolean' ? { allowExternalPaths: data.allowExternalPaths } : {}),
+    ...(typeof data.orchestratorWorktree === 'boolean' ? { orchestratorWorktree: data.orchestratorWorktree } : {}),
+    ...(typeof data.orchestratorPlanner === 'string' ? { orchestratorPlanner: data.orchestratorPlanner } : {}),
+    ...(typeof data.orchestratorExecutor === 'string' ? { orchestratorExecutor: data.orchestratorExecutor } : {}),
+    ...(typeof data.orchestratorExecutorReasoning === 'string' ? { orchestratorExecutorReasoning: data.orchestratorExecutorReasoning } : {}),
+    ...(Array.isArray(data.blindReviewPreferred) ? { blindReviewPreferred: data.blindReviewPreferred } : {}),
+    ...(Array.isArray(data.swarmPreferred) ? { swarmPreferred: data.swarmPreferred } : {}),
+    ...(Array.isArray(data.excludeFromAutoMix) ? { excludeFromAutoMix: data.excludeFromAutoMix } : {}),
+  }
+}
 
 export function clampChatToolTurns(raw) {
   if (raw === undefined || raw === null || raw === '') return 0
+  if (raw === -1 || raw === '-1' || String(raw).trim().toLowerCase() === 'unlimited') return UNLIMITED_CHAT_TOOL_TURNS
   const n = Number(raw)
   if (!Number.isFinite(n) || n < 1) return 0
   return Math.max(1, Math.min(MAX_CHAT_TOOL_TURNS_CEILING, Math.floor(n)))
@@ -130,6 +163,7 @@ export function normalizeMixConfig(raw) {
   const defaultWorkspace = typeof raw?.defaultWorkspace === 'string' ? raw.defaultWorkspace.trim() : ''
   const orchestratorPlanner = typeof raw?.orchestratorPlanner === 'string' ? raw.orchestratorPlanner.trim() : ''
   const orchestratorExecutor = typeof raw?.orchestratorExecutor === 'string' ? raw.orchestratorExecutor.trim() : ''
+  const orchestratorExecutorReasoning = normalizeExecutorReasoning(raw?.orchestratorExecutorReasoning)
   return {
     blindReviewMix: Boolean(raw?.blindReviewMix),
     swarmMix: Boolean(raw?.swarmMix),
@@ -140,6 +174,7 @@ export function normalizeMixConfig(raw) {
     ...(typeof raw?.orchestratorWorktree === 'boolean' ? { orchestratorWorktree: raw.orchestratorWorktree } : {}),
     ...(orchestratorPlanner ? { orchestratorPlanner } : {}),
     ...(orchestratorExecutor ? { orchestratorExecutor } : {}),
+    ...(orchestratorExecutorReasoning ? { orchestratorExecutorReasoning } : {}),
     ...(maxChatToolTurns ? { maxChatToolTurns } : {}),
     ...(defaultWorkspace ? { defaultWorkspace } : {}),
     ...(blindReviewPreferred.length ? { blindReviewPreferred } : {}),
@@ -155,7 +190,8 @@ export function resolveEffectivePermissions(mixCfg, { hostConfigPath = defaultHo
   const isolateWorktree = mixCfg?.orchestratorWorktree !== false
   const planner = typeof mixCfg?.orchestratorPlanner === 'string' ? mixCfg.orchestratorPlanner.trim() : ''
   const executor = typeof mixCfg?.orchestratorExecutor === 'string' ? mixCfg.orchestratorExecutor.trim() : ''
-  return { host, followHostPermissions, allowExternalPaths, isolateWorktree, planner, executor }
+  const executorReasoning = normalizeExecutorReasoning(mixCfg?.orchestratorExecutorReasoning)
+  return { host, followHostPermissions, allowExternalPaths, isolateWorktree, planner, executor, executorReasoning }
 }
 
 export function loadMixConfig(storePath = defaultMixStore()) {

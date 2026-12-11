@@ -96,16 +96,32 @@ describe('provider.mjs catalog and endpoint normalization', () => {
     fs.writeFileSync(shared, JSON.stringify({
       providers: [{
         id: 'pt', name: 'PowerTools', protocol: 'openai', baseUrl: 'https://api.ex.com/v1', apiKey: 'k',
-        models: ['m1', 'm2'],
-        modelMeta: { m1: { maxTokens: 4096, displayName: 'Model One' } },
+        maxTokens: 8192,
+        models: ['m1', 'm2', 'm3'],
+        modelMeta: {
+          m1: { maxTokens: 4096, displayName: 'Model One' },
+          m3: { maxTokens: 0 },
+        },
       }],
     }))
     const catalog = loadCatalog({ localStore: local, sharedStore: shared })
     const m1 = findModel('pt::m1', catalog)
     const m2 = findModel('pt::m2', catalog)
+    const m3 = findModel('pt::m3', catalog)
     assert.equal(m1.maxTokens, 4096)
     assert.equal(m1.meta.displayName, 'Model One')
-    assert.equal(m2.maxTokens, undefined)
+    assert.equal(m2.maxTokens, 8192)
+    assert.equal(m3.maxTokens, undefined)
+
+    fs.writeFileSync(local, JSON.stringify({
+      providers: [{
+        id: 'pt', name: 'PowerTools', protocol: 'openai', baseUrl: 'https://api.ex.com/v1', apiKey: 'k',
+        maxTokens: 0,
+        models: ['m2'],
+      }],
+    }))
+    const overridden = loadCatalog({ localStore: local, sharedStore: shared })
+    assert.equal(findModel('pt::m2', overridden).maxTokens, undefined)
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 

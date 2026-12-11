@@ -173,18 +173,25 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     const store = path.join(tmp, 'mix.json')
     const rulePath = path.join(tmp, 'rules', 'AGENTS.md')
 
-    saveMixConfig({ orchestratorExecutor: 'prov_42c8cfeeef70::glm-5.3' }, store, { rulePath })
+    saveMixConfig({ orchestratorExecutor: 'prov_42c8cfeeef70::glm-5.3', orchestratorExecutorReasoning: 'high' }, store, { rulePath })
     assert.equal(fs.existsSync(rulePath), true)
     const content = fs.readFileSync(rulePath, 'utf8')
     assert.match(content, /prov_42c8cfeeef70::glm-5\.3/)
+    assert.match(content, /思考强度：`high`/)
+    assert.match(content, /reasoning: "high"/)
     assert.match(content, /supplier_agent_run/)
+
+    saveMixConfig({ orchestratorExecutorReasoning: '' }, store, { rulePath })
+    const noEffortContent = fs.readFileSync(rulePath, 'utf8')
+    assert.doesNotMatch(noEffortContent, /reasoning:/)
 
     saveMixConfig({ orchestratorExecutor: '' }, store, { rulePath })
     assert.equal(fs.existsSync(rulePath), false)
 
-    const direct = syncExecutorRuleFile({ orchestratorExecutor: 'wb::m1' }, rulePath)
+    const direct = syncExecutorRuleFile({ orchestratorExecutor: 'wb::m1', orchestratorExecutorReasoning: 'invalid' }, rulePath)
     assert.equal(direct.active, true)
     assert.equal(fs.existsSync(rulePath), true)
+    assert.doesNotMatch(fs.readFileSync(rulePath, 'utf8'), /invalid/)
 
     fs.rmSync(tmp, { recursive: true, force: true })
   })

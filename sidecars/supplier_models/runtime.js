@@ -106,12 +106,12 @@
     if (!keys.length) return []
     return [EFFORT_CATALOG[''], ...keys.map(k => EFFORT_CATALOG[k])]
   }
-  const effortsForProvider = provider => {
-    const models = Array.isArray(provider?.models) ? provider.models : []
-    if (!models.length) return []
-    if (models.length === 1) return effortsForModel(models[0])
+  const effortsForModels = models => {
+    const list = Array.isArray(models) ? models : []
+    if (!list.length) return []
+    if (list.length === 1) return effortsForModel(list[0])
     const union = new Set()
-    for (const m of models) {
+    for (const m of list) {
       for (const opt of effortsForModel(m)) {
         if (opt.value) union.add(opt.value)
       }
@@ -119,6 +119,7 @@
     if (!union.size) return []
     return [EFFORT_CATALOG[''], ...EFFORT_ORDER.filter(k => union.has(k)).map(k => EFFORT_CATALOG[k])]
   }
+  const effortsForProvider = provider => effortsForModels(provider?.models)
   const normalizeEffortForModel = (value, model) => {
     const v = String(value || '')
     if (!v) return ''
@@ -550,16 +551,22 @@
       syncHistoryToSidecar(convId, compact, !compact.some(t => t.pending))
     }
   }
+  const cleanExecutorEffort = raw => {
+    const v = String(raw || '').trim()
+    return EFFORT_ORDER.includes(v) ? v : ''
+  }
   function loadMixConfigLocal() {
     try {
       const parsed = JSON.parse(localStorage.getItem(MIX_KEY) || '{}')
       const mode = CHAT_TOOLS.some(t => t.value === parsed?.chatToolsMode) ? parsed.chatToolsMode : 'web_readonly'
       const exec = typeof parsed?.orchestratorExecutor === 'string' ? parsed.orchestratorExecutor.trim() : ''
+      const execEffort = cleanExecutorEffort(parsed?.orchestratorExecutorReasoning)
       return {
         blindReviewMix: Boolean(parsed?.blindReviewMix),
         swarmMix: Boolean(parsed?.swarmMix),
         chatToolsMode: mode,
         ...(exec ? { orchestratorExecutor: exec } : {}),
+        ...(execEffort ? { orchestratorExecutorReasoning: execEffort } : {}),
       }
     } catch {
       return { blindReviewMix: false, swarmMix: false, chatToolsMode: 'web_readonly' }
@@ -570,11 +577,15 @@
     const exec = typeof cfg?.orchestratorExecutor === 'string'
       ? cfg.orchestratorExecutor.trim()
       : (typeof state.mixConfig?.orchestratorExecutor === 'string' ? state.mixConfig.orchestratorExecutor.trim() : '')
+    const execEffort = typeof cfg?.orchestratorExecutorReasoning === 'string'
+      ? cleanExecutorEffort(cfg.orchestratorExecutorReasoning)
+      : cleanExecutorEffort(state.mixConfig?.orchestratorExecutorReasoning)
     const next = {
       blindReviewMix: Boolean(cfg?.blindReviewMix),
       swarmMix: Boolean(cfg?.swarmMix),
       chatToolsMode: mode,
       ...(exec ? { orchestratorExecutor: exec } : {}),
+      ...(execEffort ? { orchestratorExecutorReasoning: execEffort } : {}),
     }
     state.mixConfig = next
     try { localStorage.setItem(MIX_KEY, JSON.stringify(next)) } catch {}
@@ -582,9 +593,45 @@
   }
   function setOrchestratorExecutor(ref) {
     const clean = String(ref || '').trim()
-    const next = saveMixConfigLocal({ ...state.mixConfig, orchestratorExecutor: clean })
-    try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'setMixConfig', ...next, orchestratorExecutor: clean })) } catch {}
+    const model = clean ? modelByRef(clean) : null
+    const nextEffort = clean ? normalizeEffortForModel(state.mixConfig?.orchestratorExecutorReasoning || '', model) : ''
+    const next = saveMixConfigLocal({
+      ...state.mixConfig,
+      orchestratorExecutor: clean,
+      orchestratorExecutorReasoning: nextEffort,
+    })
+    try {
+      globalThis.__agySupplierBridge?.(JSON.stringify({
+        type: 'setMixConfig',
+        ...next,
+        orchestratorExecutor: clean,
+        orchestratorExecutorReasoning: nextEffort,
+      }))
+    } catch {}
+    if (clean && model && effortsForModel(model).length > 0) {
+      state.openSubmenu = { kind: 'executor' }
+      refreshMenu(true)
+      renderSubmenuPortal(document.querySelector('[data-agy-supplier-exec-trigger]'))
+      return
+    }
     closeSubmenuPortal()
+    refreshMenu(true)
+  }
+  function setOrchestratorExecutorReasoning(effort) {
+    const curExec = String(state.mixConfig?.orchestratorExecutor || '').trim()
+    const model = curExec ? modelByRef(curExec) : null
+    const cleanEffort = normalizeEffortForModel(effort, model)
+    const next = saveMixConfigLocal({
+      ...state.mixConfig,
+      orchestratorExecutorReasoning: cleanEffort,
+    })
+    try {
+      globalThis.__agySupplierBridge?.(JSON.stringify({
+        type: 'setMixConfig',
+        ...next,
+        orchestratorExecutorReasoning: cleanEffort,
+      }))
+    } catch {}
     refreshMenu(true)
   }
   function toggleMixConfig(key) {
@@ -692,13 +739,13 @@
       .agy-sup-portal-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px 5px;font-size:11px;font-weight:600;color:var(--muted-foreground,#71717a);border-bottom:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));margin-bottom:2px}
       .agy-sup-inline-effort{padding:5px 7px 6px;margin:2px 2px 4px;border-radius:7px;background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 7%,transparent));display:flex;flex-direction:column;gap:4px}
       .agy-sup-inline-effort-head{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--muted-foreground,#71717a)}
-      [data-agy-supplier-exec-item]{appearance:none;border:0;background:transparent;color:inherit;text-align:left;width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:7px;cursor:pointer;font-size:12.5px;line-height:17px}
+      [data-agy-supplier-exec-item]{appearance:none;border:0;background:transparent;color:inherit;text-align:left;width:100%;display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:7px;cursor:pointer;font-size:12.5px;line-height:17px}
       [data-agy-supplier-exec-item]:hover,[data-agy-supplier-exec-item][data-active="true"]{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent))}
       [data-agy-supplier-suppress-native-check]{display:none!important}
       [data-agy-supplier-item]{appearance:none;border:0;background:transparent;color:inherit;text-align:left;width:100%;display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:7px;cursor:pointer;font-size:13px;line-height:18px;outline:none;transition:background-color .12s ease}
       [data-agy-supplier-item]:hover,[data-agy-supplier-item][data-active="true"]{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent));color:var(--foreground,inherit)}
-      [data-agy-supplier-item] .model{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-      [data-agy-supplier-item] .tick{width:14px;flex:none;text-align:center;color:var(--foreground,inherit);font-size:12px;font-weight:600}
+      [data-agy-supplier-item] .model,[data-agy-supplier-exec-item] .model{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      [data-agy-supplier-item] .tick,[data-agy-supplier-exec-item] .tick{width:14px;flex:none;text-align:center;color:var(--foreground,inherit);font-size:12px;font-weight:600}
       [data-agy-supplier-menu] :is(button):focus-visible{outline:2px solid var(--ring,color-mix(in srgb,var(--foreground,#888) 45%,transparent));outline-offset:1px}
       [data-agy-supplier-empty]{padding:8px;font-size:12px;color:var(--muted-foreground,#71717a);line-height:18px}
       [data-agy-supplier-hide-empty="true"]{display:none!important}
@@ -726,7 +773,7 @@
       .agy-supplier-codehead{display:flex;justify-content:space-between;align-items:center;padding:4px 10px;font-size:11px;color:var(--muted-foreground,#71717a);border-bottom:1px solid var(--border,rgba(128,128,128,.16));background:var(--secondary,rgba(128,128,128,.08))}
       .agy-supplier-body pre{margin:0;padding:9px 11px;overflow:auto;white-space:pre}
       .agy-supplier-body pre code{padding:0;background:none;font-size:12px;line-height:18px}
-      .agy-supplier-body a{color:var(--primary,#2563eb);text-decoration:underline}
+      .agy-supplier-body a{color:var(--primary,#2563eb);text-decoration:underline;cursor:pointer}
       .agy-supplier-actions{display:flex;gap:8px;align-items:center;min-height:18px;flex-wrap:wrap}
       .agy-supplier-action{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);cursor:pointer;font-size:11px;line-height:18px;border-radius:4px;padding:0 4px}
       .agy-supplier-action:hover{color:var(--foreground,inherit);background:var(--secondary,rgba(128,128,128,.12))}
@@ -924,9 +971,11 @@
     document.querySelectorAll('[data-agy-supplier-portal]').forEach(el => el.remove())
   }
 
-  function buildInlineEffortStrip(options) {
+  function buildInlineEffortStrip(options, { activeValue, scope = '' } = {}) {
     if (!Array.isArray(options) || !options.length) return null
-    const rawActive = state.selected ? (state.reasoning || '') : (state.pendingReasoning ?? '')
+    const rawActive = activeValue !== undefined
+      ? activeValue
+      : (state.selected ? (state.reasoning || '') : (state.pendingReasoning ?? ''))
     const activeEffort = options.some(option => option.value === rawActive) ? rawActive : ''
     const wrap = document.createElement('div')
     wrap.className = 'agy-sup-inline-effort'
@@ -947,6 +996,7 @@
       const button = document.createElement('button')
       button.type = 'button'
       button.setAttribute('data-agy-supplier-effort', option.value)
+      if (scope) button.setAttribute('data-agy-supplier-effort-scope', scope)
       if (activeEffort === option.value) button.setAttribute('data-active', 'true')
       button.textContent = option.label
       if (option.hint) button.title = option.hint
@@ -1030,21 +1080,38 @@
       portal.appendChild(head)
 
       const curExec = String(state.mixConfig?.orchestratorExecutor || '')
-      const addExecItem = (ref, label) => {
+      const curExecModel = curExec ? modelByRef(curExec) : null
+      const curExecEffort = normalizeEffortForModel(state.mixConfig?.orchestratorExecutorReasoning || '', curExecModel)
+      let hasSelectedExec = false
+      const addExecItem = (ref, label, modelObj = null) => {
+        const isActive = curExec === ref
         const b = document.createElement('button')
         b.type = 'button'
         b.setAttribute('role', 'menuitem')
         b.setAttribute('data-agy-supplier-exec-item', '')
         b.setAttribute('data-ref', ref)
-        if (curExec === ref) b.setAttribute('data-active', 'true')
+        if (isActive) b.setAttribute('data-active', 'true')
         const s = document.createElement('span')
         s.className = 'model'
         s.textContent = label
+        b.appendChild(s)
+        const effortOpts = modelObj ? effortsForModel(modelObj) : []
+        if (isActive && ref && effortOpts.length) {
+          hasSelectedExec = true
+          const badge = document.createElement('span')
+          badge.setAttribute('data-agy-supplier-effort-badge', '')
+          badge.textContent = effortLabel(curExecEffort)
+          b.appendChild(badge)
+        }
         const tick = document.createElement('span')
         tick.className = 'tick'
-        tick.textContent = curExec === ref ? '✓' : ''
-        b.append(s, tick)
+        tick.textContent = isActive ? '✓' : ''
+        b.appendChild(tick)
         portal.appendChild(b)
+        if (isActive && ref && effortOpts.length) {
+          const strip = buildInlineEffortStrip(effortOpts, { activeValue: curExecEffort, scope: 'executor' })
+          if (strip) portal.appendChild(strip)
+        }
       }
       addExecItem('', t("关闭（手动调用）"))
       for (const p of state.catalog) {
@@ -1053,7 +1120,12 @@
         grp.setAttribute('data-agy-supplier-group', '')
         grp.textContent = p.name
         portal.appendChild(grp)
-        for (const m of p.models) addExecItem(m.ref, m.model)
+        for (const m of p.models) addExecItem(m.ref, m.model, m)
+      }
+      if (!hasSelectedExec && !curExec) {
+        const unionOpts = effortsForModels(allModels())
+        const strip = buildInlineEffortStrip(unionOpts, { activeValue: curExecEffort, scope: 'executor' })
+        if (strip) portal.appendChild(strip)
       }
     }
 
@@ -1170,12 +1242,20 @@
     execRight.className = 'agy-sup-prov-right'
     const execCurRef = String(state.mixConfig?.orchestratorExecutor || '')
     const execCurModel = execCurRef ? modelByRef(execCurRef) : null
+    const execCurEffort = normalizeEffortForModel(state.mixConfig?.orchestratorExecutorReasoning || '', execCurModel)
     const execVal = document.createElement('span')
     execVal.className = execCurModel ? 'agy-sup-prov-active' : ''
     execVal.textContent = execCurModel ? execCurModel.model : t("关闭（手动调用）")
+    execRight.appendChild(execVal)
+    if (execCurModel && effortsForModel(execCurModel).length && execCurEffort) {
+      const execEffortBadge = document.createElement('span')
+      execEffortBadge.setAttribute('data-agy-supplier-effort-badge', '')
+      execEffortBadge.textContent = effortLabel(execCurEffort)
+      execRight.appendChild(execEffortBadge)
+    }
     const execArrow = document.createElement('span')
     execArrow.textContent = '▸'
-    execRight.append(execVal, execArrow)
+    execRight.appendChild(execArrow)
     execBtn.append(execLeft, execRight)
     section.appendChild(execBtn)
 
@@ -1269,6 +1349,50 @@
       .replaceAll("'", '&#39;')
   }
 
+  function formatInlineLabel(raw) {
+    return escapeHtml(raw)
+      .replace(/\*\*\*([^*\n]+)\*\*\*/g, '<strong><em>$1</em></strong>')
+      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
+      .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
+  }
+
+  function normalizeLinkTarget(raw) {
+    const trimmed = String(raw || '').trim()
+    if (/^https?:\/\//i.test(trimmed)) return /\s/.test(trimmed) ? '' : trimmed
+    if (/^file:\/\//i.test(trimmed)) return trimmed
+    if (/^[A-Za-z]:[/\\]/.test(trimmed)) return `file:///${trimmed.replace(/\\/g, '/')}`
+    if (/^\/[^/\s]/.test(trimmed)) return `file://${trimmed}`
+    return ''
+  }
+
+  function buildLinkHtml(labelHtml, url) {
+    if (/^file:\/\//i.test(url)) {
+      return `<a href="${escapeHtml(url)}" data-agy-supplier-file-link="true">${labelHtml}</a>`
+    }
+    return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${labelHtml}</a>`
+  }
+
+  function trimTrailingUrlPunct(rawUrl) {
+    let url = rawUrl
+    let trailing = ''
+    while (url.length > 0) {
+      const last = url[url.length - 1]
+      if (/[.,;:!?。，；！？、'"》）】]/.test(last)) {
+        trailing = last + trailing
+        url = url.slice(0, -1)
+        continue
+      }
+      if (last === ')' && (url.split('(').length - 1) < (url.split(')').length - 1)) {
+        trailing = last + trailing
+        url = url.slice(0, -1)
+        continue
+      }
+      break
+    }
+    return [url, trailing]
+  }
+
   function inlineMarkdown(text) {
     const placeholders = []
     const hold = html => {
@@ -1278,19 +1402,17 @@
     }
     let work = String(text || '')
     work = work.replace(/(`+)([^`\n]+?)\1/g, (_, _ticks, code) => hold(`<code>${escapeHtml(code)}</code>`))
-    work = work.replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, label, url) => {
-      const safeLabel = escapeHtml(label)
-        .replace(/\*\*\*([^*\n]+)\*\*\*/g, '<strong><em>$1</em></strong>')
-        .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
-        .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
-        .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
-      return hold(`<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${safeLabel}</a>`)
+    work = work.replace(/\[([^\]\n]+)\]\(((?:[^()\n]+|\([^()\n]*\))+)\)/g, (full, label, rawTarget) => {
+      const url = normalizeLinkTarget(rawTarget)
+      if (!url) return full
+      return hold(buildLinkHtml(formatInlineLabel(label), url))
     })
-    work = escapeHtml(work)
-      .replace(/\*\*\*([^*\n]+)\*\*\*/g, '<strong><em>$1</em></strong>')
-      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
-      .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
+    work = work.replace(/(^|[\s(>：:，,;；、【「『（])((?:https?:\/\/|file:\/\/\/)[^\s<>"'`\x00]+)/gi, (full, prefix, rawUrl) => {
+      const [cleanUrl, trailing] = trimTrailingUrlPunct(rawUrl)
+      if (!cleanUrl || /^(?:https?:\/\/|file:\/\/\/)$/i.test(cleanUrl)) return full
+      return `${prefix}${hold(buildLinkHtml(escapeHtml(cleanUrl), cleanUrl))}${trailing}`
+    })
+    work = formatInlineLabel(work)
     return work.replace(/\x00AGY(\d+)\x00/g, (_, idx) => placeholders[Number(idx)] || '')
   }
 
@@ -2173,10 +2295,44 @@
     }
   }
 
+  function formatTurnToolsSummary(tools) {
+    if (!Array.isArray(tools) || !tools.length) return ''
+    const MAX_ITEMS = 30
+    const omitted = Math.max(0, tools.length - MAX_ITEMS)
+    const slice = omitted ? tools.slice(-MAX_ITEMS) : tools
+    const lines = slice.map(item => {
+      const args = item?.args && typeof item.args === 'object' ? item.args : {}
+      const hint = args.path || args.command || args.query || args.url || args.pattern || ''
+      const shortHint = hint ? `(${String(hint).slice(0, 80)})` : ''
+      const status = item?.status ? ` [${item.status}]` : ''
+      const summary = item?.summary ? ` -> ${String(item.summary).slice(0, 80)}` : ''
+      return `- ${item?.name || 'tool'}${shortHint}${status}${summary}`
+    })
+    const header = omitted
+      ? `[已执行工具步骤 (共 ${tools.length} 步，省略前 ${omitted} 步)]`
+      : `[已执行工具步骤 (${tools.length} 步)]`
+    return `${header}\n${lines.join('\n')}`
+  }
+
+  function buildTurnAssistantContext(turn) {
+    const parts = []
+    const toolText = formatTurnToolsSummary(turn?.tools)
+    if (toolText) parts.push(toolText)
+    const ans = String(turn?.answer || '').trim()
+    if (ans) parts.push(ans)
+    if (turn?.error) parts.push(`[本轮中断原因: ${turn.error}]`)
+    else if (turn?.stopped && !ans) parts.push('[本轮已暂停]')
+    return parts.join('\n\n').trim()
+  }
+
   async function collectContext(prompt) {
     const native = await nativeDialogMessages()
     const validTurns = readHistory()
-      .filter(t => !t.pending && !t.error && String(t.answer || '').trim())
+      .filter(t => !t.pending && String(t.prompt || '').trim() && (
+        Boolean(String(t.answer || '').trim())
+        || (Array.isArray(t.tools) && t.tools.length > 0)
+        || Boolean(t.error)
+      ))
       .slice(-20)
 
     const buckets = new Map()
@@ -2195,15 +2351,19 @@
     for (let i = 0; i <= native.length; i++) {
       if (buckets.has(i)) {
         for (const t of buckets.get(i)) {
+          const assistantContent = buildTurnAssistantContext(t)
+          if (!assistantContent) continue
           interleaved.push({ role: 'user', content: t.prompt })
-          interleaved.push({ role: 'assistant', content: t.answer })
+          interleaved.push({ role: 'assistant', content: assistantContent })
         }
       }
       if (i < native.length) interleaved.push(native[i])
     }
     for (const t of tailTurns) {
+      const assistantContent = buildTurnAssistantContext(t)
+      if (!assistantContent) continue
       interleaved.push({ role: 'user', content: t.prompt })
-      interleaved.push({ role: 'assistant', content: t.answer })
+      interleaved.push({ role: 'assistant', content: assistantContent })
     }
     interleaved.push({ role: 'user', content: prompt })
 
@@ -2884,9 +3044,16 @@
       return true
     },
     setMixConfig(cfg) {
-      saveMixConfigLocal(cfg)
+      saveMixConfigLocal({
+        ...(cfg || {}),
+        orchestratorExecutor: typeof cfg?.orchestratorExecutor === 'string' ? cfg.orchestratorExecutor : '',
+        orchestratorExecutorReasoning: typeof cfg?.orchestratorExecutorReasoning === 'string' ? cfg.orchestratorExecutorReasoning : '',
+      })
       applyTrigger()
       refreshMenu(true)
+      if (state.openSubmenu?.kind === 'executor') {
+        renderSubmenuPortal(document.querySelector('[data-agy-supplier-exec-trigger]'))
+      }
       return { ok: true, mixConfig: { ...state.mixConfig } }
     },
     state() {
@@ -3181,6 +3348,15 @@
       }
       return
     }
+    const localLink = event.target.closest?.('a[data-agy-supplier-file-link], .agy-supplier-body a[href^="file://"], .agy-supplier-body a[href^="FILE://"]')
+    if (localLink) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      try {
+        globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'openLocalLink', url: localLink.getAttribute('href') || '' }))
+      } catch {}
+      return
+    }
     const copyTrace = event.target.closest?.('[data-agy-supplier-copy-trace]')
     if (copyTrace) {
       event.preventDefault()
@@ -3247,6 +3423,13 @@
     if (effort) {
       event.preventDefault()
       event.stopImmediatePropagation()
+      const scope = effort.getAttribute('data-agy-supplier-effort-scope') || ''
+      if (scope === 'executor') {
+        setOrchestratorExecutorReasoning(effort.getAttribute('data-agy-supplier-effort') || '')
+        const anchor = document.querySelector('[data-agy-supplier-exec-trigger]')
+        if (state.openSubmenu?.kind === 'executor') renderSubmenuPortal(anchor)
+        return
+      }
       const fromTriggerPortal = Boolean(effort.closest?.('[data-agy-supplier-effort-portal]'))
       setReasoning(effort.getAttribute('data-agy-supplier-effort') || '')
       if (fromTriggerPortal) {

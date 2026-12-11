@@ -1,6 +1,7 @@
+import { spawn } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { appendToolRoundToProtocol, compactProtocolToolOutputs } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
@@ -11,9 +12,11 @@ import {
   defaultHostConfigPath,
   defaultMixStore,
   DEFAULT_MAX_CHAT_TOOL_TURNS,
+  UNLIMITED_CHAT_TOOL_TURNS,
   clampChatToolTurns,
   loadActiveWorkspace,
   loadMixConfig,
+  pickMixConfigPatch,
   resolveEffectivePermissions,
   saveActiveWorkspace,
   saveMixConfig,
@@ -168,6 +171,79 @@ function appendContinuation(protocol, messages, text) {
   }
 }
 
+function appendThinkingRecovery(protocol, messages) {
+  const hint = 'Your previous attempt hit the max output token limit while thinking before producing an answer or tool call. Keep your reasoning brief (a few short sentences) and immediately call the next small tool or give the answer.'
+  const last = messages[messages.length - 1]
+  if (last?.role === 'user') {
+    if (Array.isArray(last.parts)) last.parts.push({ text: `\n\n[Note] ${hint}` })
+    else if (Array.isArray(last.content)) last.content.push({ type: 'text', text: `\n\n[Note] ${hint}` })
+    else last.content = `${last.content || ''}\n\n[Note] ${hint}`.trim()
+    return
+  }
+  if (protocol === 'gemini') {
+    messages.push({ role: 'user', parts: [{ text: hint }] })
+  } else {
+    messages.push({ role: 'user', content: hint })
+  }
+}
+
+const REVEAL_ONLY_EXTS = new Set([
+  '.exe', '.bat', '.cmd', '.ps1', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh',
+  '.msi', '.msp', '.scr', '.com', '.hta', '.cpl', '.lnk',
+])
+
+export function resolveLocalLinkTarget(rawUrl) {
+  let parsed
+  try {
+    parsed = new URL(String(rawUrl || '').trim())
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== 'file:') return null
+  parsed.hash = ''
+  parsed.search = ''
+  let localPath = ''
+  try {
+    localPath = fileURLToPath(parsed)
+  } catch {
+    return null
+  }
+  if (!localPath || !existsSync(localPath)) {
+    return { path: localPath, exists: false, revealOnly: false }
+  }
+  const revealOnly = REVEAL_ONLY_EXTS.has(extname(localPath).toLowerCase())
+  return { path: localPath, exists: true, revealOnly }
+}
+
+export function openLocalLink(rawUrl, { platform = process.platform, spawnImpl = spawn } = {}) {
+  const target = resolveLocalLinkTarget(rawUrl)
+  if (!target) return { ok: false, error: '仅支持打开本地 file:// 链接' }
+  if (!target.exists) return { ok: false, error: `本地路径不存在：${target.path}` }
+  const { path: localPath, revealOnly } = target
+  try {
+    let child
+    if (platform === 'win32') {
+      if (revealOnly) {
+        child = spawnImpl('explorer.exe', [`/select,${localPath}`], { detached: true, stdio: 'ignore', windowsHide: true })
+      } else {
+        child = spawnImpl(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', 'Start-Process -LiteralPath $env:AGY_OPEN_PATH'],
+          { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, AGY_OPEN_PATH: localPath } },
+        )
+      }
+    } else if (platform === 'darwin') {
+      child = spawnImpl('open', revealOnly ? ['-R', localPath] : [localPath], { detached: true, stdio: 'ignore' })
+    } else {
+      child = spawnImpl('xdg-open', [revealOnly ? dirname(localPath) : localPath], { detached: true, stdio: 'ignore' })
+    }
+    child?.unref?.()
+    return { ok: true, path: localPath, revealOnly }
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) }
+  }
+}
+
 function buildChatSystem(baseSystem, executor) {
   const parts = [baseSystem || 'You are a helpful assistant answering inside the Antigravity chat box through a custom supplier model.']
   if (executor.allowWeb) {
@@ -183,6 +259,9 @@ function buildChatSystem(baseSystem, executor) {
     parts.push('Full host filesystem access (Turbo mode) is enabled: in addition to the current workspace, you may read/write/edit/delete files and list/search directories anywhere on this computer using absolute paths. However, internal Antigravity config/credential paths (~/.gemini/config, ~/.gemini/antigravity, ~/.ssh, ~/.aws) are hard-blocked by security policy—if blocked, do NOT retry with other tools or shell commands; inform the user directly.')
   } else if (!executor.hasWorkspace) {
     parts.push('No workspace folder is currently bound, so local file/command tools are unavailable; tell the user to open a project folder in Antigravity or set a default workspace in the Supplier Models Console to enable local read/write tools.')
+  }
+  if (executor.hasLocalTools) {
+    parts.push('When referencing local files, folders, or generated outputs on disk in your reply, provide clickable Markdown links using `file:///` (for example `[output.mp4](file:///C:/path/to/output.mp4)`), and do NOT wrap the Markdown link itself in backticks.')
   }
   parts.push('Never claim you cannot access the internet or files when these tools are provided—call the tools directly.')
   return parts.join('\n')
@@ -299,18 +378,7 @@ export function createSupplierInjector({
   async function handleRequest(entry, payload) {
     if (!payload) return
     if (payload.type === 'setMixConfig') {
-      saveMixConfig({
-        ...(typeof payload.blindReviewMix === 'boolean' ? { blindReviewMix: payload.blindReviewMix } : {}),
-        ...(typeof payload.swarmMix === 'boolean' ? { swarmMix: payload.swarmMix } : {}),
-        ...(payload.chatToolsMode ? { chatToolsMode: String(payload.chatToolsMode) } : {}),
-        ...(payload.maxChatToolTurns !== undefined ? { maxChatToolTurns: payload.maxChatToolTurns } : {}),
-        ...(typeof payload.defaultWorkspace === 'string' ? { defaultWorkspace: payload.defaultWorkspace } : {}),
-        ...(typeof payload.followHostPermissions === 'boolean' ? { followHostPermissions: payload.followHostPermissions } : {}),
-        ...(typeof payload.allowExternalPaths === 'boolean' ? { allowExternalPaths: payload.allowExternalPaths } : {}),
-        ...(typeof payload.orchestratorWorktree === 'boolean' ? { orchestratorWorktree: payload.orchestratorWorktree } : {}),
-        ...(typeof payload.orchestratorPlanner === 'string' ? { orchestratorPlanner: payload.orchestratorPlanner } : {}),
-        ...(typeof payload.orchestratorExecutor === 'string' ? { orchestratorExecutor: payload.orchestratorExecutor } : {}),
-      }, mixStore)
+      saveMixConfig(pickMixConfigPatch(payload), mixStore)
       for (const targetEntry of sockets.values()) {
         await pushMixConfig(targetEntry, true).catch(() => {})
       }
@@ -340,6 +408,10 @@ export function createSupplierInjector({
     }
     if (payload.type === 'saveUiState') {
       saveUiState(payload, uiStatePath)
+      return
+    }
+    if (payload.type === 'openLocalLink') {
+      openLocalLink(payload.url)
       return
     }
     const id = String(payload.requestId || '').slice(0, 80)
@@ -560,11 +632,17 @@ export function createSupplierInjector({
         let canRetryEmpty = true
         let needsAnswer = false
         let lengthRetries = 0
+        let thinkingLengthRetries = 0
         let continuing = false
+        let effectiveReasoning = String(payload.reasoning || '').slice(0, 16)
+        let lastToolSig = ''
+        let repeatToolCount = 0
+        let loopStoppedNotice = ''
 
         let lastToolProgressAt = 0
         const maxChatToolTurns = resolveMaxChatToolTurns({ payloadMax: payload.maxToolTurns, mixCfg })
-        for (let turn = 1; turn <= maxChatToolTurns; turn++) {
+        const isUnlimited = maxChatToolTurns === UNLIMITED_CHAT_TOOL_TURNS
+        for (let turn = 1; isUnlimited || turn <= maxChatToolTurns; turn++) {
           if (turn > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages)
           let sepAdded = false
           const separateFromPreviousTurn = answer.length > 0 && !continuing
@@ -594,7 +672,7 @@ export function createSupplierInjector({
               system: retryEmpty
                 ? `${systemPrompt}\n\nThe previous stream ended without a response or tool call. Continue from the conversation above.`
                 : systemPrompt,
-              reasoning: String(payload.reasoning || '').slice(0, 16),
+              reasoning: effectiveReasoning,
               tools: executor.definitions,
               signal: controller.signal,
               providers,
@@ -618,7 +696,7 @@ export function createSupplierInjector({
                 ref,
                 messages: fallbackMsgs,
                 system: baseSystem,
-                reasoning: String(payload.reasoning || '').slice(0, 16),
+                reasoning: effectiveReasoning,
                 signal: controller.signal,
                 providers,
                 onDelta: pushDelta,
@@ -630,20 +708,34 @@ export function createSupplierInjector({
           }
 
           controller.signal.throwIfAborted()
+          const canContinueTurn = isUnlimited || turn < maxChatToolTurns
           if (['length', 'max_tokens', 'MAX_TOKENS', 'max_output_tokens'].includes(res.finishReason)) {
             // A truncated call can contain partial arguments; never execute it.
-            if (res.text?.trim() && !res.toolCalls?.length && lengthRetries < 2 && turn < maxChatToolTurns) {
+            if (res.text?.trim() && !res.toolCalls?.length && lengthRetries < 4 && canContinueTurn) {
               lengthRetries++
               continuing = true
               retryEmpty = false
               appendContinuation(provider.protocol, protocolMessages, res.text)
               continue
             }
+            if (!res.text?.trim() && !res.toolCalls?.length && thinkingLengthRetries < 1 && canContinueTurn) {
+              thinkingLengthRetries++
+              continuing = !separateFromPreviousTurn && answer.length > 0
+              retryEmpty = false
+              if (['high', 'xhigh', 'max'].includes(effectiveReasoning)) effectiveReasoning = 'low'
+              appendThinkingRecovery(provider.protocol, protocolMessages)
+              continue
+            }
+            if (answer.trim() && !res.toolCalls?.length) {
+              pushDelta(`\n\n> ${noticeText('响应已达到长度限制，可回复「继续」接着输出。')}`)
+              needsAnswer = false
+              break
+            }
             throw new Error('响应已达到长度限制，请继续提问或缩小请求范围。')
           }
           if (!res.toolCalls?.length) {
             if (res.text?.trim()) { needsAnswer = false; break }
-            if (canRetryEmpty && turn < maxChatToolTurns) {
+            if (canRetryEmpty && canContinueTurn) {
               retryEmpty = true
               continuing = !separateFromPreviousTurn && answer.length > 0
               canRetryEmpty = false
@@ -667,7 +759,14 @@ export function createSupplierInjector({
             await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: result.ok ? 'ok' : 'error', summary: result.summary })
             toolResults.push({ id: tc.id, name: tc.name, ok: result.ok, output: result.output })
           }
+          const sig = JSON.stringify(toolResults.map((r, i) => [r.name, res.toolCalls[i]?.arguments || {}, r.ok, String(r.output || '').slice(0, 300)]))
+          if (sig === lastToolSig) repeatToolCount++
+          else { lastToolSig = sig; repeatToolCount = 1 }
           appendToolRoundToProtocol(provider.protocol, protocolMessages, res, toolResults)
+          if (repeatToolCount >= 6) {
+            loopStoppedNotice = '检测到连续重复工具调用，已停止继续空转。'
+            break
+          }
         }
         if (needsAnswer) {
           controller.signal.throwIfAborted()
@@ -678,8 +777,8 @@ export function createSupplierInjector({
             await streamTurnWithTools({
               ref: provider,
               messages: protocolMessages,
-              system: `${systemPrompt}\n\n[Tool call round limit (${maxChatToolTurns}) reached for this turn. Do NOT call any more tools. Summarize your findings and completed work clearly, and briefly list what remains if the user asks to continue.]`,
-              reasoning: String(payload.reasoning || '').slice(0, 16),
+              system: `${systemPrompt}\n\n[Tool call round limit (${isUnlimited ? 'repeat-guard' : maxChatToolTurns}) reached for this turn. Do NOT call any more tools. Summarize your findings and completed work clearly, and briefly list what remains if the user asks to continue.]`,
+              reasoning: effectiveReasoning,
               tools: executor.definitions,
               signal: controller.signal,
               providers,
@@ -697,7 +796,7 @@ export function createSupplierInjector({
           } catch (wrapErr) {
             if (controller.signal.aborted) throw wrapErr
           }
-          const notice = `已达到本轮工具调用上限（${maxChatToolTurns} 轮），可回复「继续」接着执行。`
+          const notice = loopStoppedNotice || `已达到本轮工具调用上限（${maxChatToolTurns} 轮），可回复「继续」接着执行。`
           if (!answer.trim()) throw new Error(notice)
           pushDelta(`\n\n> ${noticeText(notice)}`)
         }

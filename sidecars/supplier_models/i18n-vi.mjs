@@ -141,6 +141,7 @@ export const VI = {
   "外接执行": "Mô hình thực thi ngoài",
   "外接执行与权限": "Thực thi ngoài & Quyền",
   "默认执行模型": "Mô hình thực thi mặc định",
+  "默认执行模型的思考强度": "Mức suy luận cho mô hình thực thi mặc định",
   "自动选择（左下角切换）": "Tự động (đổi ở góc dưới trái)",
   "点击切换思考深度": "Nhấn để đổi mức suy luận",
   "详情": "Chi tiết",
@@ -149,6 +150,8 @@ export const VI = {
   "已合入主工作区并清理 worktree": "Đã gộp vào workspace chính và dọn worktree",
   "合入冲突": "Xung đột khi gộp",
   "暂无输出内容": "Chưa có kết quả",
+  "不限": "Không giới hạn",
+  "不限工具调用轮次（内置防死循环保护）": "Không giới hạn lượt gọi công cụ (có chống lặp vô hạn)",
 }
 
 export const VI_DIAGNOSTICS = {
@@ -196,6 +199,8 @@ export const VI_DIAGNOSTICS = {
   "安全策略拦截：重定向到内网或本地地址 ({0})": "Chính sách an toàn chặn chuyển hướng tới địa chỉ nội bộ hoặc loopback ({0})",
   "已达到工具调用轮次上限，请缩小请求范围或继续提问。": "Đã đạt giới hạn lượt gọi công cụ. Hãy thu hẹp phạm vi hoặc hỏi tiếp.",
   "已达到本轮工具调用上限（{0} 轮），可回复「继续」接着执行。": "Đã đạt giới hạn gọi công cụ cho lượt này ({0} vòng). Hãy nhắn \"tiếp tục\" để chạy tiếp.",
+  "响应已达到长度限制，可回复「继续」接着输出。": "Phản hồi đã đạt giới hạn độ dài. Hãy nhắn \"tiếp tục\" để xuất tiếp.",
+  "检测到连续重复工具调用，已停止继续空转。": "Đã dừng vì lặp lại liên tiếp cùng một lệnh gọi công cụ.",
   "已连接上游，等待模型输出首字… ({0})": "Đã kết nối máy chủ, đang chờ token đầu tiên… ({0})",
   "已连接上游，等待首字（中转站保活中 · 已等待 {0}）": "Đã kết nối máy chủ, đang chờ token đầu tiên (keepalive · {0})",
   "执行失败": "Không chạy được công cụ",

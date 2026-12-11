@@ -503,7 +503,7 @@ function storeSession(session) {
   }
 }
 
-async function createAgentSession({
+export async function createAgentSession({
   ref,
   task,
   role = '',
@@ -572,6 +572,11 @@ async function createAgentSession({
   }
 
   const turnLimit = Math.max(1, Math.min(100, Math.floor(Number(maxTurns) || 30)))
+  const explicitReasoning = String(reasoning || '').trim()
+  const effectiveReasoning = explicitReasoning
+    || ((perms.executorReasoning && (!perms.executor || resolvedRef === perms.executor || fallbackFrom === perms.executor))
+      ? perms.executorReasoning
+      : '')
   const session = {
     id,
     ref: resolvedRef,
@@ -584,7 +589,7 @@ async function createAgentSession({
     allowCommands: executor.allowCommands,
     allowWeb: executor.allowWeb,
     allowExternalPaths: executor.allowExternalPaths,
-    reasoning: String(reasoning || ''),
+    reasoning: effectiveReasoning,
     system: String(system || '').trim() || buildDefaultSystem({ ...executor, role: cleanRole, isolated: Boolean(worktree) }),
     executor,
     protocolMessages: [],

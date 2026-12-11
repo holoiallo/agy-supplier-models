@@ -172,7 +172,10 @@ export function loadCatalog({
     const provider = cleanProvider(raw)
     if (!provider) continue
     const previous = merged.get(provider.id)
-    merged.set(provider.id, previous ? { ...previous, ...provider, models: provider.models } : provider)
+    const next = previous ? { ...previous, ...provider, models: provider.models } : provider
+    const hasExplicitMax = raw && typeof raw === 'object' && ('maxTokens' in raw || 'max_tokens' in raw)
+    if (hasExplicitMax && !provider.maxTokens) delete next.maxTokens
+    merged.set(provider.id, next)
   }
   const list = [...merged.values()]
   if (!excludeRefs.size) return list
@@ -206,16 +209,19 @@ export function findModel(ref, providers = loadCatalog()) {
   if (!provider) throw new Error(`provider not found: ${providerId}`)
   if (!provider.models.includes(model)) throw new Error(`model not found: ${model}`)
   const meta = provider.modelMeta?.[model]
+  const hasExplicitMetaMax = Boolean(meta && typeof meta === 'object' && ('maxTokens' in meta || 'max_tokens' in meta))
   const metaMaxTokens = Number(meta?.maxTokens ?? meta?.max_tokens)
-  return {
+  const out = {
     ...provider,
     model,
     reasoningEfforts: modelReasoningEfforts({ ...provider, meta }, model),
     ...(meta && typeof meta === 'object' ? { meta } : {}),
-    ...(!provider.maxTokens && Number.isFinite(metaMaxTokens) && metaMaxTokens > 0
-      ? { maxTokens: Math.floor(metaMaxTokens) }
-      : {}),
   }
+  if (hasExplicitMetaMax) {
+    if (Number.isFinite(metaMaxTokens) && metaMaxTokens > 0) out.maxTokens = Math.floor(metaMaxTokens)
+    else delete out.maxTokens
+  }
+  return out
 }
 
 function originPathname(baseUrl) {

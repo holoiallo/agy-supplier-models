@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { getAgentSession, listAgentSessions, mergeSupplierAgentWorktree } from './agent.mjs'
 import { loadHealthStore, resetHealth } from './health.mjs'
 import { createSupplierInjector } from './injector.mjs'
-import { loadMixConfig, saveMixConfig, syncExecutorRuleFile } from './mix_settings.mjs'
+import { loadMixConfig, pickMixConfigPatch, saveMixConfig, syncExecutorRuleFile } from './mix_settings.mjs'
 import { loadCatalog, probeModel, publicCatalog } from './provider.mjs'
 import { localeExpression, readPreferredLocale } from './i18n.mjs'
 
@@ -219,18 +219,20 @@ function makeToolsRow(currentMode) {
   return wrap
 }
 function makeMaxTurnsRow(currentMax) {
-  const active = Number(currentMax) || 30
+  const active = Number(currentMax) === -1 ? -1 : (Number(currentMax) || 30)
   const wrap = el('div', 'tools-seg')
   const left = el('div')
   left.append(el('div', 'sw-title', t("工具轮次上限")), el('div', 'muted', t("单次提问最多连续调用工具的轮数")))
   const seg = el('div', 'seg')
-  const presets = [15, 30, 60, 100]
-  if (!presets.includes(active)) presets.push(active)
-  presets.sort((a, b) => a - b)
+  const finitePresets = [15, 30, 60, 100]
+  if (active > 0 && !finitePresets.includes(active)) finitePresets.push(active)
+  finitePresets.sort((a, b) => a - b)
+  const presets = [...finitePresets, -1]
   for (const n of presets) {
-    const b = el('button', 'seg-btn' + (active === n ? ' active' : ''), String(n))
+    const label = n === -1 ? t("不限") : String(n)
+    const b = el('button', 'seg-btn' + (active === n ? ' active' : ''), label)
     b.type = 'button'
-    b.title = t("{0} 轮", n)
+    b.title = n === -1 ? t("不限工具调用轮次（内置防死循环保护）") : t("{0} 轮", n)
     b.addEventListener('click', async () => {
       b.disabled = true
       try { await postApi('/api/mix', { maxChatToolTurns: n }); await tick(true) }
@@ -329,20 +331,55 @@ function renderOrchestrator(d) {
   const mix = d.mixConfig || {}
   const execRef = String(mix.orchestratorExecutor || '')
   let execLabel = t("自动选择（左下角切换）")
+  let execEfforts = null
   if (execRef) {
     for (const p of (d.catalog || [])) {
       for (const m of (p.models || [])) {
-        if ((p.id + '::' + m) === execRef) execLabel = p.name + ' / ' + m
+        if ((p.id + '::' + m) === execRef) {
+          execLabel = p.name + ' / ' + m
+          if (Array.isArray(p.modelEfforts?.[m])) execEfforts = p.modelEfforts[m]
+        }
       }
     }
     if (execLabel === t("自动选择（左下角切换）")) execLabel = execRef
   }
+  const effortLabels = { '': t("默认"), off: t("关闭"), minimal: t("极低"), low: t("低"), medium: t("中"), high: t("高"), xhigh: t("极高"), max: t("最高") }
+  const curExecEffort = String(mix.orchestratorExecutorReasoning || '')
+  const supportedEfforts = Array.isArray(execEfforts)
+    ? execEfforts
+    : ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+  const effectiveExecEffort = supportedEfforts.includes(curExecEffort) ? curExecEffort : ''
+  const execDesc = (execRef && supportedEfforts.length && effectiveExecEffort)
+    ? execLabel + ' · ' + (effortLabels[effectiveExecEffort] || effectiveExecEffort)
+    : execLabel
 
-  box.replaceChildren(
-    makeRow(t("默认执行模型"), execLabel, execRef ? 'ok' : '', execRef),
+  const children = [
+    makeRow(t("默认执行模型"), execDesc, execRef ? 'ok' : '', execRef),
+  ]
+  if (execRef && supportedEfforts.length) {
+    const wrap = el('div', 'seg-wrap')
+    const left = el('div', 'sw-copy')
+    left.append(el('div', 'sw-title', t("思考深度")), el('div', 'muted', t("默认执行模型的思考强度")))
+    const seg = el('div', 'seg')
+    for (const key of ['', ...supportedEfforts]) {
+      const b = el('button', 'seg-btn' + (effectiveExecEffort === key ? ' active' : ''), effortLabels[key] || key)
+      b.type = 'button'
+      b.addEventListener('click', async () => {
+        b.disabled = true
+        try { await postApi('/api/mix', { orchestratorExecutorReasoning: key }); await tick(true) }
+        catch (e) { document.getElementById('probeNote').textContent = t("更新失败：") + e.message }
+        finally { b.disabled = false }
+      })
+      seg.appendChild(b)
+    }
+    wrap.append(left, seg)
+    children.push(wrap)
+  }
+  children.push(
     makeSwitch('followHostPermissions', t("跟随主会话权限 (Turbo 全盘)"), t("主会话开启 Turbo 时自动允许第三方模型全盘读写，保留密钥保护"), mix.followHostPermissions !== false),
     makeSwitch('orchestratorWorktree', t("并发写任务隔离 Worktree"), t("多工人并行改代码时自动创建独立 git worktree 避免冲突"), mix.orchestratorWorktree !== false),
   )
+  box.replaceChildren(...children)
 }
 function renderSessions(d) {
   const box = document.getElementById('sessionList')
@@ -461,7 +498,7 @@ async function tick(force = false) {
         makeSwitch('blindReviewMix', t("交叉复核"), t("复杂任务自动找其他模型一起把关"), Boolean(mix.blindReviewMix)),
         makeSwitch('swarmMix', t("蜂群协作"), t("开蜂群时自动让外接模型参与分工"), Boolean(mix.swarmMix)),
         makeToolsRow(mix.chatToolsMode || 'web_readonly'),
-        makeMaxTurnsRow(mix.maxChatToolTurns || 30),
+        makeMaxTurnsRow(mix.maxChatToolTurns === -1 ? -1 : (mix.maxChatToolTurns || 30)),
         makeWorkspaceRow(mix.defaultWorkspace || ''),
       ]
       const shortRef = r => String(r || '').split('::').slice(1).join('::') || String(r || '')
@@ -551,7 +588,13 @@ if (isMain) {
       ...injector.status(),
       health: loadHealthStore(),
       sessions: listAgentSessions({ limit: 8 }),
-      catalog: pub.map(p => ({ id: p.id, name: p.name, protocol: p.protocol, models: p.models.map(m => m.model) })),
+      catalog: pub.map(p => ({
+        id: p.id,
+        name: p.name,
+        protocol: p.protocol,
+        models: p.models.map(m => m.model),
+        modelEfforts: Object.fromEntries(p.models.map(m => [m.model, m.reasoningEfforts])),
+      })),
     }
   }
 
@@ -568,21 +611,7 @@ if (isMain) {
         return { ok: true, activeWorkspace: dir }
       }, 'POST')
       app.api('/api/mix', data => {
-        const mixConfig = saveMixConfig({
-          ...(typeof data?.blindReviewMix === 'boolean' ? { blindReviewMix: data.blindReviewMix } : {}),
-          ...(typeof data?.swarmMix === 'boolean' ? { swarmMix: data.swarmMix } : {}),
-          ...(data?.chatToolsMode ? { chatToolsMode: String(data.chatToolsMode) } : {}),
-          ...(data?.maxChatToolTurns !== undefined ? { maxChatToolTurns: data.maxChatToolTurns } : {}),
-          ...(typeof data?.defaultWorkspace === 'string' ? { defaultWorkspace: data.defaultWorkspace } : {}),
-          ...(typeof data?.followHostPermissions === 'boolean' ? { followHostPermissions: data.followHostPermissions } : {}),
-          ...(typeof data?.allowExternalPaths === 'boolean' ? { allowExternalPaths: data.allowExternalPaths } : {}),
-          ...(typeof data?.orchestratorWorktree === 'boolean' ? { orchestratorWorktree: data.orchestratorWorktree } : {}),
-          ...(typeof data?.orchestratorPlanner === 'string' ? { orchestratorPlanner: data.orchestratorPlanner } : {}),
-          ...(typeof data?.orchestratorExecutor === 'string' ? { orchestratorExecutor: data.orchestratorExecutor } : {}),
-          ...(Array.isArray(data?.blindReviewPreferred) ? { blindReviewPreferred: data.blindReviewPreferred } : {}),
-          ...(Array.isArray(data?.swarmPreferred) ? { swarmPreferred: data.swarmPreferred } : {}),
-          ...(Array.isArray(data?.excludeFromAutoMix) ? { excludeFromAutoMix: data.excludeFromAutoMix } : {}),
-        })
+        const mixConfig = saveMixConfig(pickMixConfigPatch(data))
         injector.syncMixConfig()
         return { ok: true, mixConfig }
       }, 'POST')
