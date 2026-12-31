@@ -1,12 +1,13 @@
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, extname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { appendToolRoundToProtocol, compactProtocolToolOutputs } from './agent.mjs'
+import { appendToolRoundToProtocol, appendUserMessageToProtocol, compactProtocolToolOutputs } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
-import { defaultHistoryDir, defaultUiStatePath, loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from './history_store.mjs'
+import { clearProtocolHistory, defaultHistoryDir, defaultUiStatePath, loadConversationHistory, loadProtocolHistory, loadUiState, MAX_PROTOCOL_HISTORY_BYTES, saveConversationHistory, saveProtocolHistory, saveUiState } from './history_store.mjs'
 import {
   defaultActiveWorkspacePath,
   defaultHostConfigPath,
@@ -62,7 +63,176 @@ export function resolvePortFile({
 
 const defaultPortFile = () => resolvePortFile()
 const MAX_PROMPT = 200_000
-const MAX_MESSAGES = 50
+const MAX_MESSAGES_HIGH = 60
+const MAX_MESSAGES_LOW = 40
+const PROTOCOL_HISTORY_HIGH_TURNS = Math.ceil(MAX_MESSAGES_HIGH / 2)
+const CONTINUATION_PROMPT = 'The answer hit the output limit. Continue the answer from where it stopped without repeating it.'
+const THINKING_RECOVERY_PROMPT = 'Your previous attempt hit the max output token limit while thinking before producing an answer or tool call. Keep your reasoning brief (a few short sentences) and immediately call the next small tool or give the answer.'
+const EMPTY_RETRY_PROMPT = 'The previous stream ended without a response or tool call. Continue from the conversation above.'
+const WRAP_LIMIT_PROMPT_RE = /^\[Tool call round limit \([^)]+\) reached for this turn\. Do NOT call any more tools\./
+
+function isSyntheticControlUserMessage(msg) {
+  if (!msg || msg.role !== 'user') return false
+  const text = typeof msg.content === 'string'
+    ? msg.content
+    : (Array.isArray(msg.parts) && msg.parts.length === 1 && typeof msg.parts[0]?.text === 'string' ? msg.parts[0].text : '')
+  const trimmed = text.trim()
+  return Boolean(trimmed) && (
+    WRAP_LIMIT_PROMPT_RE.test(trimmed)
+    || trimmed === CONTINUATION_PROMPT
+    || trimmed === THINKING_RECOVERY_PROMPT
+    || trimmed === EMPTY_RETRY_PROMPT
+  )
+}
+
+function isPlainUserMessage(msg) {
+  if (!msg || msg.role !== 'user') return false
+  if (Array.isArray(msg.content) && msg.content.some(b => b?.type === 'tool_result')) return false
+  if (Array.isArray(msg.parts) && msg.parts.some(p => p?.functionResponse)) return false
+  if (isSyntheticControlUserMessage(msg)) return false
+  return true
+}
+
+export function trimMessagesHysteresis(messages, { highWatermark = MAX_MESSAGES_HIGH, lowWatermark = MAX_MESSAGES_LOW } = {}) {
+  if (!Array.isArray(messages)) return []
+  if (messages.length <= highWatermark) return messages
+  const start = Math.max(0, messages.length - lowWatermark)
+  // 1. Prefer a plain user boundary at or after low-watermark start
+  for (let cut = start; cut < messages.length; cut++) {
+    if (isPlainUserMessage(messages[cut])) return messages.slice(cut)
+  }
+  // 2. Otherwise look backward for the nearest plain user boundary that still stays within highWatermark
+  for (let cut = start - 1; cut >= 0; cut--) {
+    if (isPlainUserMessage(messages[cut]) && messages.length - cut <= highWatermark) {
+      return messages.slice(cut)
+    }
+  }
+  // 3. No complete plain user boundary exists within highWatermark (e.g. 1 user + 31 assistant/tool pairs)
+  return null
+}
+
+export function hasInlineImageData(protocolMessages) {
+  if (!Array.isArray(protocolMessages) || !protocolMessages.length) return false
+  for (const msg of protocolMessages) {
+    if (!msg || typeof msg !== 'object') continue
+    if (Array.isArray(msg.content)) {
+      for (const block of msg.content) {
+        if (!block || typeof block !== 'object') continue
+        if (block.type === 'image' && block.source?.type === 'base64' && block.source?.data) return true
+        if (block.type === 'image_url' && /^data:image\//i.test(String(block.image_url?.url || ''))) return true
+        if (block.type === 'input_image' && /^data:image\//i.test(String(block.image_url || ''))) return true
+      }
+    }
+    if (Array.isArray(msg.parts)) {
+      for (const part of msg.parts) {
+        if (part?.inlineData?.data) return true
+      }
+    }
+  }
+  return false
+}
+
+export function protocolHistoryFitsBudget(messages, {
+  maxTurns = PROTOCOL_HISTORY_HIGH_TURNS,
+  maxBytes = 1_600_000,
+  maxSingleTurnBytes = MAX_PROTOCOL_HISTORY_BYTES - 64_000,
+} = {}) {
+  if (!Array.isArray(messages) || !messages.length) return false
+  if (!isPlainUserMessage(messages[0])) return false
+  let turns = 0
+  for (let i = 0; i < messages.length; i++) {
+    if (isPlainUserMessage(messages[i])) turns++
+  }
+  if (turns === 0 || turns > maxTurns) return false
+  const totalBytes = Buffer.byteLength(JSON.stringify(messages), 'utf8')
+  const byteLimit = turns === 1 ? Math.max(maxBytes, maxSingleTurnBytes) : maxBytes
+  return totalBytes <= byteLimit
+}
+
+function hashHistoryText(text) {
+  return createHash('sha256').update(String(text || '').trim()).digest('hex').slice(0, 24)
+}
+
+export function formatExecutedToolsSummary(tools) {
+  if (!Array.isArray(tools) || !tools.length) return ''
+  const MAX_ITEMS = 30
+  const omitted = Math.max(0, tools.length - MAX_ITEMS)
+  const slice = omitted ? tools.slice(-MAX_ITEMS) : tools
+  const lines = slice.map(item => {
+    const args = item?.args && typeof item.args === 'object' ? item.args : {}
+    const hint = args.path || args.command || args.query || args.url || args.pattern || ''
+    const shortHint = hint ? `(${String(hint).slice(0, 80)})` : ''
+    const status = item?.status ? ` [${item.status}]` : ''
+    const summary = item?.summary ? ` -> ${String(item.summary).slice(0, 80)}` : ''
+    return `- ${item?.name || 'tool'}${shortHint}${status}${summary}`
+  })
+  const header = omitted
+    ? `[已执行工具步骤 (共 ${tools.length} 步，省略前 ${omitted} 步)]`
+    : `[已执行工具步骤 (${tools.length} 步)]`
+  return `${header}\n${lines.join('\n')}`
+}
+
+export function visibleMessageSig(msg) {
+  const role = msg?.role === 'assistant' ? 'assistant' : 'user'
+  const textHash = hashHistoryText(msg?.content || '')
+  const imageHashes = Array.isArray(msg?.images) && msg.images.length
+    ? msg.images.map(img => hashHistoryText(img))
+    : []
+  return { role, textHash, ...(imageHashes.length ? { imageHashes } : {}) }
+}
+
+export function isProtocolHistoryEnabled(provider) {
+  return provider?.protocolHistory !== false && process.env.AGY_SUPPLIER_PROTOCOL_HISTORY !== '0'
+}
+
+export function canReuseProtocolHistory(cachedProtocol, provider, messages, scope = {}) {
+  if (!isProtocolHistoryEnabled(provider)) return false
+  if (!cachedProtocol || !provider || !Array.isArray(messages) || messages.length < 3) return false
+  const expectedBaseUrl = String(scope.baseUrl ?? provider.baseUrl ?? '').trim()
+  const expectedCwd = String(scope.cwd ?? '')
+  const expectedToolsMode = String(scope.toolsMode ?? '').trim()
+  const expectedAllowExt = Boolean(scope.allowExternalPaths)
+  if (
+    cachedProtocol.providerId !== provider.id
+    || cachedProtocol.model !== provider.model
+    || cachedProtocol.protocol !== provider.protocol
+    || !expectedBaseUrl
+    || cachedProtocol.baseUrl !== expectedBaseUrl
+    || typeof cachedProtocol.cwd !== 'string'
+    || cachedProtocol.cwd !== expectedCwd
+    || !expectedToolsMode
+    || cachedProtocol.toolsMode !== expectedToolsMode
+    || typeof cachedProtocol.allowExternalPaths !== 'boolean'
+    || cachedProtocol.allowExternalPaths !== expectedAllowExt
+    || !Array.isArray(cachedProtocol.messages)
+    || cachedProtocol.messages.length === 0
+    || !isPlainUserMessage(cachedProtocol.messages[0])
+    || messages.at(-1)?.role !== 'user'
+  ) return false
+  const savedPrefix = Array.isArray(cachedProtocol.prefixEntries) ? cachedProtocol.prefixEntries : []
+  const savedAnswerHash = String(cachedProtocol.lastAnswerHash || '')
+  if (!savedPrefix.length || !savedAnswerHash) return false
+  const prior = messages.slice(0, -1)
+  const prevAssistant = prior.at(-1)
+  if (prevAssistant?.role !== 'assistant' || prevAssistant?.images?.length) return false
+  const priorPrefix = prior.slice(0, -1)
+  if (priorPrefix.length !== savedPrefix.length) return false
+  for (let i = 0; i < savedPrefix.length; i++) {
+    const sig = visibleMessageSig(priorPrefix[i])
+    const saved = savedPrefix[i]
+    if (sig.role !== saved.role || sig.textHash !== saved.textHash) return false
+    const sigImgs = sig.imageHashes || []
+    const savedImgs = saved.imageHashes || []
+    if (sigImgs.length !== savedImgs.length) return false
+    for (let j = 0; j < sigImgs.length; j++) {
+      if (sigImgs[j] !== savedImgs[j]) return false
+    }
+  }
+  const prevAssistantHash = hashHistoryText(prevAssistant.content || '')
+  if (prevAssistantHash === savedAnswerHash) return true
+  if (cachedProtocol.lastToolSummaryHash && prevAssistantHash === cachedProtocol.lastToolSummaryHash) return true
+  return false
+}
 
 export function parseWorkspacePath(uriOrPath) {
   const raw = String(uriOrPath || '').trim()
@@ -220,8 +390,56 @@ function isImagesUnsupportedError(errText) {
 
 export { compactProtocolToolOutputs }
 
+export function appendControlUserMessage(protocol, protocolMessages, text) {
+  const note = String(text || '').trim()
+  if (!note) return protocolMessages
+  const last = protocolMessages[protocolMessages.length - 1]
+  if ((protocol === 'anthropic' || protocol === 'gemini') && last?.role === 'user') {
+    if (protocol === 'gemini' && Array.isArray(last.parts)) {
+      protocolMessages[protocolMessages.length - 1] = {
+        ...last,
+        parts: [...last.parts, { text: `\n\n${note}` }],
+      }
+      return protocolMessages
+    }
+    if (protocol === 'anthropic') {
+      if (Array.isArray(last.content)) {
+        protocolMessages[protocolMessages.length - 1] = {
+          ...last,
+          content: [...last.content, { type: 'text', text: note }],
+        }
+        return protocolMessages
+      }
+      if (typeof last.content === 'string') {
+        protocolMessages[protocolMessages.length - 1] = {
+          ...last,
+          content: last.content ? `${last.content}\n\n${note}` : note,
+        }
+        return protocolMessages
+      }
+    }
+  }
+  appendUserMessageToProtocol(protocol, protocolMessages, note)
+  return protocolMessages
+}
+
+export function appendFinalProtocolReply(protocol, list, res, fallbackText) {
+  const text = String(res?.text || fallbackText || '')
+  const canUseRaw = Boolean(res && !res.toolCalls?.length)
+  if (protocol === 'gemini') {
+    list.push({ role: 'model', parts: canUseRaw && res.rawParts?.length ? res.rawParts : [{ text }] })
+  } else if (protocol === 'anthropic') {
+    list.push({ role: 'assistant', content: canUseRaw && res.rawContent?.length ? res.rawContent : text })
+  } else if (protocol === 'openai-responses') {
+    if (canUseRaw && res.rawOutput?.length) list.push(...res.rawOutput)
+    else list.push({ role: 'assistant', content: text })
+  } else {
+    list.push({ role: 'assistant', content: text })
+  }
+}
+
 function appendContinuation(protocol, messages, text) {
-  const next = 'The answer hit the output limit. Continue the answer from where it stopped without repeating it.'
+  const next = CONTINUATION_PROMPT
   if (protocol === 'gemini') {
     messages.push({ role: 'model', parts: [{ text }] }, { role: 'user', parts: [{ text: next }] })
   } else {
@@ -230,7 +448,7 @@ function appendContinuation(protocol, messages, text) {
 }
 
 function appendThinkingRecovery(protocol, messages) {
-  const hint = 'Your previous attempt hit the max output token limit while thinking before producing an answer or tool call. Keep your reasoning brief (a few short sentences) and immediately call the next small tool or give the answer.'
+  const hint = THINKING_RECOVERY_PROMPT
   const last = messages[messages.length - 1]
   if (last?.role === 'user') {
     if (Array.isArray(last.parts)) last.parts.push({ text: `\n\n[Note] ${hint}` })
@@ -565,6 +783,7 @@ export function createSupplierInjector({
     }
     if (payload.type === 'saveHistory') {
       saveConversationHistory(payload.conversationId, payload.turns, historyDir)
+      if (payload.clearProtocol) clearProtocolHistory(payload.conversationId, historyDir)
       return
     }
     if (payload.type === 'loadHistory') {
@@ -609,14 +828,17 @@ export function createSupplierInjector({
       ...(Array.isArray(payload.imageUris) ? payload.imageUris.slice(0, 4).map(readLocalImageDataUrl).filter(Boolean) : []),
     ]
     const topImages = cleanImages(rawTopImages)
-    const messages = Array.isArray(payload.messages) ? payload.messages.slice(-MAX_MESSAGES).map(m => {
+    const rawTrimmed = Array.isArray(payload.messages)
+      ? (trimMessagesHysteresis(payload.messages) ?? payload.messages.slice(-MAX_MESSAGES_LOW))
+      : []
+    const messages = rawTrimmed.map(m => {
       const imgs = cleanImages(m?.images)
       return {
         role: m?.role === 'assistant' ? 'assistant' : 'user',
         content: String(m?.content || '').slice(0, MAX_PROMPT),
         ...(imgs.length ? { images: imgs } : {}),
       }
-    }).filter(m => m.content || m.images?.length) : []
+    }).filter(m => m.content || m.images?.length)
     if (topImages.length) {
       if (messages.length) {
         const last = messages[messages.length - 1]
@@ -684,6 +906,11 @@ export function createSupplierInjector({
       reasoningChars: 0,
       startedAt: Date.now(),
       status: 'running',
+      usage: null,
+    }
+    const onUsage = u => {
+      if (!u || typeof u !== 'object') return
+      reqState.usage = { ...u }
     }
     lastRequest = { ...reqState }
 
@@ -758,6 +985,7 @@ export function createSupplierInjector({
             onReasoning: pushReasoning,
             onConnected,
             onKeepalive,
+            onUsage,
           })
         } catch (err) {
           if (hasImages && !answer && isImagesUnsupportedError(err?.message || err)) {
@@ -774,6 +1002,7 @@ export function createSupplierInjector({
               onReasoning: pushReasoning,
               onConnected,
               onKeepalive,
+              onUsage,
             })
           } else {
             throw err
@@ -816,7 +1045,34 @@ export function createSupplierInjector({
         }
 
         const provider = resolveModelRef(ref, providers)
-        let protocolMessages = formatProtocolMessages(messages, provider.protocol)
+        const protocolHistoryEnabled = isProtocolHistoryEnabled(provider)
+        const scope = {
+          baseUrl: String(provider.baseUrl || '').trim(),
+          cwd,
+          toolsMode,
+          allowExternalPaths: Boolean(executor.allowExternalPaths),
+        }
+        const cachedProtocol = (convId && protocolHistoryEnabled) ? loadProtocolHistory(convId, historyDir) : null
+        const canReuseProtocol = canReuseProtocolHistory(cachedProtocol, provider, messages, scope)
+        let protocolMessages
+        if (canReuseProtocol) {
+          protocolMessages = cachedProtocol.messages.slice()
+          const lastUser = messages.at(-1)
+          const formattedTail = formatProtocolMessages([lastUser], provider.protocol)
+          if (formattedTail.length) protocolMessages.push(...formattedTail)
+          else appendUserMessageToProtocol(provider.protocol, protocolMessages, String(lastUser.content || ''))
+          const maxReuseBytes = MAX_PROTOCOL_HISTORY_BYTES - 64_000
+          if (!protocolHistoryFitsBudget(protocolMessages, {
+            maxTurns: PROTOCOL_HISTORY_HIGH_TURNS,
+            maxBytes: maxReuseBytes,
+            maxSingleTurnBytes: maxReuseBytes,
+          })) {
+            protocolMessages = formatProtocolMessages(messages, provider.protocol)
+          }
+        } else {
+          protocolMessages = formatProtocolMessages(messages, provider.protocol)
+        }
+        const executedTools = []
         let imagesStripped = false
         const systemPrompt = buildChatSystem(baseSystem, executor)
         let retryEmpty = false
@@ -829,12 +1085,14 @@ export function createSupplierInjector({
         let lastToolSig = ''
         let repeatToolCount = 0
         let loopStoppedNotice = ''
+        let lastFinalRes = null
+        let usedFallbackCompletion = false
 
         let lastToolProgressAt = 0
         const maxChatToolTurns = resolveMaxChatToolTurns({ payloadMax: payload.maxToolTurns, mixCfg })
         const isUnlimited = maxChatToolTurns === UNLIMITED_CHAT_TOOL_TURNS
         for (let turn = 1; isUnlimited || turn <= maxChatToolTurns; turn++) {
-          if (turn > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages)
+          if (protocolMessages.length > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages)
           let sepAdded = false
           const separateFromPreviousTurn = answer.length > 0 && !continuing
           continuing = false
@@ -856,14 +1114,19 @@ export function createSupplierInjector({
           }
 
           let res
+          const turnMessages = retryEmpty
+            ? (() => {
+              const copy = protocolMessages.slice()
+              appendControlUserMessage(provider.protocol, copy, EMPTY_RETRY_PROMPT)
+              return copy
+            })()
+            : protocolMessages
           try {
             res = await streamTurnWithTools({
               sessionId: convId,
               ref: provider,
-              messages: protocolMessages,
-              system: retryEmpty
-                ? `${systemPrompt}\n\nThe previous stream ended without a response or tool call. Continue from the conversation above.`
-                : systemPrompt,
+              messages: turnMessages,
+              system: systemPrompt,
               reasoning: effectiveReasoning,
               tools: executor.definitions,
               signal: controller.signal,
@@ -873,6 +1136,7 @@ export function createSupplierInjector({
               onToolDelta,
               onConnected,
               onKeepalive,
+              onUsage,
             })
           } catch (err) {
             if (turn === 1 && !answer && hasImages && !imagesStripped && isImagesUnsupportedError(err?.message || err)) {
@@ -884,6 +1148,8 @@ export function createSupplierInjector({
             }
             if (turn === 1 && !answer && isToolsUnsupportedError(err?.message || err)) {
               const fallbackMsgs = imagesStripped ? textOnlyMessages() : messages
+              usedFallbackCompletion = true
+              protocolMessages = formatProtocolMessages(fallbackMsgs, provider.protocol)
               await streamCompletion({
                 sessionId: convId,
                 ref,
@@ -894,6 +1160,7 @@ export function createSupplierInjector({
                 providers,
                 onDelta: pushDelta,
                 onReasoning: pushReasoning,
+                onUsage,
               })
               break
             }
@@ -920,6 +1187,7 @@ export function createSupplierInjector({
               continue
             }
             if (answer.trim() && !res.toolCalls?.length) {
+              lastFinalRes = res
               pushDelta(`\n\n> ${noticeText('响应已达到长度限制，可回复「继续」接着输出。')}`)
               needsAnswer = false
               break
@@ -927,7 +1195,7 @@ export function createSupplierInjector({
             throw new Error('响应已达到长度限制，请继续提问或缩小请求范围。')
           }
           if (!res.toolCalls?.length) {
-            if (res.text?.trim()) { needsAnswer = false; break }
+            if (res.text?.trim()) { lastFinalRes = res; needsAnswer = false; break }
             if (canRetryEmpty && canContinueTurn) {
               retryEmpty = true
               continuing = !separateFromPreviousTurn && answer.length > 0
@@ -949,6 +1217,7 @@ export function createSupplierInjector({
             const evId = `${turn}_${tc.id || tc.name}`
             await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: 'running' })
             const result = await executor.execute(tc.name, tc.arguments)
+            executedTools.push({ name: tc.name, args: tc.arguments, status: result.ok ? 'ok' : 'error', summary: result.summary })
             await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: result.ok ? 'ok' : 'error', summary: result.summary })
             toolResults.push({ id: tc.id, name: tc.name, ok: result.ok, output: result.output })
           }
@@ -966,12 +1235,18 @@ export function createSupplierInjector({
           compactProtocolToolOutputs(provider.protocol, protocolMessages)
           let wrapSepAdded = false
           const needWrapSep = answer.length > 0
+          const wrapMessages = protocolMessages.slice()
+          appendControlUserMessage(
+            provider.protocol,
+            wrapMessages,
+            `[Tool call round limit (${isUnlimited ? 'repeat-guard' : maxChatToolTurns}) reached for this turn. Do NOT call any more tools. Summarize your findings and completed work clearly, and briefly list what remains if the user asks to continue.]`,
+          )
           try {
-            await streamTurnWithTools({
+            const wrapRes = await streamTurnWithTools({
               sessionId: convId,
               ref: provider,
-              messages: protocolMessages,
-              system: `${systemPrompt}\n\n[Tool call round limit (${isUnlimited ? 'repeat-guard' : maxChatToolTurns}) reached for this turn. Do NOT call any more tools. Summarize your findings and completed work clearly, and briefly list what remains if the user asks to continue.]`,
+              messages: wrapMessages,
+              system: systemPrompt,
               reasoning: effectiveReasoning,
               tools: executor.definitions,
               signal: controller.signal,
@@ -986,13 +1261,43 @@ export function createSupplierInjector({
               onReasoning: pushReasoning,
               onConnected,
               onKeepalive,
+              onUsage,
             })
+            if (wrapRes) {
+              protocolMessages = wrapMessages
+              lastFinalRes = wrapRes
+            }
           } catch (wrapErr) {
             if (controller.signal.aborted) throw wrapErr
           }
           const notice = loopStoppedNotice || `已达到本轮工具调用上限（${maxChatToolTurns} 轮），可回复「继续」接着执行。`
           if (!answer.trim()) throw new Error(notice)
           pushDelta(`\n\n> ${noticeText(notice)}`)
+        }
+        if (convId && answer.trim() && protocolHistoryEnabled) {
+          const candidate = protocolMessages.slice()
+          appendFinalProtocolReply(provider.protocol, candidate, usedFallbackCompletion ? null : lastFinalRes, answer)
+          if (!hasInlineImageData(candidate) && protocolHistoryFitsBudget(candidate)) {
+            const trimmedAnswer = answer.trim()
+            const toolSummary = formatExecutedToolsSummary(executedTools)
+            const visiblePrefix = imagesStripped ? textOnlyMessages() : messages
+            saveProtocolHistory(convId, {
+              providerId: provider.id,
+              model: provider.model,
+              protocol: provider.protocol,
+              baseUrl: scope.baseUrl,
+              cwd: scope.cwd,
+              toolsMode: scope.toolsMode,
+              allowExternalPaths: scope.allowExternalPaths,
+              messages: candidate,
+              prefixEntries: visiblePrefix.map(visibleMessageSig),
+              lastAnswerHash: hashHistoryText(trimmedAnswer),
+              lastToolSummaryHash: toolSummary ? hashHistoryText(`${toolSummary}\n\n${trimmedAnswer}`) : '',
+              updatedAt: Date.now(),
+            }, historyDir)
+          } else {
+            clearProtocolHistory(convId, historyDir)
+          }
         }
       }
 

@@ -6,9 +6,12 @@ import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import {
   buildRequestBody,
+  buildTurnRequestBody,
   cleanImages,
+  clearCacheFieldCapabilitiesForTest,
   endpointFor,
   nonStreamingEndpointFor,
+  extractCacheUsage,
   extractDelta,
   extractError,
   extractReasoning,
@@ -626,6 +629,328 @@ describe('provider.mjs streaming, reasoning, and error handling', () => {
       }),
       /保活心跳/,
     )
+  })
+
+  it('applies session affinity, prompt_cache_key toggles, Anthropic non-thinking cache breakpoints, and usage parsing', () => {
+    const prevHeader = process.env.AGY_SUPPLIER_SESSION_HEADER
+    const prevKey = process.env.AGY_SUPPLIER_PROMPT_CACHE_KEY
+    const prevStreamOpts = process.env.AGY_SUPPLIER_STREAM_OPTIONS
+    try {
+      delete process.env.AGY_SUPPLIER_SESSION_HEADER
+      delete process.env.AGY_SUPPLIER_PROMPT_CACHE_KEY
+      delete process.env.AGY_SUPPLIER_STREAM_OPTIONS
+
+      const oai = { protocol: 'openai', baseUrl: 'https://api.example/v1', apiKey: 'k', model: 'm1' }
+      const oaiOtherKey = { ...oai, apiKey: 'k2' }
+      const oaiOtherBase = { ...oai, baseUrl: 'https://other.example/v1' }
+      const scopedSid = endpointFor(oai, { sessionId: 'conv_123' }).headers['x-session-id']
+      assert.match(scopedSid, /^agy_[a-f0-9]{32}$/)
+      assert.notEqual(scopedSid, 'conv_123')
+      assert.equal(endpointFor(oai, { sessionId: 'conv_123' }).headers['x-session-id'], scopedSid)
+      assert.notEqual(endpointFor(oai, { sessionId: 'conv_456' }).headers['x-session-id'], scopedSid)
+      assert.notEqual(endpointFor(oaiOtherKey, { sessionId: 'conv_123' }).headers['x-session-id'], scopedSid)
+      assert.notEqual(endpointFor(oaiOtherBase, { sessionId: 'conv_123' }).headers['x-session-id'], scopedSid)
+      assert.equal(endpointFor({ ...oai, sessionAffinityHeader: false }, { sessionId: 'conv_123' }).headers['x-session-id'], undefined)
+      process.env.AGY_SUPPLIER_SESSION_HEADER = '0'
+      assert.equal(endpointFor(oai, { sessionId: 'conv_123' }).headers['x-session-id'], undefined)
+      delete process.env.AGY_SUPPLIER_SESSION_HEADER
+
+      const body = buildRequestBody(oai, [{ role: 'user', content: 'hi' }], 'sys', '', { sessionId: 'conv_123' })
+      assert.equal(body.prompt_cache_key, scopedSid)
+      assert.deepEqual(body.stream_options, { include_usage: true })
+      const turnBody = buildTurnRequestBody(oai, [{ role: 'user', content: 'hi' }], 'sys', '', [], true, { sessionId: 'conv_123' })
+      assert.equal(turnBody.prompt_cache_key, scopedSid)
+      process.env.AGY_SUPPLIER_STREAM_OPTIONS = '0'
+      assert.equal(buildRequestBody(oai, [{ role: 'user', content: 'hi' }], 'sys', '', { sessionId: 'conv_123' }).stream_options, undefined)
+      assert.equal(buildTurnRequestBody(oai, [{ role: 'user', content: 'hi' }], 'sys', '', [], true, { sessionId: 'conv_123' }).stream_options, undefined)
+      delete process.env.AGY_SUPPLIER_STREAM_OPTIONS
+      assert.equal(buildRequestBody({ ...oai, promptCacheKey: false }, [{ role: 'user', content: 'hi' }], 'sys', '', { sessionId: 'conv_123' }).prompt_cache_key, undefined)
+      process.env.AGY_SUPPLIER_PROMPT_CACHE_KEY = '0'
+      assert.equal(buildTurnRequestBody(oai, [{ role: 'user', content: 'hi' }], 'sys', '', [], true, { sessionId: 'conv_123' }).prompt_cache_key, undefined)
+      delete process.env.AGY_SUPPLIER_PROMPT_CACHE_KEY
+
+      const anth = { protocol: 'anthropic', baseUrl: 'https://api.example/v1', apiKey: 'k', model: 'claude' }
+      const anthTurn = buildTurnRequestBody(
+        anth,
+        [
+          {
+            role: 'assistant',
+            content: [
+              { type: 'text', text: 'kept block' },
+              { type: 'thinking', thinking: 'hmm' },
+              { type: 'redacted_thinking', data: 'abc' },
+              { type: 'text', text: '' },
+            ],
+          },
+          { role: 'user', content: 'next' },
+        ],
+        'sys prompt',
+        '',
+        [{ name: 'read_file', description: 'read', parameters: { type: 'object' } }],
+        true,
+      )
+      assert.deepEqual(anthTurn.system[0].cache_control, { type: 'ephemeral' })
+      assert.deepEqual(anthTurn.tools[0].cache_control, { type: 'ephemeral' })
+      assert.deepEqual(anthTurn.messages[0].content[0].cache_control, { type: 'ephemeral' })
+      assert.equal(anthTurn.messages[0].content[1].cache_control, undefined)
+      assert.equal(anthTurn.messages[0].content[2].cache_control, undefined)
+      assert.equal(anthTurn.messages[0].content[3].cache_control, undefined)
+
+      const anthAllThinking = buildTurnRequestBody(
+        anth,
+        [
+          { role: 'assistant', content: [{ type: 'thinking', thinking: 'only think' }] },
+          { role: 'user', content: 'next' },
+        ],
+        'sys',
+        '',
+        [],
+        true,
+      )
+      assert.equal(anthAllThinking.messages[0].content[0].cache_control, undefined)
+
+      assert.deepEqual(extractCacheUsage({ usage: { prompt_tokens: 100, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 80 } } }), { inputTokens: 100, outputTokens: 10, cachedTokens: 80 })
+      assert.deepEqual(extractCacheUsage({ response: { usage: { input_tokens: 200, output_tokens: 20, input_tokens_details: { cached_tokens: 150 } } } }), { inputTokens: 200, outputTokens: 20, cachedTokens: 150 })
+      assert.deepEqual(extractCacheUsage({ usage: { prompt_tokens: 300, prompt_cache_hit_tokens: 256 } }), { inputTokens: 300, cachedTokens: 256 })
+      assert.deepEqual(extractCacheUsage({ message: { usage: { input_tokens: 50, cache_read_input_tokens: 40, cache_creation_input_tokens: 10 } } }), { inputTokens: 50, cacheReadInputTokens: 40, cacheCreationInputTokens: 10 })
+      assert.deepEqual(extractCacheUsage({ usageMetadata: { promptTokenCount: 400, candidatesTokenCount: 30, cachedContentTokenCount: 300 } }), { inputTokens: 400, outputTokens: 30, cachedContentTokenCount: 300 })
+    } finally {
+      if (prevHeader === undefined) delete process.env.AGY_SUPPLIER_SESSION_HEADER
+      else process.env.AGY_SUPPLIER_SESSION_HEADER = prevHeader
+      if (prevKey === undefined) delete process.env.AGY_SUPPLIER_PROMPT_CACHE_KEY
+      else process.env.AGY_SUPPLIER_PROMPT_CACHE_KEY = prevKey
+      if (prevStreamOpts === undefined) delete process.env.AGY_SUPPLIER_STREAM_OPTIONS
+      else process.env.AGY_SUPPLIER_STREAM_OPTIONS = prevStreamOpts
+    }
+  })
+
+  it('automatically degrades unsupported prompt_cache_key and stream_options on 400/422 and remembers capability', async () => {
+    const received = []
+    clearCacheFieldCapabilitiesForTest()
+    try {
+      handler = (_req, res, rawBody) => {
+        const payload = JSON.parse(rawBody || '{}')
+        received.push(payload)
+        if (payload.prompt_cache_key !== undefined) {
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: 'Unrecognized request argument: prompt_cache_key' } }))
+          return
+        }
+        if (payload.stream_options !== undefined) {
+          res.writeHead(422, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ detail: 'Extra inputs are not permitted: stream_options' }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write('data: {"choices":[{"delta":{"content":"fallback ok"},"finish_reason":"stop"}]}\n\n')
+        res.write('data: [DONE]\n\n')
+        res.end()
+      }
+      const providers = mkProviders('openai')
+      const r1 = await streamTurnWithTools({
+        ref: 'p1::m1',
+        sessionId: 'conv_cap',
+        messages: [{ role: 'user', content: 'hi' }],
+        providers,
+      })
+      assert.equal(r1.text, 'fallback ok')
+      assert.equal(received.length, 3)
+      assert.ok(received[0].prompt_cache_key)
+      assert.equal(received[1].prompt_cache_key, undefined)
+      assert.ok(received[1].stream_options)
+      assert.equal(received[2].prompt_cache_key, undefined)
+      assert.equal(received[2].stream_options, undefined)
+
+      // Subsequent request omits both fields on its very first attempt
+      const r2 = await streamTurnWithTools({
+        ref: 'p1::m1',
+        sessionId: 'conv_cap',
+        messages: [{ role: 'user', content: 'again' }],
+        providers,
+      })
+      assert.equal(r2.text, 'fallback ok')
+      assert.equal(received.length, 4)
+      assert.equal(received[3].prompt_cache_key, undefined)
+      assert.equal(received[3].stream_options, undefined)
+
+      // Unrelated 400 must NOT retry
+      clearCacheFieldCapabilitiesForTest()
+      received.length = 0
+      handler = (_req, res) => {
+        received.push('hit')
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'invalid model specified' } }))
+      }
+      await assert.rejects(
+        () => streamTurnWithTools({
+          ref: 'p1::m1',
+          sessionId: 'conv_cap',
+          messages: [{ role: 'user', content: 'bad' }],
+          providers,
+        }),
+        /HTTP 400.*invalid model/,
+      )
+      assert.equal(received.length, 1)
+    } finally {
+      clearCacheFieldCapabilitiesForTest()
+    }
+  })
+
+  it('automatically strips Anthropic cache_control on 400/422 rejection and honors AGY_SUPPLIER_ANTHROPIC_CACHE=0', async () => {
+    const prevAnthCache = process.env.AGY_SUPPLIER_ANTHROPIC_CACHE
+    const received = []
+    clearCacheFieldCapabilitiesForTest()
+    const hasCC = obj => JSON.stringify(obj).includes('"cache_control"')
+    try {
+      const anth = { protocol: 'anthropic', baseUrl: 'https://api.example/v1', apiKey: 'k', model: 'claude' }
+      const tools = [{ name: 'read_file', description: 'read', parameters: { type: 'object' } }]
+      const msgs = [{ role: 'user', content: 'first' }, { role: 'assistant', content: 'reply' }, { role: 'user', content: 'next' }]
+      process.env.AGY_SUPPLIER_ANTHROPIC_CACHE = '0'
+      const optOutBody = buildRequestBody(anth, msgs, 'sys prompt', '')
+      assert.equal(optOutBody.system, 'sys prompt')
+      assert.equal(hasCC(optOutBody), false)
+      const optOutTurn = buildTurnRequestBody(anth, msgs, 'sys prompt', '', tools, true)
+      assert.equal(optOutTurn.system, 'sys prompt')
+      assert.equal(hasCC(optOutTurn), false)
+      delete process.env.AGY_SUPPLIER_ANTHROPIC_CACHE
+
+      handler = (_req, res, rawBody) => {
+        const payload = JSON.parse(rawBody || '{}')
+        received.push(payload)
+        if (hasCC(payload)) {
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: 'messages.0.content.0.cache_control: unsupported field' } }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write('data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n')
+        res.write('data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"anth ok"}}\n\n')
+        res.write('data: {"type":"content_block_stop","index":0}\n\n')
+        res.end()
+      }
+      const providers = mkProviders('anthropic')
+      const r1 = await streamTurnWithTools({
+        ref: 'p1::m1',
+        messages: msgs,
+        system: 'sys prompt',
+        tools,
+        providers,
+      })
+      assert.equal(r1.text, 'anth ok')
+      assert.equal(received.length, 2)
+      assert.equal(hasCC(received[0]), true)
+      assert.equal(received[1].system, 'sys prompt')
+      assert.equal(hasCC(received[1]), false)
+
+      // Subsequent call omits cache_control on the very first attempt
+      const r2 = await streamTurnWithTools({
+        ref: 'p1::m1',
+        messages: msgs,
+        system: 'sys prompt',
+        tools,
+        providers,
+      })
+      assert.equal(r2.text, 'anth ok')
+      assert.equal(received.length, 3)
+      assert.equal(received[2].system, 'sys prompt')
+      assert.equal(hasCC(received[2]), false)
+    } finally {
+      clearCacheFieldCapabilitiesForTest()
+      if (prevAnthCache === undefined) delete process.env.AGY_SUPPLIER_ANTHROPIC_CACHE
+      else process.env.AGY_SUPPLIER_ANTHROPIC_CACHE = prevAnthCache
+    }
+  })
+
+  it('preserves sessionAffinityHeader, promptCacheKey, and protocolHistory false flags through loadCatalog() and findModel()', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cache-flags-'))
+    const shared = path.join(tmp, 'shared.json')
+    const local = path.join(tmp, 'config.json')
+    try {
+      fs.writeFileSync(shared, JSON.stringify({
+        providers: [{
+          id: 'p1', name: 'Shared', protocol: 'openai',
+          baseUrl: 'https://opencode.ai/inference/go/openai/v1', apiKey: 'k',
+          models: ['m1'],
+          sessionAffinityHeader: true,
+          promptCacheKey: true,
+          protocolHistory: true,
+        }],
+      }))
+      fs.writeFileSync(local, JSON.stringify({
+        providers: [{
+          id: 'p1', name: 'Local', protocol: 'openai',
+          baseUrl: 'https://opencode.ai/inference/go/openai/v1', apiKey: 'k',
+          models: ['m1'],
+          sessionAffinityHeader: false,
+          promptCacheKey: false,
+          protocolHistory: false,
+        }],
+      }))
+      const catalog = loadCatalog({ localStore: local, sharedStore: shared })
+      const model = findModel('p1::m1', catalog)
+      assert.equal(model.sessionAffinityHeader, false)
+      assert.equal(model.promptCacheKey, false)
+      assert.equal(model.protocolHistory, false)
+
+      const ep = endpointFor(model, { sessionId: 'conv_123' })
+      assert.equal(ep.headers['x-session-id'], undefined)
+      assert.match(ep.headers['x-opencode-session'], /^ses_[a-f0-9]{32}$/)
+      assert.equal(buildRequestBody(model, [{ role: 'user', content: 'hi' }], 'sys', '', { sessionId: 'conv_123' }).prompt_cache_key, undefined)
+      assert.equal(buildTurnRequestBody(model, [{ role: 'user', content: 'hi' }], 'sys', '', [], true, { sessionId: 'conv_123' }).prompt_cache_key, undefined)
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('concatenates chunked Anthropic signature_delta onto thinking blocks in streamTurnWithTools', async () => {
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}\n\n')
+      res.write('data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 1"}}\n\n')
+      res.write('data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_part_1_"}}\n\n')
+      res.write('data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"part_2"}}\n\n')
+      res.write('data: {"type":"content_block_stop","index":0}\n\n')
+      res.write('data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n')
+      res.write('data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"final"}}\n\n')
+      res.write('data: {"type":"content_block_stop","index":1}\n\n')
+      res.end()
+    }
+    const res = await streamTurnWithTools({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('anthropic'),
+    })
+    assert.equal(res.text, 'final')
+    assert.equal(res.rawContent[0].type, 'thinking')
+    assert.equal(res.rawContent[0].thinking, 'step 1')
+    assert.equal(res.rawContent[0].signature, 'sig_part_1_part_2')
+  })
+
+  it('does not overwrite positive cache/input usage fields with trailing zeros when merging SSE chunks', async () => {
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"type":"message_start","message":{"usage":{"input_tokens":1200,"cache_read_input_tokens":900,"cache_creation_input_tokens":300}}}\n\n')
+      res.write('data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n')
+      res.write('data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n')
+      res.write('data: {"type":"content_block_stop","index":0}\n\n')
+      res.write('data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"output_tokens":45,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}\n\n')
+      res.end()
+    }
+    let lastUsage = null
+    const res = await streamTurnWithTools({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('anthropic'),
+      onUsage: u => { lastUsage = u },
+    })
+    assert.equal(res.text, 'ok')
+    assert.deepEqual(res.usage, {
+      inputTokens: 1200,
+      cacheReadInputTokens: 900,
+      cacheCreationInputTokens: 300,
+      outputTokens: 45,
+    })
+    assert.deepEqual(lastUsage, res.usage)
   })
 })
 

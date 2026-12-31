@@ -4,7 +4,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
-import { clearMemorySessionsForTest, continueSupplierAgent, createAgentSession, getAgentSession, listAgentSessions, runSupplierAgent } from '../agent.mjs'
+import { clearMemorySessionsForTest, compactProtocolToolOutputs, continueSupplierAgent, createAgentSession, getAgentSession, listAgentSessions, measureEffectiveProtocolChars, runSupplierAgent, truncateToolOutput } from '../agent.mjs'
 import { buildSafeEnv, checkCommandPolicy, createToolExecutor, resolveSafePath } from '../agent_tools.mjs'
 import { loadActiveWorkspace, readHostPermissions, resolveEffectivePermissions, saveActiveWorkspace, saveMixConfig } from '../mix_settings.mjs'
 import { resolveModelRef } from '../provider.mjs'
@@ -569,6 +569,136 @@ describe('provider.mjs resolveModelRef and agent.mjs 4-protocol tool loops', () 
       else process.env.AGY_SUPPLIER_MIX_STORE = prevStore
       if (prevSessDir === undefined) delete process.env.AGY_SUPPLIER_SESSIONS_DIR
       else process.env.AGY_SUPPLIER_SESSIONS_DIR = prevSessDir
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('truncates oversized tool outputs preserving head/tail and compacts with hysteresis watermarks', () => {
+    assert.equal(truncateToolOutput('short text', 100), 'short text')
+    const big = 'HEAD_' + 'A'.repeat(200) + '_MIDDLE_' + 'B'.repeat(200) + '_TAIL'
+    const trunc = truncateToolOutput(big, 160)
+    assert.ok(trunc.length <= 160)
+    assert.ok(trunc.startsWith('HEAD_'))
+    assert.ok(trunc.endsWith('_TAIL'))
+    assert.match(trunc, /\[Tool output truncated at write time; original length: \d+ characters\]/)
+    assert.ok(truncateToolOutput(big, 20).length <= 20)
+
+    const mkMsgs = () => [
+      { role: 'user', content: 'start' },
+      ...Array.from({ length: 6 }, (_, i) => ({
+        role: 'tool',
+        tool_call_id: `tc_${i}`,
+        content: `SLOT_${i}_` + 'x'.repeat(1000),
+      })),
+    ]
+    const untouched = mkMsgs()
+    assert.equal(compactProtocolToolOutputs('openai', untouched, { highWatermarkChars: 100_000, lowWatermarkChars: 50_000, keepRecent: 2, maxStaleChars: 200 }), 0)
+
+    const msgs = mkMsgs()
+    const totalBefore = JSON.stringify(msgs).length
+    const compacted = compactProtocolToolOutputs('openai', msgs, {
+      highWatermarkChars: totalBefore - 1,
+      lowWatermarkChars: totalBefore - 1500,
+      keepRecent: 2,
+      maxStaleChars: 200,
+    })
+    assert.ok(compacted > 0 && compacted < 4, `expected hysteresis early-stop, got ${compacted}`)
+    assert.match(msgs[1].content, /Earlier tool output truncated/)
+    assert.ok(msgs.at(-1).content.startsWith('SLOT_5_'))
+    assert.ok(msgs.at(-2).content.startsWith('SLOT_4_'))
+    assert.ok(JSON.stringify(msgs).length <= totalBefore - 1500)
+  })
+
+  it('ignores reasoning.encrypted_content when measuring size, enforces batch reclaim threshold, and compacts on continuation turn 1', async () => {
+    const bigEncrypted = 'ENC_'.repeat(100_000)
+    const respMsgs = [
+      { role: 'user', content: 'analyze' },
+      { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 's' }], encrypted_content: bigEncrypted },
+      { type: 'function_call_output', call_id: 'c1', output: 'A'.repeat(2000) },
+      { type: 'function_call_output', call_id: 'c2', output: 'B'.repeat(2000) },
+    ]
+    const eff = measureEffectiveProtocolChars(respMsgs)
+    assert.ok(eff < 10_000, `expected encrypted_content excluded, got ${eff}`)
+    assert.equal(compactProtocolToolOutputs('openai-responses', respMsgs, { keepRecent: 1, maxStaleChars: 200 }), 0)
+    assert.equal(respMsgs[1].encrypted_content, bigEncrypted)
+
+    // When non-reclaimable baseline exceeds high watermark, small reclaimable tails do not thrash prefix every turn
+    const baselineMsgs = [
+      { role: 'user', content: 'BASE_'.repeat(2000) },
+      { role: 'tool', tool_call_id: 't1', content: 'S'.repeat(1200) },
+      { role: 'tool', tool_call_id: 't2', content: 'R'.repeat(1000) },
+    ]
+    assert.equal(compactProtocolToolOutputs('openai', baselineMsgs, {
+      highWatermarkChars: 5000,
+      lowWatermarkChars: 2000, // minBatchReclaimChars = 1500
+      keepRecent: 1,
+      maxStaleChars: 200,
+    }), 0)
+    assert.equal(baselineMsgs[1].content.length, 1200)
+
+    // Once reclaimable chars reach the batch threshold (>= 1500), compaction runs in a batch
+    baselineMsgs.splice(2, 0, { role: 'tool', tool_call_id: 't1b', content: 'T'.repeat(1200) })
+    const batchCompacted = compactProtocolToolOutputs('openai', baselineMsgs, {
+      highWatermarkChars: 5000,
+      lowWatermarkChars: 2000,
+      keepRecent: 1,
+      maxStaleChars: 200,
+    })
+    assert.equal(batchCompacted, 2)
+    assert.match(baselineMsgs[1].content, /Earlier tool output truncated/)
+    assert.match(baselineMsgs[2].content, /Earlier tool output truncated/)
+
+    // continueSupplierAgent compacts an oversized persisted history on turn 1 of continuation
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cont-compact-'))
+    const sessionsDir = path.join(tmp, 'sessions')
+    const healthStore = path.join(tmp, 'health.json')
+    const auditLog = path.join(tmp, 'audit.jsonl')
+    fs.mkdirSync(sessionsDir, { recursive: true })
+    try {
+      const sid = 'sa_cont_compact'
+      const oversizedHistory = [
+        { role: 'user', content: 'initial task' },
+        ...Array.from({ length: 28 }, (_, i) => [
+          { role: 'assistant', content: null, tool_calls: [{ id: `tc_${i}`, type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+          { role: 'tool', tool_call_id: `tc_${i}`, content: `OLD_${i}_` + 'x'.repeat(11_000) },
+        ]).flat(),
+        { role: 'assistant', content: 'done first round' },
+      ]
+      fs.writeFileSync(path.join(sessionsDir, `${sid}.json`), JSON.stringify({
+        id: sid,
+        ref: 'oai::follow-up',
+        providerId: 'oai',
+        model: 'follow-up',
+        protocol: 'openai',
+        cwd: tmp,
+        mode: 'read_only',
+        allowCommands: false,
+        allowWeb: false,
+        allowExternalPaths: false,
+        system: 'sys',
+        reasoning: '',
+        status: 'completed',
+        protocolMessages: oversizedHistory,
+        toolTrace: [],
+        filesModified: [],
+        fileDiffs: [],
+        updatedAt: Date.now(),
+      }))
+      const providers = [{ id: 'oai', name: 'OAI', protocol: 'openai', baseUrl, apiKey: 'k', models: ['follow-up'] }]
+      const contRes = await continueSupplierAgent({
+        sessionId: sid,
+        prompt: 'follow-up check',
+        providers,
+        sessionsDir,
+        healthStore,
+        auditLog,
+      })
+      assert.equal(contRes.status, 'completed')
+      const persisted = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${sid}.json`), 'utf8'))
+      const firstTool = persisted.protocolMessages.find(m => m.role === 'tool')
+      assert.match(firstTool.content, /Earlier tool output truncated/)
+    } finally {
+      clearMemorySessionsForTest()
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })

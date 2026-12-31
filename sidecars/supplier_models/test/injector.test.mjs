@@ -6,8 +6,8 @@ import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
 import { after, before, describe, it } from 'node:test'
-import { compactProtocolToolOutputs, createSupplierInjector, openLocalLink, parseWorkspacePath, readLocalImageDataUrl, resolveLocalLinkTarget, resolveMaxChatToolTurns, targetPage } from '../injector.mjs'
-import { loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from '../history_store.mjs'
+import { appendControlUserMessage, appendFinalProtocolReply, canReuseProtocolHistory, compactProtocolToolOutputs, createSupplierInjector, formatExecutedToolsSummary, hasInlineImageData, isProtocolHistoryEnabled, openLocalLink, parseWorkspacePath, protocolHistoryFitsBudget, readLocalImageDataUrl, resolveLocalLinkTarget, resolveMaxChatToolTurns, targetPage, trimMessagesHysteresis, visibleMessageSig } from '../injector.mjs'
+import { compactTurns, loadConversationHistory, loadProtocolHistory, loadUiState, MAX_PERSISTED_TOOLS_PER_TURN, MAX_PROTOCOL_HISTORY_BYTES, saveConversationHistory, saveProtocolHistory, saveUiState } from '../history_store.mjs'
 import { SIDE_PANEL_HTML, snapshotCoreFiles } from '../main.mjs'
 
 const PKG_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
@@ -89,6 +89,13 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
         const text = typeof firstUser?.content === 'string'
           ? firstUser.content
           : (Array.isArray(firstUser?.content) ? firstUser.content.find(p => p.type === 'text')?.text || '' : '')
+        if (text === 'echo-prefix') {
+          const roles = parsed.messages.filter(m => m.role !== 'system').map(m => `${m.role}:${String(m.content || '').slice(0, 24)}`).join('|')
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.write(`data: {"choices":[{"delta":{"content":${JSON.stringify(`SEEN:${roles}`)}}}]}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
         if (text === 'vision-ok') {
           const hasImg = Array.isArray(firstUser?.content) && firstUser.content.some(p => p.type === 'image_url')
           res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -108,6 +115,19 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
           res.end('data: [DONE]\n\n')
           return
         }
+        if (text === 'usage-multiturn') {
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          if (!parsed.messages.some(m => m.role === 'tool')) {
+            res.write('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"usage_tc1","function":{"name":"read_file","arguments":"{\\"path\\":\\"hello.txt\\"}"}}]}}]}\n\n')
+            res.write('data: {"usage":{"prompt_tokens":100,"completion_tokens":10,"cache_creation_input_tokens":120,"cache_read_input_tokens":0}}\n\n')
+            res.end('data: [DONE]\n\n')
+            return
+          }
+          res.write('data: {"choices":[{"delta":{"content":"Usage turn 2 OK"}}]}\n\n')
+          res.write('data: {"usage":{"prompt_tokens":200,"completion_tokens":20,"cache_read_input_tokens":120}}\n\n')
+          res.end('data: [DONE]\n\n')
+          return
+        }
         if (text === 'tools-chat') {
           res.writeHead(200, { 'content-type': 'text/event-stream' })
           if (!parsed.messages.some(m => m.role === 'tool')) {
@@ -120,9 +140,10 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
           return
         }
         if (text === 'tools-limit-wrap') {
-          const sysMsg = parsed.messages.find(m => m.role === 'system')?.content || ''
+          const lastMsg = parsed.messages.at(-1)
+          const lastUserText = lastMsg?.role === 'user' ? String(lastMsg.content || '') : ''
           res.writeHead(200, { 'content-type': 'text/event-stream' })
-          if (sysMsg.includes('Tool call round limit')) {
+          if (lastUserText.includes('Tool call round limit')) {
             res.write('data: {"choices":[{"delta":{"content":"Wrap-up summary from gathered tool results."}}]}\n\n')
             res.end('data: [DONE]\n\n')
             return
@@ -143,9 +164,10 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
           return
         }
         if (text === 'empty-drop-once') {
-          const sysMsg = parsed.messages.find(m => m.role === 'system')?.content || ''
+          const lastMsg = parsed.messages.at(-1)
+          const lastUserText = lastMsg?.role === 'user' ? String(lastMsg.content || '') : ''
           res.writeHead(200, { 'content-type': 'text/event-stream' })
-          if (!sysMsg.includes('The previous stream ended without a response or tool call')) {
+          if (!lastUserText.includes('The previous stream ended without a response or tool call')) {
             res.write('data: {"choices":[{"delta":{"reasoning_content":"stale think"}}]}\n\n')
             res.end('data: [DONE]\n\n')
             return
@@ -549,6 +571,740 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     assert.equal(msgs.at(-1).content, 'FILE_7_CONTENT_' + 'x'.repeat(2000))
   })
 
+  it('merges synthetic control prompts into trailing user messages for Anthropic and Gemini without mutating originals', () => {
+    const note = '[control note]'
+
+    const anthStrOrig = { role: 'user', content: 'hello' }
+    const anthStr = [anthStrOrig]
+    appendControlUserMessage('anthropic', anthStr, note)
+    assert.equal(anthStr.length, 1)
+    assert.equal(anthStr[0].content, 'hello\n\n[control note]')
+    assert.equal(anthStrOrig.content, 'hello')
+
+    const anthArrContent = [{ type: 'tool_result', tool_use_id: 'tu1', content: 'res' }]
+    const anthArrOrig = { role: 'user', content: anthArrContent }
+    const anthArr = [anthArrOrig]
+    appendControlUserMessage('anthropic', anthArr, note)
+    assert.equal(anthArr.length, 1)
+    assert.deepEqual(anthArr[0].content, [
+      { type: 'tool_result', tool_use_id: 'tu1', content: 'res' },
+      { type: 'text', text: note },
+    ])
+    assert.equal(anthArrContent.length, 1)
+
+    const gemTextParts = [{ text: 'hi gem' }]
+    const gemTextOrig = { role: 'user', parts: gemTextParts }
+    const gemText = [gemTextOrig]
+    appendControlUserMessage('gemini', gemText, note)
+    assert.equal(gemText.length, 1)
+    assert.deepEqual(gemText[0].parts, [{ text: 'hi gem' }, { text: `\n\n${note}` }])
+    assert.equal(gemTextParts.length, 1)
+
+    const gemFnParts = [{ functionResponse: { name: 'read_file', response: { ok: true } } }]
+    const gemFnOrig = { role: 'user', parts: gemFnParts }
+    const gemFn = [gemFnOrig]
+    appendControlUserMessage('gemini', gemFn, note)
+    assert.equal(gemFn.length, 1)
+    assert.deepEqual(gemFn[0].parts, [
+      { functionResponse: { name: 'read_file', response: { ok: true } } },
+      { text: `\n\n${note}` },
+    ])
+    assert.equal(gemFnParts.length, 1)
+
+    for (const proto of ['openai', 'openai-responses']) {
+      const list = [{ role: 'user', content: 'hi' }]
+      appendControlUserMessage(proto, list, note)
+      assert.equal(list.length, 2)
+      assert.deepEqual(list[1], { role: 'user', content: note })
+    }
+  })
+
+  it('tracks per-turn cache usage independently without leaking cacheCreationInputTokens across tool rounds', async () => {
+    const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-usage-ws-'))
+    fs.writeFileSync(path.join(wsDir, 'hello.txt'), 'USAGE_FILE_OK')
+    injector.setWorkspace(wsDir)
+    evalLog.length = 0
+    try {
+      wsClient.send({
+        method: 'Runtime.bindingCalled',
+        params: {
+          name: '__agySupplierBridge',
+          payload: JSON.stringify({
+            type: 'complete', requestId: 'r_usage', conversationId: 'convUsage', ref: 'p1::m1',
+            toolsMode: 'web_readonly',
+            messages: [{ role: 'user', content: 'usage-multiturn' }],
+          }),
+        },
+      })
+      for (let i = 0; i < 100 && !evalLog.some(x => x.kind === 'complete' && x.expr.includes('"r_usage"')); i++) {
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      const completeEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r_usage"'))
+      assert.ok(completeEv && completeEv.expr.includes('Usage turn 2 OK'))
+      assert.deepEqual(injector.status().lastRequest.usage, {
+        inputTokens: 200,
+        outputTokens: 20,
+        cacheReadInputTokens: 120,
+      })
+    } finally {
+      fs.rmSync(wsDir, { recursive: true, force: true })
+    }
+  })
+
+  it('validates full visible prefix, scope, opt-out flags, and safe long-tool-turn trimming for protocol history', async () => {
+    const tmpHist = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-proto-hist-'))
+    const prevOptOut = process.env.AGY_SUPPLIER_PROTOCOL_HISTORY
+    try {
+      delete process.env.AGY_SUPPLIER_PROTOCOL_HISTORY
+      const hash = s => crypto.createHash('sha256').update(String(s || '').trim()).digest('hex').slice(0, 24)
+      const provider = { id: 'p1', model: 'm1', protocol: 'openai', baseUrl: 'https://api.example/v1' }
+      const scope = { baseUrl: 'https://api.example/v1', cwd: '/ws/a', toolsMode: 'web_readonly', allowExternalPaths: false }
+      const png1 = 'data:image/png;base64,AAA='
+      const png2 = 'data:image/png;base64,BBB='
+      const u1 = { role: 'user', content: 'first question', images: [png1] }
+      const a1 = { role: 'assistant', content: 'first answer' }
+      const u2 = { role: 'user', content: 'second question' }
+      const answer = 'Second reply body'
+      const toolSummary = '[已执行工具步骤 (1 步)]\n- read_file(a.txt) [ok] -> a.txt L1-10'
+      const prefixEntries = [u1, a1, u2].map(visibleMessageSig)
+
+      saveProtocolHistory('conv_cont', {
+        providerId: provider.id,
+        model: provider.model,
+        protocol: provider.protocol,
+        baseUrl: scope.baseUrl,
+        cwd: scope.cwd,
+        toolsMode: scope.toolsMode,
+        allowExternalPaths: scope.allowExternalPaths,
+        messages: [
+          { role: 'user', content: 'first question' },
+          { role: 'assistant', content: 'first answer' },
+          { role: 'user', content: 'second question' },
+          { role: 'assistant', content: answer },
+        ],
+        prefixEntries,
+        lastAnswerHash: hash(answer),
+        lastToolSummaryHash: hash(`${toolSummary}\n\n${answer}`),
+        updatedAt: 1234,
+      }, tmpHist)
+      const loaded = loadProtocolHistory('conv_cont', tmpHist)
+      assert.deepEqual(loaded.prefixEntries, prefixEntries)
+      assert.equal(loaded.baseUrl, scope.baseUrl)
+      assert.equal(loaded.cwd, scope.cwd)
+      assert.equal(loaded.toolsMode, scope.toolsMode)
+      assert.equal(loaded.allowExternalPaths, false)
+      assert.equal(loaded.lastAnswerHash, hash(answer))
+      assert.equal(loaded.lastToolSummaryHash, hash(`${toolSummary}\n\n${answer}`))
+
+      // Genuine multi-turn continuation (plain and exact tool-summary-prefixed)
+      assert.equal(canReuseProtocolHistory(loaded, provider, [u1, a1, u2, { role: 'assistant', content: answer }, { role: 'user', content: 'follow up' }], scope), true)
+      assert.equal(canReuseProtocolHistory(loaded, provider, [u1, a1, u2, { role: 'assistant', content: `${toolSummary}\n\n${answer}` }, { role: 'user', content: 'follow up' }], scope), true)
+
+      // Editing the FIRST assistant reply must invalidate reuse
+      assert.equal(canReuseProtocolHistory(loaded, provider, [u1, { role: 'assistant', content: 'edited first answer' }, u2, { role: 'assistant', content: answer }, { role: 'user', content: 'follow up' }], scope), false)
+      // Changing or removing images in an earlier message must invalidate reuse
+      assert.equal(canReuseProtocolHistory(loaded, provider, [{ ...u1, images: [png2] }, a1, u2, { role: 'assistant', content: answer }, { role: 'user', content: 'follow up' }], scope), false)
+      assert.equal(canReuseProtocolHistory(loaded, provider, [{ role: 'user', content: 'first question' }, a1, u2, { role: 'assistant', content: answer }, { role: 'user', content: 'follow up' }], scope), false)
+      // Tampered tool summary with matching answer suffix must invalidate reuse
+      assert.equal(canReuseProtocolHistory(loaded, provider, [u1, a1, u2, { role: 'assistant', content: `[已执行工具步骤 (1 步)]\n- read_file(other.txt) [ok]\n\n${answer}` }, { role: 'user', content: 'follow up' }], scope), false)
+      // Arbitrary prefix on last assistant answer must invalidate reuse
+      assert.equal(canReuseProtocolHistory(loaded, provider, [u1, a1, u2, { role: 'assistant', content: `prefix ${answer}` }, { role: 'user', content: 'follow up' }], scope), false)
+      // Single-turn fresh request / edited user turn / interleaved native turn
+      assert.equal(canReuseProtocolHistory(loaded, provider, [{ role: 'user', content: 'unrelated new first turn' }], scope), false)
+      assert.equal(canReuseProtocolHistory(loaded, provider, [u1, a1, { role: 'user', content: 'edited second' }, { role: 'assistant', content: answer }, { role: 'user', content: 'follow up' }], scope), false)
+      assert.equal(canReuseProtocolHistory(loaded, provider, [u1, a1, u2, { role: 'assistant', content: answer }, { role: 'user', content: 'native q' }, { role: 'assistant', content: 'native a' }, { role: 'user', content: 'follow up' }], scope), false)
+      // Provider / model / protocol / baseUrl / cwd / toolsMode / allowExternalPaths mismatch
+      assert.equal(canReuseProtocolHistory(loaded, { ...provider, model: 'm2' }, [u1, a1, u2, { role: 'assistant', content: answer }, { role: 'user', content: 'follow up' }], scope), false)
+      assert.equal(canReuseProtocolHistory(loaded, { ...provider, id: 'p2' }, [u1, a1, u2, { role: 'assistant', content: answer }, { role: 'user', content: 'follow up' }], scope), false)
+      assert.equal(canReuseProtocolHistory(loaded, { ...provider, protocol: 'anthropic' }, [u1, a1, u2, { role: 'assistant', content: answer }, { role: 'user', content: 'follow up' }], scope), false)
+      assert.equal(canReuseProtocolHistory(loaded, provider, [u1, a1, u2, { role: 'assistant', content: answer }, { role: 'user', content: 'follow up' }], { ...scope, baseUrl: 'https://other.example/v1' }), false)
+      assert.equal(canReuseProtocolHistory(loaded, provider, [u1, a1, u2, { role: 'assistant', content: answer }, { role: 'user', content: 'follow up' }], { ...scope, cwd: '/ws/b' }), false)
+      assert.equal(canReuseProtocolHistory(loaded, provider, [u1, a1, u2, { role: 'assistant', content: answer }, { role: 'user', content: 'follow up' }], { ...scope, toolsMode: 'full' }), false)
+      assert.equal(canReuseProtocolHistory(loaded, provider, [u1, a1, u2, { role: 'assistant', content: answer }, { role: 'user', content: 'follow up' }], { ...scope, allowExternalPaths: true }), false)
+      // Opt-out switches
+      assert.equal(isProtocolHistoryEnabled({ ...provider, protocolHistory: false }), false)
+      assert.equal(canReuseProtocolHistory(loaded, { ...provider, protocolHistory: false }, [u1, a1, u2, { role: 'assistant', content: answer }, { role: 'user', content: 'follow up' }], scope), false)
+      process.env.AGY_SUPPLIER_PROTOCOL_HISTORY = '0'
+      assert.equal(isProtocolHistoryEnabled(provider), false)
+      assert.equal(canReuseProtocolHistory(loaded, provider, [u1, a1, u2, { role: 'assistant', content: answer }, { role: 'user', content: 'follow up' }], scope), false)
+      delete process.env.AGY_SUPPLIER_PROTOCOL_HISTORY
+
+      // Legacy entry missing prefixEntries / scope fields is safely rejected
+      assert.equal(canReuseProtocolHistory({
+        providerId: provider.id,
+        model: provider.model,
+        protocol: provider.protocol,
+        messages: loaded.messages,
+      }, provider, [u1, a1, u2, { role: 'assistant', content: answer }, { role: 'user', content: 'follow up' }], scope), false)
+
+      // Long single tool turn: 1 user + 31 assistant/tool pairs (63 msgs > 60) must return null, NEVER an orphaned tool message
+      const oneUser31Tools = [
+        { role: 'user', content: 'big task' },
+        ...Array.from({ length: 31 }, (_, i) => [
+          { role: 'assistant', content: null, tool_calls: [{ id: `tc_${i}`, type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+          { role: 'tool', tool_call_id: `tc_${i}`, content: `out_${i}` },
+        ]).flat(),
+      ]
+      assert.equal(oneUser31Tools.length, 63)
+      assert.equal(trimMessagesHysteresis(oneUser31Tools), null)
+
+      // Two-turn array where Turn 2 (43 msgs) starts before low-watermark cut (25): falls back backward to Turn 2's plain user boundary
+      const twoTurnWithLongSecond = [
+        ...Array.from({ length: 11 }, (_, i) => [
+          { role: 'user', content: `old_u_${i}` },
+          { role: 'assistant', content: `old_a_${i}` },
+        ]).flat(),
+        { role: 'user', content: 'turn2_user' },
+        ...Array.from({ length: 21 }, (_, i) => [
+          { role: 'assistant', content: null, tool_calls: [{ id: `t2_${i}`, type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+          { role: 'tool', tool_call_id: `t2_${i}`, content: `t2_out_${i}` },
+        ]).flat(),
+      ]
+      assert.equal(twoTurnWithLongSecond.length, 65)
+      const trimmedBack = trimMessagesHysteresis(twoTurnWithLongSecond)
+      assert.ok(trimmedBack)
+      assert.equal(trimmedBack[0].role, 'user')
+      assert.equal(trimmedBack[0].content, 'turn2_user')
+      assert.equal(trimmedBack.length, 43)
+
+      // trimMessagesHysteresis skips Anthropic tool_result and Gemini functionResponse user messages
+      const anthMsgs = [
+        { role: 'user', content: 'start' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'read_file', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] },
+        { role: 'assistant', content: 'done' },
+        { role: 'user', content: 'plain next' },
+        { role: 'assistant', content: 'final' },
+      ]
+      const anthTrimmed = trimMessagesHysteresis(anthMsgs, { highWatermark: 5, lowWatermark: 4 })
+      assert.equal(anthTrimmed[0].content, 'plain next')
+
+      const gemMsgs = [
+        { role: 'user', parts: [{ text: 'start' }] },
+        { role: 'model', parts: [{ functionCall: { name: 'read_file', args: {} } }] },
+        { role: 'user', parts: [{ functionResponse: { name: 'read_file', response: { ok: true } } }] },
+        { role: 'model', parts: [{ text: 'done' }] },
+        { role: 'user', parts: [{ text: 'plain next' }] },
+        { role: 'model', parts: [{ text: 'final' }] },
+      ]
+      const gemTrimmed = trimMessagesHysteresis(gemMsgs, { highWatermark: 5, lowWatermark: 4 })
+      assert.equal(gemTrimmed[0].parts[0].text, 'plain next')
+
+      // appendFinalProtocolReply strips unpaired tool calls when saving wrap-up/final reply
+      const anthUnpaired = []
+      appendFinalProtocolReply('anthropic', anthUnpaired, {
+        text: 'wrap summary',
+        toolCalls: [{ id: 'tu_1', name: 'read_file', arguments: {} }],
+        rawContent: [{ type: 'text', text: 'wrap summary' }, { type: 'tool_use', id: 'tu_1', name: 'read_file', input: {} }],
+      }, 'wrap summary')
+      assert.deepEqual(anthUnpaired, [{ role: 'assistant', content: 'wrap summary' }])
+      const anthClean = []
+      const cleanBlocks = [{ type: 'thinking', thinking: 't', signature: 's' }, { type: 'text', text: 'ok' }]
+      appendFinalProtocolReply('anthropic', anthClean, { text: 'ok', toolCalls: [], rawContent: cleanBlocks }, 'ok')
+      assert.deepEqual(anthClean, [{ role: 'assistant', content: cleanBlocks }])
+
+      const respUnpaired = []
+      appendFinalProtocolReply('openai-responses', respUnpaired, {
+        text: 'wrap resp',
+        toolCalls: [{ id: 'fc_1', name: 'read_file', arguments: {} }],
+        rawOutput: [{ type: 'function_call', call_id: 'fc_1', name: 'read_file', arguments: '{}' }],
+      }, 'wrap resp')
+      assert.deepEqual(respUnpaired, [{ role: 'assistant', content: 'wrap resp' }])
+      const respClean = []
+      const cleanOut = [{ type: 'reasoning', summary: [] }, { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }]
+      appendFinalProtocolReply('openai-responses', respClean, { text: 'ok', toolCalls: [], rawOutput: cleanOut }, 'ok')
+      assert.deepEqual(respClean, cleanOut)
+
+      const gemUnpaired = []
+      appendFinalProtocolReply('gemini', gemUnpaired, {
+        text: 'wrap gem',
+        toolCalls: [{ id: 'g_1', name: 'read_file', arguments: {} }],
+        rawParts: [{ text: 'wrap gem' }, { functionCall: { name: 'read_file', args: {} } }],
+      }, 'wrap gem')
+      assert.deepEqual(gemUnpaired, [{ role: 'model', parts: [{ text: 'wrap gem' }] }])
+      const gemClean = []
+      const cleanParts = [{ thought: true, text: 't' }, { text: 'ok' }]
+      appendFinalProtocolReply('gemini', gemClean, { text: 'ok', toolCalls: [], rawParts: cleanParts }, 'ok')
+      assert.deepEqual(gemClean, [{ role: 'model', parts: cleanParts }])
+
+      // P0-1: Synthetic control user messages (wrap-up, continuation, empty retry, thinking recovery) must NEVER act as turn boundaries
+      const wrapPromptMsg = { role: 'user', content: '[Tool call round limit (30) reached for this turn. Do NOT call any more tools. Summarize your findings and completed work clearly, and briefly list what remains if the user asks to continue.]' }
+      const contPromptMsg = { role: 'user', content: 'The answer hit the output limit. Continue the answer from where it stopped without repeating it.' }
+      const emptyRetryMsg = { role: 'user', content: 'The previous stream ended without a response or tool call. Continue from the conversation above.' }
+      const thinkRecMsg = { role: 'user', content: 'Your previous attempt hit the max output token limit while thinking before producing an answer or tool call. Keep your reasoning brief (a few short sentences) and immediately call the next small tool or give the answer.' }
+      const longTurnWithWrap = [
+        { role: 'user', content: 'real user prompt' },
+        ...Array.from({ length: 30 }, (_, i) => [
+          { type: 'reasoning', id: `rs_${i}`, summary: [] },
+          { type: 'function_call', call_id: `fc_${i}`, name: 'read_file', arguments: '{}' },
+          { type: 'function_call_output', call_id: `fc_${i}`, output: `out_${i}` },
+        ]).flat(),
+        wrapPromptMsg,
+        { role: 'assistant', content: 'wrap answer' },
+      ]
+      assert.equal(trimMessagesHysteresis(longTurnWithWrap), null)
+      for (const synth of [wrapPromptMsg, contPromptMsg, emptyRetryMsg, thinkRecMsg]) {
+        const seq = [
+          { role: 'user', content: 'real start' },
+          ...Array.from({ length: 30 }, (_, i) => [
+            { role: 'assistant', content: null, tool_calls: [{ id: `s_${i}`, type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+            { role: 'tool', tool_call_id: `s_${i}`, content: `o_${i}` },
+          ]).flat(),
+          synth,
+          { role: 'assistant', content: 'final' },
+        ]
+        assert.equal(trimMessagesHysteresis(seq), null)
+        assert.equal(protocolHistoryFitsBudget(seq, { maxTurns: 1 }), true)
+      }
+      const gemSynthSeq = [
+        { role: 'user', parts: [{ text: 'real gem start' }] },
+        { role: 'model', parts: [{ functionCall: { name: 'read_file', args: {} } }] },
+        { role: 'user', parts: [{ functionResponse: { name: 'read_file', response: { ok: true } } }] },
+        { role: 'model', parts: [{ text: 'partial' }] },
+        { role: 'user', parts: [{ text: contPromptMsg.content }] },
+        { role: 'model', parts: [{ text: 'continued' }] },
+      ]
+      assert.equal(trimMessagesHysteresis(gemSynthSeq, { highWatermark: 5, lowWatermark: 4 }), null)
+      assert.equal(protocolHistoryFitsBudget(gemSynthSeq, { maxTurns: 1 }), true)
+
+      // Poisoned cached protocol history starting with synthetic wrap-up prompt must be rejected
+      const poisonedWrapProto = {
+        ...loaded,
+        messages: [wrapPromptMsg, { role: 'assistant', content: answer }],
+        prefixEntries: [{ role: 'user', content: 'real user prompt' }].map(visibleMessageSig),
+        lastAnswerHash: hash(answer),
+        lastToolSummaryHash: '',
+      }
+      assert.equal(canReuseProtocolHistory(poisonedWrapProto, provider, [
+        { role: 'user', content: 'real user prompt' },
+        { role: 'assistant', content: answer },
+        { role: 'user', content: 'continue' },
+      ], scope), false)
+
+      // P1-2: protocolHistoryFitsBudget validates heavy single openai-responses turn, turn bounds, and UTF-8 byte limits without silent truncation
+      const heavyRespTurn = [
+        { role: 'user', content: 'review repo' },
+        ...Array.from({ length: 15 }, (_, r) => [
+          { type: 'reasoning', id: `hr_${r}`, summary: [], encrypted_content: 'e'.repeat(120) },
+          ...Array.from({ length: 5 }, (_, k) => ({ type: 'function_call', call_id: `h_${r}_${k}`, name: 'read_file', arguments: '{}' })),
+          ...Array.from({ length: 5 }, (_, k) => ({ type: 'function_call_output', call_id: `h_${r}_${k}`, output: `out_${r}_${k}` })),
+        ]).flat(),
+        wrapPromptMsg,
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'final review' }] },
+      ]
+      assert.ok(heavyRespTurn.length > 150)
+      assert.equal(protocolHistoryFitsBudget(heavyRespTurn), true)
+
+      const mkTurns = n => Array.from({ length: n }, (_, i) => [
+        { role: 'user', content: `u_${i}` },
+        { role: 'assistant', content: `a_${i}` },
+      ]).flat()
+      assert.equal(protocolHistoryFitsBudget(mkTurns(25), { maxTurns: 24 }), false)
+      assert.equal(protocolHistoryFitsBudget(mkTurns(25)), true)
+      assert.equal(protocolHistoryFitsBudget(mkTurns(30)), true)
+      assert.equal(protocolHistoryFitsBudget(mkTurns(31)), false)
+
+      const byteTurns = Array.from({ length: 4 }, (_, i) => [
+        { role: 'user', content: `bu_${i}_${'x'.repeat(200)}` },
+        { role: 'assistant', content: `ba_${i}_${'y'.repeat(200)}` },
+      ]).flat()
+      assert.equal(protocolHistoryFitsBudget(byteTurns, { maxTurns: 24, maxBytes: 1200, maxSingleTurnBytes: 2000 }), false)
+      assert.equal(protocolHistoryFitsBudget(byteTurns, { maxTurns: 24, maxBytes: 3000, maxSingleTurnBytes: 3000 }), true)
+
+      const singleBetweenHighAndMax = [{ role: 'user', content: 'b'.repeat(1500) }, { role: 'assistant', content: 'ok' }]
+      assert.equal(
+        protocolHistoryFitsBudget(singleBetweenHighAndMax, { maxBytes: 1200, maxSingleTurnBytes: 2000 }),
+        true,
+      )
+      assert.equal(
+        protocolHistoryFitsBudget([{ role: 'user', content: 'z'.repeat(2100) }], { maxBytes: 1200, maxSingleTurnBytes: 2000 }),
+        false,
+      )
+      assert.equal(protocolHistoryFitsBudget([{ role: 'assistant', content: 'orphan' }]), false)
+
+      // R4: protocolHistoryFitsBudget counts UTF-8 bytes rather than UTF-16 string length
+      const zhTurns = Array.from({ length: 4 }, (_, i) => [
+        { role: 'user', content: `问${i}_${'中'.repeat(120)}` },
+        { role: 'assistant', content: `答${i}_${'😀'.repeat(60)}` },
+      ]).flat()
+      const zhRawLen = JSON.stringify(zhTurns).length
+      const zhUtf8Len = Buffer.byteLength(JSON.stringify(zhTurns), 'utf8')
+      assert.ok(zhRawLen < 2000 && zhUtf8Len > 2000)
+      assert.equal(protocolHistoryFitsBudget(zhTurns, { maxTurns: 24, maxBytes: 2000, maxSingleTurnBytes: 3000 }), false)
+      assert.equal(
+        protocolHistoryFitsBudget([{ role: 'user', content: '中'.repeat(800) }], { maxBytes: 1200, maxSingleTurnBytes: 2000 }),
+        false,
+      )
+
+      // R3: hasInlineImageData detects base64 images across all 4 protocols
+      assert.equal(hasInlineImageData([{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAA=' } }] }]), true)
+      assert.equal(hasInlineImageData([{ role: 'user', content: [{ type: 'input_image', image_url: 'data:image/jpeg;base64,AAA=' }] }]), true)
+      assert.equal(hasInlineImageData([{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAA=' } }] }]), true)
+      assert.equal(hasInlineImageData([{ role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data: 'AAA=' } }] }]), true)
+      assert.equal(hasInlineImageData([{ role: 'user', content: 'text only' }]), false)
+
+      // P1-1: compactTurns retains up to MAX_PERSISTED_TOOLS_PER_TURN (tail slice) and preserves total toolCount for exact hash parity
+      const tools80 = Array.from({ length: 80 }, (_, i) => ({
+        id: `id_${i}`, name: 'read_file', args: { path: `f${i}.txt` }, status: 'ok', summary: `f${i}.txt L1-5`,
+      }))
+      saveConversationHistory('conv_tools_80', [{ id: 't80', prompt: 'p', answer: 'a', at: 1, tools: tools80 }], tmpHist)
+      const loaded80 = loadConversationHistory('conv_tools_80', tmpHist)[0]
+      assert.equal(loaded80.tools.length, 80)
+      assert.equal(loaded80.toolCount, undefined)
+
+      const tools235 = Array.from({ length: 235 }, (_, i) => ({
+        id: `id_${i}`, name: 'read_file', args: { path: `f${i}.txt` }, status: 'ok', summary: `f${i}.txt L1-5`,
+      }))
+      saveConversationHistory('conv_tools_235', [{ id: 't235', prompt: 'p', answer: 'a', at: 2, tools: tools235 }], tmpHist)
+      const loaded235 = loadConversationHistory('conv_tools_235', tmpHist)[0]
+      assert.equal(loaded235.tools.length, MAX_PERSISTED_TOOLS_PER_TURN)
+      assert.equal(loaded235.tools[0].id, 'id_35')
+      assert.equal(loaded235.tools.at(-1).id, 'id_234')
+      assert.equal(loaded235.toolCount, 235)
+      const recompacted235 = compactTurns([loaded235])[0]
+      assert.equal(recompacted235.tools.length, MAX_PERSISTED_TOOLS_PER_TURN)
+      assert.equal(recompacted235.toolCount, 235)
+
+      const fullSummary235 = formatExecutedToolsSummary(tools235)
+      const buildReloadedSummary = (tools, totalCount) => {
+        const MAX_ITEMS = 30
+        const total = Math.max(tools.length, Number.isFinite(Number(totalCount)) ? Math.floor(Number(totalCount)) : 0)
+        const slice = tools.length > MAX_ITEMS ? tools.slice(-MAX_ITEMS) : tools
+        const omitted = Math.max(0, total - slice.length)
+        const lines = slice.map(item => `- ${item.name}(${item.args.path}) [${item.status}] -> ${item.summary}`)
+        return `${omitted ? `[已执行工具步骤 (共 ${total} 步，省略前 ${omitted} 步)]` : `[已执行工具步骤 (${total} 步)]`}\n${lines.join('\n')}`
+      }
+      const reloadedSummary235 = buildReloadedSummary(loaded235.tools, loaded235.toolCount)
+      assert.equal(reloadedSummary235, fullSummary235)
+      const proto235 = {
+        ...loaded,
+        messages: [{ role: 'user', content: 'big review' }, { role: 'assistant', content: 'done' }],
+        prefixEntries: [{ role: 'user', content: 'big review' }].map(visibleMessageSig),
+        lastAnswerHash: hash('done'),
+        lastToolSummaryHash: hash(`${fullSummary235}\n\ndone`),
+      }
+      assert.equal(canReuseProtocolHistory(proto235, provider, [
+        { role: 'user', content: 'big review' },
+        { role: 'assistant', content: `${reloadedSummary235}\n\ndone` },
+        { role: 'user', content: 'continue' },
+      ], scope), true)
+
+      // Oversized saveProtocolHistory (>MAX_PROTOCOL_HISTORY_BYTES) clears any stale previous cache file
+      assert.ok(loadProtocolHistory('conv_cont', tmpHist))
+      const savedOversized = saveProtocolHistory('conv_cont', {
+        providerId: provider.id,
+        model: provider.model,
+        protocol: provider.protocol,
+        messages: [{ role: 'user', content: 'x'.repeat(MAX_PROTOCOL_HISTORY_BYTES + 16_000) }],
+      }, tmpHist)
+      assert.equal(savedOversized, null)
+      assert.equal(loadProtocolHistory('conv_cont', tmpHist), null)
+
+      // R4: saveProtocolHistory enforces UTF-8 byte length (Chinese text < 2M chars but > 2M UTF-8 bytes)
+      saveProtocolHistory('conv_utf8', {
+        providerId: provider.id,
+        model: provider.model,
+        protocol: provider.protocol,
+        messages: [{ role: 'user', content: 'ok' }],
+      }, tmpHist)
+      assert.ok(loadProtocolHistory('conv_utf8', tmpHist))
+      const zhOversized = '中'.repeat(750_000) // 750k chars, ~2.25 MB UTF-8
+      assert.ok(zhOversized.length < MAX_PROTOCOL_HISTORY_BYTES)
+      assert.ok(Buffer.byteLength(zhOversized, 'utf8') > MAX_PROTOCOL_HISTORY_BYTES)
+      assert.equal(saveProtocolHistory('conv_utf8', {
+        providerId: provider.id,
+        model: provider.model,
+        protocol: provider.protocol,
+        messages: [{ role: 'user', content: zhOversized }],
+      }, tmpHist), null)
+      assert.equal(loadProtocolHistory('conv_utf8', tmpHist), null)
+
+      // R9: saveConversationHistory([]) and MAX_PERSISTED_CONVS eviction both remove matching protocol cache
+      saveProtocolHistory('conv_sync_clear', {
+        providerId: provider.id,
+        model: provider.model,
+        protocol: provider.protocol,
+        messages: [{ role: 'user', content: 'hi' }],
+      }, tmpHist)
+      saveConversationHistory('conv_sync_clear', [], tmpHist)
+      assert.equal(loadProtocolHistory('conv_sync_clear', tmpHist), null)
+
+      const evictDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-evict-sync-'))
+      try {
+        const baseSec = Math.floor(Date.now() / 1000) - 500
+        for (let i = 0; i < 200; i++) {
+          const id = `evict_${i}`
+          const fp = path.join(evictDir, `${id}.json`)
+          fs.writeFileSync(fp, JSON.stringify([{ id: 't1', prompt: 'p', answer: 'a', at: i }]))
+          fs.utimesSync(fp, baseSec + i, baseSec + i)
+        }
+        saveProtocolHistory('evict_0', {
+          providerId: provider.id,
+          model: provider.model,
+          protocol: provider.protocol,
+          messages: [{ role: 'user', content: 'old' }],
+        }, evictDir)
+        assert.ok(loadProtocolHistory('evict_0', evictDir))
+        saveConversationHistory('evict_new', [{ id: 'tn', prompt: 'new', answer: 'a', at: 9999 }], evictDir)
+        assert.equal(fs.existsSync(path.join(evictDir, 'evict_0.json')), false)
+        assert.equal(loadProtocolHistory('evict_0', evictDir), null)
+      } finally {
+        fs.rmSync(evictDir, { recursive: true, force: true })
+      }
+    } finally {
+      if (prevOptOut === undefined) delete process.env.AGY_SUPPLIER_PROTOCOL_HISTORY
+      else process.env.AGY_SUPPLIER_PROTOCOL_HISTORY = prevOptOut
+      fs.rmSync(tmpHist, { recursive: true, force: true })
+    }
+
+    // Opt-out via AGY_SUPPLIER_PROTOCOL_HISTORY=0 prevents writing protocol cache
+    const liveHistDir = path.join(tmpAppData, 'history')
+    process.env.AGY_SUPPLIER_PROTOCOL_HISTORY = '0'
+    evalLog.length = 0
+    try {
+      wsClient.send({
+        method: 'Runtime.bindingCalled',
+        params: {
+          name: '__agySupplierBridge',
+          payload: JSON.stringify({
+            type: 'complete', requestId: 'r_no_proto', conversationId: 'convNoProto', ref: 'p1::m1',
+            toolsMode: 'web_readonly',
+            messages: [{ role: 'user', content: 'fast' }],
+          }),
+        },
+      })
+      for (let i = 0; i < 100 && !evalLog.some(x => x.kind === 'complete' && x.expr.includes('"r_no_proto"')); i++) {
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      assert.equal(loadProtocolHistory('convNoProto', liveHistDir), null)
+    } finally {
+      delete process.env.AGY_SUPPLIER_PROTOCOL_HISTORY
+    }
+
+    // Clearing conversation history via CDP saveHistory([]) also removes protocol cache
+    saveProtocolHistory('conv_clear_test', {
+      providerId: 'p1',
+      model: 'm1',
+      protocol: 'openai',
+      messages: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'yo' }],
+    }, liveHistDir)
+    assert.ok(loadProtocolHistory('conv_clear_test', liveHistDir))
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({ type: 'saveHistory', conversationId: 'conv_clear_test', turns: [] }),
+      },
+    })
+    for (let i = 0; i < 40 && loadProtocolHistory('conv_clear_test', liveHistDir); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(loadProtocolHistory('conv_clear_test', liveHistDir), null)
+
+    // P1-2: normal saveHistory keeps protocol cache intact; clearProtocol:true clears it even when turns remain
+    const turn1 = { id: 'one', prompt: 'keep', answer: 'a', at: 1 }
+    const turn2 = { id: 'two', prompt: 'removed', answer: 'removed answer', at: 2 }
+    saveConversationHistory('conv_del_one', [turn1, turn2], liveHistDir)
+    saveProtocolHistory('conv_del_one', {
+      providerId: 'p1',
+      model: 'm1',
+      protocol: 'openai',
+      messages: [
+        { role: 'user', content: 'keep' },
+        { role: 'assistant', content: 'a' },
+        { role: 'user', content: 'removed' },
+        { role: 'tool', content: 'removed output' },
+      ],
+    }, liveHistDir)
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({ type: 'saveHistory', conversationId: 'conv_del_one', turns: [turn1, turn2] }),
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 60))
+    assert.ok(loadProtocolHistory('conv_del_one', liveHistDir), 'normal saveHistory must preserve protocol cache')
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({ type: 'saveHistory', conversationId: 'conv_del_one', turns: [turn1], clearProtocol: true }),
+      },
+    })
+    for (let i = 0; i < 40 && loadProtocolHistory('conv_del_one', liveHistDir); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(loadConversationHistory('conv_del_one', liveHistDir).length, 1)
+    assert.equal(loadProtocolHistory('conv_del_one', liveHistDir), null)
+
+    // R2: Save path clears protocol history instead of saving truncated turns with full prefixEntries,
+    // and reuse path preserves single heavy turn (<=1.936 MB) + "继续" intact or falls back cleanly when oversized.
+    const heavy17 = 'H'.repeat(1_700_000)
+    const heavy195 = 'Z'.repeat(1_950_000)
+    const hash2 = s => crypto.createHash('sha256').update(String(s || '').trim()).digest('hex').slice(0, 24)
+    const prevAllowExt = injector.status().mixConfig?.allowExternalPaths
+    // Test 13 ("tracks per-turn cache usage...") deleted wsDir in finally, so executor.cwd became '' on fallback!
+    const r2WsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-r2-ws-'))
+    const r2Scope = {
+      baseUrl: `http://127.0.0.1:${provPort}/v1`,
+      cwd: r2WsDir,
+      toolsMode: 'web_readonly',
+      allowExternalPaths: false,
+    }
+    injector.setWorkspace(r2WsDir)
+    const savedR2Heavy = saveProtocolHistory('conv_r2_heavy', {
+      providerId: 'p1',
+      model: 'm1',
+      protocol: 'openai',
+      ...r2Scope,
+      messages: [
+        { role: 'user', content: 'echo-prefix' },
+        { role: 'assistant', content: heavy17 },
+      ],
+      prefixEntries: [{ role: 'user', content: 'echo-prefix' }].map(visibleMessageSig),
+      lastAnswerHash: hash2('short-ans'),
+    }, liveHistDir)
+    assert.ok(savedR2Heavy, 'expected 1.7MB heavy turn to be saved')
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete', requestId: 'r2_keep_17', conversationId: 'conv_r2_heavy', ref: 'p1::m1',
+          toolsMode: 'web_readonly',
+          messages: [
+            { role: 'user', content: 'echo-prefix' },
+            { role: 'assistant', content: 'short-ans' },
+            { role: 'user', content: '继续' },
+          ],
+        }),
+      },
+    })
+    for (let i = 0; i < 100 && !evalLog.some(x => x.kind === 'complete' && x.expr.includes('"r2_keep_17"')); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    const r2KeepEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r2_keep_17"'))
+    assert.ok(r2KeepEv && r2KeepEv.expr.includes('user:echo-prefix|assistant:HHHH'), `expected 1.7MB turn preserved, got ${r2KeepEv?.expr}`)
+
+    saveProtocolHistory('conv_r2_multi_drop', {
+      providerId: 'p1',
+      model: 'm1',
+      protocol: 'openai',
+      ...r2Scope,
+      messages: [
+        { role: 'user', content: 'echo-prefix' },
+        { role: 'assistant', content: 'A'.repeat(1_000_000) },
+        { role: 'user', content: 'turn-2' },
+        { role: 'assistant', content: 'B'.repeat(700_000) },
+      ],
+      prefixEntries: [
+        { role: 'user', content: 'echo-prefix' },
+        { role: 'assistant', content: 'a1' },
+        { role: 'user', content: 'turn-2' },
+      ].map(visibleMessageSig),
+      lastAnswerHash: hash2('b2'),
+    }, liveHistDir)
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete', requestId: 'r2_multi_clear', conversationId: 'conv_r2_multi_drop', ref: 'p1::m1',
+          toolsMode: 'web_readonly',
+          messages: [
+            { role: 'user', content: 'echo-prefix' },
+            { role: 'assistant', content: 'a1' },
+            { role: 'user', content: 'turn-2' },
+            { role: 'assistant', content: 'b2' },
+            { role: 'user', content: 'turn-3' },
+          ],
+        }),
+      },
+    })
+    for (let i = 0; i < 100 && !evalLog.some(x => x.kind === 'complete' && x.expr.includes('"r2_multi_clear"')); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    const r2MultiEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r2_multi_clear"'))
+    assert.ok(r2MultiEv && r2MultiEv.expr.includes('user:echo-prefix|assistant:AAAA'), `expected reuse without silently dropping turn 1, got ${r2MultiEv?.expr}`)
+    // After save, multi-turn > 1.6 MB must NOT save a truncated slice with full prefixEntries
+    assert.equal(loadProtocolHistory('conv_r2_multi_drop', liveHistDir), null)
+
+    saveProtocolHistory('conv_r2_over', {
+      providerId: 'p1',
+      model: 'm1',
+      protocol: 'openai',
+      ...r2Scope,
+      messages: [
+        { role: 'user', content: 'echo-prefix' },
+        { role: 'assistant', content: heavy195 },
+      ],
+      prefixEntries: [{ role: 'user', content: 'echo-prefix' }].map(visibleMessageSig),
+      lastAnswerHash: hash2('fallback-ans'),
+    }, liveHistDir)
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete', requestId: 'r2_over_fb', conversationId: 'conv_r2_over', ref: 'p1::m1',
+          toolsMode: 'web_readonly',
+          messages: [
+            { role: 'user', content: 'echo-prefix' },
+            { role: 'assistant', content: 'fallback-ans' },
+            { role: 'user', content: '继续' },
+          ],
+        }),
+      },
+    })
+    for (let i = 0; i < 100 && !evalLog.some(x => x.kind === 'complete' && x.expr.includes('"r2_over_fb"')); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    const r2OverEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r2_over_fb"'))
+    assert.ok(r2OverEv && r2OverEv.expr.includes('user:echo-prefix|assistant:fallback-ans|user:继续'), `expected fallback to visible history, got ${r2OverEv?.expr}`)
+
+    // Turn-25 off-by-one: 24 prior completed turns + current prompt (25 user turns) must reuse and persist protocol history
+    const prior24 = Array.from({ length: 24 }, (_, i) => [
+      { role: 'user', content: i === 0 ? 'echo-prefix' : `u_${i}` },
+      { role: 'assistant', content: `a_${i}` },
+    ]).flat()
+    const proto24 = prior24.slice()
+    proto24[1] = { role: 'assistant', content: 'CACHED_A0' }
+    saveProtocolHistory('conv_turn25', {
+      providerId: 'p1',
+      model: 'm1',
+      protocol: 'openai',
+      ...r2Scope,
+      messages: proto24,
+      prefixEntries: prior24.slice(0, -1).map(visibleMessageSig),
+      lastAnswerHash: hash2('a_23'),
+    }, liveHistDir)
+    evalLog.length = 0
+    wsClient.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete', requestId: 'r_turn25_reuse', conversationId: 'conv_turn25', ref: 'p1::m1',
+          toolsMode: 'web_readonly',
+          messages: [...prior24, { role: 'user', content: 'turn_25_prompt' }],
+        }),
+      },
+    })
+    for (let i = 0; i < 100 && !evalLog.some(x => x.kind === 'complete' && x.expr.includes('"r_turn25_reuse"')); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    const turn25Ev = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r_turn25_reuse"'))
+    assert.ok(turn25Ev && turn25Ev.expr.includes('assistant:CACHED_A0'), `expected Turn 25 protocol reuse, got ${turn25Ev?.expr}`)
+    const savedTurn25 = loadProtocolHistory('conv_turn25', liveHistDir)
+    assert.ok(savedTurn25, 'expected 25-turn protocol history to remain persisted')
+    assert.equal(savedTurn25.messages.length, 50)
+    fs.rmSync(r2WsDir, { recursive: true, force: true })
+  })
+
   it('forwards image attachments and falls back cleanly to text-only if gateway rejects vision', async () => {
     const png = 'data:image/png;base64,iVBORw0KGgo='
     evalLog.length = 0
@@ -568,6 +1324,8 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     }
     const okEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r_vision_ok"'))
     assert.ok(okEv && okEv.expr.includes('vision:true'))
+    // R3: raw base64 image payloads must not be persisted to history/protocol/
+    assert.equal(loadProtocolHistory('convVis', path.join(tmpAppData, 'history')), null)
 
     evalLog.length = 0
     wsClient.send({
@@ -586,6 +1344,10 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     }
     const fbEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r_vision_fb"'))
     assert.ok(fbEv && fbEv.expr.includes('vision-text-fallback-ok'))
+    const savedVisFb = loadProtocolHistory('convVis', path.join(tmpAppData, 'history'))
+    assert.ok(savedVisFb, 'expected text-only fallback protocol history to be saved')
+    assert.equal(hasInlineImageData(savedVisFb.messages), false)
+    assert.equal(savedVisFb.prefixEntries[0].imageHashes, undefined)
   })
 
   it('ignores atime/metadata touches in snapshotCoreFiles and only changes when content changes', () => {
@@ -638,6 +1400,10 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     assert.ok(doneEv, 'hitting tool turn limit should complete with synthesized wrap-up instead of dropping everything')
     assert.ok(doneEv.expr.includes('Wrap-up summary from gathered tool results.'))
     assert.ok(doneEv.expr.includes('已达到本轮工具调用上限（2 轮），可回复「继续」接着执行。'))
+    const wrappedProto = loadProtocolHistory('convWrap', path.join(tmpAppData, 'history'))
+    assert.ok(wrappedProto, 'wrap-up turn should persist protocol history')
+    assert.equal(wrappedProto.messages[0]?.role, 'user')
+    assert.equal(wrappedProto.messages[0]?.content, 'tools-limit-wrap')
   })
 
   it('persists conversation history & UI state on disk and hydrates over CDP bridge (Issue #12)', async () => {

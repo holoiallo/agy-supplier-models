@@ -131,6 +131,9 @@ function cleanProvider(raw) {
   const reasoningEfforts = raw.reasoningEfforts !== undefined
     ? (normalizeReasoningEfforts(raw.reasoningEfforts) ?? [])
     : undefined
+  const sessionAffinityHeader = typeof raw.sessionAffinityHeader === 'boolean' ? raw.sessionAffinityHeader : undefined
+  const promptCacheKey = typeof raw.promptCacheKey === 'boolean' ? raw.promptCacheKey : undefined
+  const protocolHistory = typeof raw.protocolHistory === 'boolean' ? raw.protocolHistory : undefined
   return {
     id,
     name,
@@ -141,6 +144,9 @@ function cleanProvider(raw) {
     ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { maxTokens: Math.floor(maxTokens) } : {}),
     ...(modelMeta ? { modelMeta } : {}),
     ...(reasoningEfforts !== undefined ? { reasoningEfforts } : {}),
+    ...(sessionAffinityHeader !== undefined ? { sessionAffinityHeader } : {}),
+    ...(promptCacheKey !== undefined ? { promptCacheKey } : {}),
+    ...(protocolHistory !== undefined ? { protocolHistory } : {}),
   }
 }
 
@@ -234,6 +240,115 @@ function originPathname(baseUrl) {
 }
 
 const anonymousSessionKey = randomBytes(32)
+const unsupportedCacheFields = new Map()
+const MAX_CAPABILITY_CACHE = 200
+
+function cacheCapabilityKey(provider) {
+  return `${provider?.protocol || ''}|${String(provider?.baseUrl || '').trim()}|${String(provider?.model || '').trim()}`
+}
+
+function getUnsupportedCacheFields(provider) {
+  return unsupportedCacheFields.get(cacheCapabilityKey(provider)) || null
+}
+
+function recordUnsupportedCacheFields(provider, fields) {
+  if (!Array.isArray(fields) || !fields.length) return
+  const key = cacheCapabilityKey(provider)
+  let set = unsupportedCacheFields.get(key)
+  if (!set) {
+    if (unsupportedCacheFields.size >= MAX_CAPABILITY_CACHE) {
+      const oldest = unsupportedCacheFields.keys().next().value
+      if (oldest !== undefined) unsupportedCacheFields.delete(oldest)
+    }
+    set = new Set()
+    unsupportedCacheFields.set(key, set)
+  }
+  for (const field of fields) set.add(field)
+}
+
+export function clearCacheFieldCapabilitiesForTest() {
+  unsupportedCacheFields.clear()
+}
+
+function shouldIncludeAnthropicCacheControl(provider) {
+  if (process.env.AGY_SUPPLIER_ANTHROPIC_CACHE === '0') return false
+  if (getUnsupportedCacheFields(provider)?.has('cache_control')) return false
+  return true
+}
+
+function hasAnthropicCacheControl(body) {
+  if (!body || typeof body !== 'object') return false
+  if (Array.isArray(body.system) && body.system.some(b => b && typeof b === 'object' && 'cache_control' in b)) return true
+  if (Array.isArray(body.tools) && body.tools.some(t => t && typeof t === 'object' && 'cache_control' in t)) return true
+  if (Array.isArray(body.messages) && body.messages.some(m => (
+    Array.isArray(m?.content) && m.content.some(b => b && typeof b === 'object' && 'cache_control' in b)
+  ))) return true
+  return false
+}
+
+function stripCacheControlFromItem(item) {
+  if (!item || typeof item !== 'object' || !('cache_control' in item)) return item
+  const { cache_control: _cc, ...rest } = item
+  return rest
+}
+
+function stripAnthropicCacheControl(body) {
+  const next = { ...body }
+  if (Array.isArray(body.system)) {
+    if (body.system.length === 1 && body.system[0]?.type === 'text' && typeof body.system[0].text === 'string') {
+      next.system = body.system[0].text
+    } else {
+      next.system = body.system.map(stripCacheControlFromItem)
+    }
+  }
+  if (Array.isArray(body.tools)) {
+    next.tools = body.tools.map(stripCacheControlFromItem)
+  }
+  if (Array.isArray(body.messages)) {
+    next.messages = body.messages.map(m => (
+      Array.isArray(m?.content) ? { ...m, content: m.content.map(stripCacheControlFromItem) } : m
+    ))
+  }
+  return next
+}
+
+function detectRejectedCacheFields(status, errText, body) {
+  if ((status !== 400 && status !== 422) || !body || typeof body !== 'object') return []
+  const msg = String(errText || '')
+  const rejected = []
+  if (Object.prototype.hasOwnProperty.call(body, 'prompt_cache_key') && /\bprompt_cache_key\b/i.test(msg)) {
+    rejected.push('prompt_cache_key')
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'stream_options') && /\bstream_options\b/i.test(msg)) {
+    rejected.push('stream_options')
+  }
+  if (hasAnthropicCacheControl(body) && /\bcache_control\b/i.test(msg)) {
+    rejected.push('cache_control')
+  }
+  return rejected
+}
+
+async function fetchWithCacheFieldFallback(url, { headers, body, signal, provider }) {
+  let reqBody = body && typeof body === 'object' ? { ...body } : body
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(reqBody),
+      signal,
+    })
+    if (res.ok) return { res, errText: '' }
+    const errText = await res.text().catch(() => '')
+    const rejected = attempt < 2 ? detectRejectedCacheFields(res.status, errText, reqBody) : []
+    if (!rejected.length) return { res, errText }
+    recordUnsupportedCacheFields(provider, rejected)
+    reqBody = { ...reqBody }
+    for (const field of rejected) {
+      if (field === 'cache_control') reqBody = stripAnthropicCacheControl(reqBody)
+      else delete reqBody[field]
+    }
+  }
+}
 
 function openCodeHeaders(url, provider, sessionId) {
   const target = new URL(url)
@@ -245,6 +360,110 @@ function openCodeHeaders(url, provider, sessionId) {
     ? createHmac('sha256', provider.apiKey || anonymousSessionKey).update('agy-supplier-models\0' + id).digest('hex').slice(0, 32)
     : randomBytes(16).toString('hex')
   return { 'x-opencode-session': 'ses_' + token }
+}
+
+function sanitizeSessionId(raw) {
+  const clean = String(raw || '').trim()
+  if (!clean) return ''
+  return clean.replace(/[^a-zA-Z0-9._:-]/g, '').slice(0, 128)
+}
+
+function deriveScopedSessionId(provider, sessionId) {
+  const clean = sanitizeSessionId(sessionId)
+  if (!clean) return ''
+  const digest = createHmac('sha256', provider?.apiKey || anonymousSessionKey)
+    .update(`agy-supplier-models:session\0${provider?.protocol || ''}\0${String(provider?.baseUrl || '').trim()}\0${clean}`)
+    .digest('hex')
+    .slice(0, 32)
+  return `agy_${digest}`
+}
+
+function resolvePromptCacheKey(provider, sessionId) {
+  if (provider?.promptCacheKey === false || process.env.AGY_SUPPLIER_PROMPT_CACHE_KEY === '0') return ''
+  if (getUnsupportedCacheFields(provider)?.has('prompt_cache_key')) return ''
+  return deriveScopedSessionId(provider, sessionId)
+}
+
+function shouldIncludeStreamOptions(provider) {
+  if (process.env.AGY_SUPPLIER_STREAM_OPTIONS === '0') return false
+  if (getUnsupportedCacheFields(provider)?.has('stream_options')) return false
+  return true
+}
+
+function isAnthropicCacheableBlock(block) {
+  if (!block || typeof block !== 'object') return false
+  if (block.type === 'thinking' || block.type === 'redacted_thinking') return false
+  if (block.type === 'text' && !block.text) return false
+  return true
+}
+
+function anthropicSystemBlocks(system) {
+  const text = typeof system === 'string' ? system : ''
+  if (!text) return undefined
+  return [{ type: 'text', text, cache_control: { type: 'ephemeral' } }]
+}
+
+function applyAnthropicCacheBreakpoints(messages, usedBreakpoints = 0) {
+  const list = Array.isArray(messages) ? messages : []
+  if (!list.length || usedBreakpoints >= 4) return list
+  const targetIdx = list.length >= 2 ? list.length - 2 : list.length - 1
+  const target = list[targetIdx]
+  if (!target || typeof target !== 'object') return list
+  let nextTarget = target
+  if (typeof target.content === 'string' && target.content.length > 0) {
+    nextTarget = {
+      ...target,
+      content: [{ type: 'text', text: target.content, cache_control: { type: 'ephemeral' } }],
+    }
+  } else if (Array.isArray(target.content) && target.content.length > 0) {
+    const blocks = target.content.slice()
+    let lastIdx = -1
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      if (isAnthropicCacheableBlock(blocks[i])) { lastIdx = i; break }
+    }
+    if (lastIdx >= 0) {
+      blocks[lastIdx] = { ...blocks[lastIdx], cache_control: { type: 'ephemeral' } }
+      nextTarget = { ...target, content: blocks }
+    }
+  }
+  if (nextTarget === target) return list
+  const out = list.slice()
+  out[targetIdx] = nextTarget
+  return out
+}
+
+export function extractCacheUsage(payload) {
+  if (!payload || typeof payload !== 'object') return null
+  const u = payload.usage || payload.response?.usage || payload.message?.usage || payload.usageMetadata
+  if (!u || typeof u !== 'object') return null
+  const out = {}
+  if (typeof u.input_tokens === 'number') out.inputTokens = u.input_tokens
+  if (typeof u.prompt_tokens === 'number') out.inputTokens = u.prompt_tokens
+  if (typeof u.promptTokenCount === 'number') out.inputTokens = u.promptTokenCount
+  if (typeof u.output_tokens === 'number') out.outputTokens = u.output_tokens
+  if (typeof u.completion_tokens === 'number') out.outputTokens = u.completion_tokens
+  if (typeof u.candidatesTokenCount === 'number') out.outputTokens = u.candidatesTokenCount
+  if (typeof u.cache_read_input_tokens === 'number') out.cacheReadInputTokens = u.cache_read_input_tokens
+  if (typeof u.cache_creation_input_tokens === 'number') out.cacheCreationInputTokens = u.cache_creation_input_tokens
+  const cached = u.prompt_tokens_details?.cached_tokens
+    ?? u.input_tokens_details?.cached_tokens
+    ?? u.cached_tokens
+    ?? u.prompt_cache_hit_tokens
+  if (typeof cached === 'number') out.cachedTokens = cached
+  if (typeof u.cachedContentTokenCount === 'number') out.cachedContentTokenCount = u.cachedContentTokenCount
+  return Object.keys(out).length ? out : null
+}
+
+function mergeUsage(prev, next) {
+  if (!next) return prev
+  if (!prev) return { ...next }
+  const out = { ...prev }
+  for (const [k, v] of Object.entries(next)) {
+    if (typeof v === 'number' && (v > 0 || !(typeof out[k] === 'number' && out[k] > 0))) {
+      out[k] = v
+    }
+  }
+  return out
 }
 
 export function endpointFor(provider, { sessionId = '' } = {}) {
@@ -278,6 +497,12 @@ export function endpointFor(provider, { sessionId = '' } = {}) {
         : { authorization: `Bearer ${provider.apiKey}` }
       ) : {}),
       ...(provider.protocol === 'anthropic' ? { 'anthropic-version': '2023-06-01' } : {}),
+      ...(provider.sessionAffinityHeader !== false && process.env.AGY_SUPPLIER_SESSION_HEADER !== '0'
+        ? (() => {
+          const scopedSession = deriveScopedSessionId(provider, sessionId)
+          return scopedSession ? { 'x-session-id': scopedSession } : {}
+        })()
+        : {}),
     },
   }
 }
@@ -378,15 +603,18 @@ export function normalizeMessages(messages, protocol) {
   return out
 }
 
-function bodyFor(provider, messages, system, reasoning = '') {
+function bodyFor(provider, messages, system, reasoning = '', { sessionId = '' } = {}) {
   const effort = resolveEffortForModel(provider, reasoning)
   const budget = reasoningBudget(effort)
   const formatted = formatProtocolMessages(messages, provider.protocol)
+  const cacheKey = resolvePromptCacheKey(provider, sessionId)
   if (provider.protocol === 'openai') {
     return {
       model: provider.model,
       messages: [...(system ? [{ role: 'system', content: system }] : []), ...formatted],
       stream: true,
+      ...(shouldIncludeStreamOptions(provider) ? { stream_options: { include_usage: true } } : {}),
+      ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
       ...(provider.maxTokens ? { max_tokens: provider.maxTokens } : {}),
       ...(effort ? { reasoning_effort: effort } : {}),
     }
@@ -398,15 +626,19 @@ function bodyFor(provider, messages, system, reasoning = '') {
       input: formatted,
       stream: true,
       max_output_tokens: provider.maxTokens || 8192,
+      ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
       ...(effort && effort !== 'off' ? { reasoning: { effort, summary: 'auto' } } : {}),
     }
   }
   if (provider.protocol === 'anthropic') {
     const baseMax = provider.maxTokens || 8192
+    const useCacheControl = shouldIncludeAnthropicCacheControl(provider)
+    const sysBlocks = useCacheControl ? anthropicSystemBlocks(system) : (typeof system === 'string' && system ? system : undefined)
+    const anthMessages = useCacheControl ? applyAnthropicCacheBreakpoints(formatted, sysBlocks ? 1 : 0) : formatted
     return {
       model: provider.model,
-      system: system || undefined,
-      messages: formatted,
+      system: sysBlocks,
+      messages: anthMessages,
       stream: true,
       max_tokens: budget ? Math.max(baseMax, budget + 4096) : baseMax,
       ...(budget ? { temperature: 1, thinking: { type: 'enabled', budget_tokens: budget } } : {}),
@@ -425,8 +657,8 @@ function bodyFor(provider, messages, system, reasoning = '') {
   }
 }
 
-export function buildRequestBody(provider, messages, system = '', reasoning = '') {
-  return bodyFor(provider, messages, system, reasoning)
+export function buildRequestBody(provider, messages, system = '', reasoning = '', options = {}) {
+  return bodyFor(provider, messages, system, reasoning, options)
 }
 
 function textFrom(value) {
@@ -633,6 +865,7 @@ export async function streamCompletion({
   onActivity,
   onConnected,
   onKeepalive,
+  onUsage,
   keepaliveTimeoutMs = 420_000,
   signal,
   providers = loadCatalog(),
@@ -640,15 +873,14 @@ export async function streamCompletion({
   const provider = findModel(ref, providers)
   const { url, headers } = endpointFor(provider, { sessionId })
   const startedAt = Date.now()
-  const res = await fetch(url, {
-    method: 'POST',
+  const { res, errText } = await fetchWithCacheFieldFallback(url, {
     headers,
-    body: JSON.stringify(bodyFor(provider, messages, system, reasoning)),
+    body: bodyFor(provider, messages, system, reasoning, { sessionId }),
     signal,
+    provider,
   })
   if (!res.ok) {
-    const body = await res.text().catch(() => '')
-    throw new Error(`HTTP ${res.status}: ${body.slice(0, 500)}`)
+    throw new Error(`HTTP ${res.status}: ${errText.slice(0, 500)}`)
   }
   onConnected?.()
   const contentType = (res.headers.get('content-type') || '').toLowerCase()
@@ -667,10 +899,13 @@ export async function streamCompletion({
       if (errMsg) throw new Error(errMsg)
       requireCompleteResponse(provider, item)
     }
+    let usage = null
     for (const item of items) {
+      usage = mergeUsage(usage, extractCacheUsage(item))
       emitReasoning(extractReasoning(provider, item))
       emit(extractDelta(provider, item, { streaming: false }))
     }
+    if (usage) onUsage?.(usage)
     if (!full && !reasoningFull) {
       throw new Error('供应商返回空内容（可能触发拦截、配额不足或接口格式不兼容）')
     }
@@ -683,6 +918,7 @@ export async function streamCompletion({
   let buffer = ''
   let dataLines = []
   let firstChunk = true
+  let scUsage = null
 
   const flush = () => {
     if (!dataLines.length) return
@@ -698,6 +934,11 @@ export async function streamCompletion({
     const errMsg = extractError(provider, payload)
     if (errMsg) throw new Error(errMsg)
     requireCompleteResponse(provider, payload)
+    const u = extractCacheUsage(payload)
+    if (u) {
+      scUsage = mergeUsage(scUsage, u)
+      onUsage?.(scUsage)
+    }
     const rText = extractReasoning(provider, payload)
     if (rText) emitReasoning(rText)
     const dText = extractDelta(provider, payload, { streaming: true })
@@ -834,26 +1075,26 @@ export async function completeTurn({
 }) {
   const provider = typeof ref === 'object' && ref?.protocol ? ref : resolveModelRef(ref, providers)
   const { url, headers } = nonStreamingEndpointFor(provider, { sessionId })
-  const body = turnBodyFor(provider, messages, system, reasoning, tools, false)
+  const body = turnBodyFor(provider, messages, system, reasoning, tools, false, { sessionId })
 
-  const res = await fetch(url, {
-    method: 'POST',
+  const { res, errText } = await fetchWithCacheFieldFallback(url, {
     headers,
-    body: JSON.stringify(body),
+    body,
     signal,
+    provider,
   })
   if (!res.ok) {
-    const errText = await res.text().catch(() => '')
     throw new Error(redactText(`HTTP ${res.status}: ${errText.slice(0, 500)}`, providers))
   }
   const data = await res.json()
   return parseTurnJson(provider, data, providers)
 }
 
-function turnBodyFor(provider, messages, system = '', reasoning = '', tools = [], stream = false) {
+function turnBodyFor(provider, messages, system = '', reasoning = '', tools = [], stream = false, { sessionId = '' } = {}) {
   const effort = resolveEffortForModel(provider, reasoning)
   const budget = reasoningBudget(effort)
   const toolDefs = Array.isArray(tools) ? tools : []
+  const cacheKey = resolvePromptCacheKey(provider, sessionId)
 
   if (provider.protocol === 'openai') {
     const list = Array.isArray(messages) ? messages : []
@@ -862,6 +1103,8 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
       model: provider.model,
       messages: [...(system && !hasSys ? [{ role: 'system', content: system }] : []), ...list],
       stream,
+      ...(stream && shouldIncludeStreamOptions(provider) ? { stream_options: { include_usage: true } } : {}),
+      ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
       ...(provider.maxTokens ? { max_tokens: provider.maxTokens } : {}),
       ...(effort ? { reasoning_effort: effort } : {}),
       ...(toolDefs.length ? {
@@ -880,6 +1123,7 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
       input: Array.isArray(messages) ? messages : [],
       stream,
       max_output_tokens: provider.maxTokens || 8192,
+      ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
       ...(effort && effort !== 'off' ? { reasoning: { effort, summary: 'auto' } } : {}),
       ...(toolDefs.length ? {
         tools: toolDefs.map(t => ({
@@ -893,20 +1137,26 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
   }
   if (provider.protocol === 'anthropic') {
     const baseMax = provider.maxTokens || 8192
+    const useCacheControl = shouldIncludeAnthropicCacheControl(provider)
+    const sysBlocks = useCacheControl ? anthropicSystemBlocks(system) : (typeof system === 'string' && system ? system : undefined)
+    const anthTools = toolDefs.length
+      ? toolDefs.map((t, idx) => ({
+        name: t.name,
+        description: t.description,
+        input_schema: t.parameters,
+        ...(useCacheControl && idx === toolDefs.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
+      }))
+      : null
+    const usedBreakpoints = (sysBlocks ? 1 : 0) + (anthTools ? 1 : 0)
+    const anthMessages = useCacheControl ? applyAnthropicCacheBreakpoints(messages, usedBreakpoints) : messages
     return {
       model: provider.model,
-      system: system || undefined,
-      messages: Array.isArray(messages) ? messages : [],
+      system: sysBlocks,
+      messages: anthMessages,
       stream,
       max_tokens: budget ? Math.max(baseMax, budget + 4096) : baseMax,
       ...(budget ? { temperature: 1, thinking: { type: 'enabled', budget_tokens: budget } } : {}),
-      ...(toolDefs.length ? {
-        tools: toolDefs.map(t => ({
-          name: t.name,
-          description: t.description,
-          input_schema: t.parameters,
-        })),
-      } : {}),
+      ...(anthTools ? { tools: anthTools } : {}),
     }
   }
   const contents = (Array.isArray(messages) ? messages : []).map(m => {
@@ -935,6 +1185,10 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
   }
 }
 
+export function buildTurnRequestBody(provider, messages, system = '', reasoning = '', tools = [], stream = false, options = {}) {
+  return turnBodyFor(provider, messages, system, reasoning, tools, stream, options)
+}
+
 function parseTurnJson(provider, data, providers) {
   const items = Array.isArray(data) ? data : [data]
   for (const item of items) {
@@ -959,7 +1213,7 @@ function parseTurnJson(provider, data, providers) {
         arguments: safeParseArgs(tc?.function?.arguments),
       }))
       .filter(tc => tc.name)
-    return { protocol: 'openai', text, reasoning: rText, toolCalls, rawAssistant: msg, finishReason: String(data?.choices?.[0]?.finish_reason || '') }
+    return { protocol: 'openai', text, reasoning: rText, toolCalls, rawAssistant: msg, finishReason: String(data?.choices?.[0]?.finish_reason || ''), usage: extractCacheUsage(data) }
   }
   if (provider.protocol === 'openai-responses') {
     const output = Array.isArray(data?.output) ? data.output : []
@@ -974,7 +1228,7 @@ function parseTurnJson(provider, data, providers) {
         name: item.name,
         arguments: safeParseArgs(item.arguments),
       }))
-    return { protocol: 'openai-responses', text, reasoning: rText, toolCalls, rawOutput: output, finishReason }
+    return { protocol: 'openai-responses', text, reasoning: rText, toolCalls, rawOutput: output, finishReason, usage: extractCacheUsage(data) }
   }
   if (provider.protocol === 'anthropic') {
     const content = Array.isArray(data?.content) ? data.content : []
@@ -987,7 +1241,7 @@ function parseTurnJson(provider, data, providers) {
         name: b.name,
         arguments: safeParseArgs(b.input),
       }))
-    return { protocol: 'anthropic', text, reasoning: rText, toolCalls, rawContent: content, finishReason: String(data?.stop_reason || '') }
+    return { protocol: 'anthropic', text, reasoning: rText, toolCalls, rawContent: content, finishReason: String(data?.stop_reason || ''), usage: extractCacheUsage(data) }
   }
   const parts = items.flatMap(item => Array.isArray(item?.candidates?.[0]?.content?.parts) ? item.candidates[0].content.parts : [])
   const rText = extractReasoning(provider, items)
@@ -1000,7 +1254,9 @@ function parseTurnJson(provider, data, providers) {
       arguments: safeParseArgs(p.functionCall.args),
     }))
   const gemReason = String(items.findLast(item => item?.candidates?.[0]?.finishReason)?.candidates[0].finishReason || '')
-  return { protocol: 'gemini', text, reasoning: rText, toolCalls, rawParts: parts, finishReason: gemReason }
+  let gemUsage = null
+  for (const item of items) gemUsage = mergeUsage(gemUsage, extractCacheUsage(item))
+  return { protocol: 'gemini', text, reasoning: rText, toolCalls, rawParts: parts, finishReason: gemReason, usage: gemUsage }
 }
 
 export async function streamTurnWithTools({
@@ -1016,6 +1272,7 @@ export async function streamTurnWithTools({
   onActivity,
   onConnected,
   onKeepalive,
+  onUsage,
   signal,
   idleTimeoutMs = 240_000,
   keepaliveTimeoutMs = 420_000,
@@ -1023,7 +1280,7 @@ export async function streamTurnWithTools({
 }) {
   const provider = typeof ref === 'object' && ref?.protocol ? ref : resolveModelRef(ref, providers)
   const { url, headers } = endpointFor(provider, { sessionId })
-  const body = turnBodyFor(provider, messages, system, reasoning, tools, true)
+  const body = turnBodyFor(provider, messages, system, reasoning, tools, true, { sessionId })
   const startedAt = Date.now()
 
   const idleAc = new AbortController()
@@ -1038,14 +1295,13 @@ export async function streamTurnWithTools({
   bumpIdle()
 
   try {
-    const res = await fetch(url, {
-      method: 'POST',
+    const { res, errText } = await fetchWithCacheFieldFallback(url, {
       headers,
-      body: JSON.stringify(body),
+      body,
       signal: combinedSignal,
+      provider,
     })
     if (!res.ok) {
-      const errText = await res.text().catch(() => '')
       throw new Error(redactText(`HTTP ${res.status}: ${errText.slice(0, 500)}`, providers))
     }
     onConnected?.()
@@ -1053,6 +1309,7 @@ export async function streamTurnWithTools({
     if (!contentType.includes('text/event-stream')) {
       const data = await res.json()
       const parsed = parseTurnJson(provider, data, providers)
+      if (parsed.usage) onUsage?.(parsed.usage)
       if (parsed.reasoning) onReasoning?.(parsed.reasoning, parsed.reasoning)
       if (parsed.text) onDelta?.(parsed.text, parsed.text)
       return parsed
@@ -1072,6 +1329,7 @@ export async function streamTurnWithTools({
     const anthBlocks = new Map()
     const gemParts = []
     let finishReason = ''
+    let usage = null
 
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
@@ -1088,6 +1346,11 @@ export async function streamTurnWithTools({
       try { payload = JSON.parse(raw) } catch { return }
       const errMsg = extractError(provider, payload)
       if (errMsg) throw new Error(redactText(errMsg, providers))
+      const u = extractCacheUsage(payload)
+      if (u) {
+        usage = mergeUsage(usage, u)
+        onUsage?.(usage)
+      }
 
       if (provider.protocol === 'openai') {
         const fr = payload?.choices?.[0]?.finish_reason
@@ -1159,6 +1422,8 @@ export async function streamTurnWithTools({
             const t = textFrom(payload.delta.thinking)
             emitReasoning(t)
             if (block) block.thinking = `${block.thinking || ''}${t}`
+          } else if (payload?.delta?.type === 'signature_delta' && block) {
+            block.signature = `${block.signature || ''}${payload.delta.signature || ''}`
           } else if (payload?.delta?.type === 'text_delta') {
             const t = payload.delta.text || ''
             emit(t)
@@ -1256,6 +1521,7 @@ export async function streamTurnWithTools({
         toolCalls: toolCalls.map(({ _rawArgs, ...rest }) => rest),
         rawAssistant,
         finishReason,
+        usage,
       }
     }
 
@@ -1270,7 +1536,7 @@ export async function streamTurnWithTools({
           name: item.name,
           arguments: safeParseArgs(item.arguments),
         }))
-      return { protocol: 'openai-responses', text: full, reasoning: reasoningFull, toolCalls, rawOutput, finishReason }
+      return { protocol: 'openai-responses', text: full, reasoning: reasoningFull, toolCalls, rawOutput, finishReason, usage }
     }
 
     if (provider.protocol === 'anthropic') {
@@ -1288,7 +1554,7 @@ export async function streamTurnWithTools({
           name: b.name,
           arguments: safeParseArgs(b.input),
         }))
-      return { protocol: 'anthropic', text: full, reasoning: reasoningFull, toolCalls, rawContent, finishReason }
+      return { protocol: 'anthropic', text: full, reasoning: reasoningFull, toolCalls, rawContent, finishReason, usage }
     }
 
     const toolCalls = gemParts
@@ -1298,7 +1564,7 @@ export async function streamTurnWithTools({
         name: p.functionCall.name,
         arguments: safeParseArgs(p.functionCall.args),
       }))
-    return { protocol: 'gemini', text: full, reasoning: reasoningFull, toolCalls, rawParts: gemParts, finishReason }
+    return { protocol: 'gemini', text: full, reasoning: reasoningFull, toolCalls, rawParts: gemParts, finishReason, usage }
   } finally {
     if (idleTimer) clearTimeout(idleTimer)
   }

@@ -576,7 +576,14 @@ async function tick(force = false) {
       makeRow(t("生效窗口"), d.installedPages ?? 0),
       makeRow(t("工作目录"), wsDisplay, '', wsDisplay),
       makeRow(t("供应商 / 模型"), (d.providers?.length ?? 0) + ' / ' + (d.models ?? 0)),
-      makeRow(t("最近一次"), d.lastRequest ? (statusLabel(d.lastRequest.status) + ' · ' + (d.lastRequest.ms || 0) + 'ms' + (d.lastRequest.ref ? ' (' + d.lastRequest.ref + ')' : '')) : t("暂无记录"), d.lastRequest ? (d.lastRequest.status === 'ok' ? 'ok' : 'bad') : '', d.lastRequest?.ref || ''),
+      makeRow(t("最近一次"), (() => {
+        if (!d.lastRequest) return t("暂无记录")
+        const u = d.lastRequest.usage
+        const hit = u ? (u.cacheReadInputTokens ?? u.cachedTokens ?? u.cachedContentTokenCount ?? 0) : 0
+        const write = u ? (u.cacheCreationInputTokens ?? 0) : 0
+        const cachePart = (hit > 0 || write > 0) ? (' · cache ' + hit + (write > 0 ? '/+' + write : '')) : ''
+        return statusLabel(d.lastRequest.status) + ' · ' + (d.lastRequest.ms || 0) + 'ms' + cachePart + (d.lastRequest.ref ? ' (' + d.lastRequest.ref + ')' : '')
+      })(), d.lastRequest ? (d.lastRequest.status === 'ok' ? 'ok' : 'bad') : '', d.lastRequest?.ref || ''),
     ]
     if (d.lastRequest?.error) mainNodes.push(el('div', 'err', t("最近请求错误：") + diagnostic(d.lastRequest.error)))
     if (d.lastError) mainNodes.push(el('div', 'err', diagnostic(d.lastError)))

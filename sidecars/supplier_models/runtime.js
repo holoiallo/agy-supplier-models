@@ -599,7 +599,7 @@
     if (!patch || !ensureBindings()) return
     try { globalThis.__agySupplierBridge(JSON.stringify({ type: 'saveUiState', ...patch })) } catch {}
   }
-  function syncHistoryToSidecar(convId, turns, immediate = false) {
+  function syncHistoryToSidecar(convId, turns, immediate = false, { clearProtocol = false } = {}) {
     const clean = String(convId || '').trim()
     if (!/^[a-zA-Z0-9_-]{1,120}$/.test(clean)) return
     const prevTimer = state.historySyncTimers.get(clean)
@@ -607,7 +607,14 @@
     const send = () => {
       state.historySyncTimers.delete(clean)
       if (!ensureBindings()) return
-      try { globalThis.__agySupplierBridge(JSON.stringify({ type: 'saveHistory', conversationId: clean, turns })) } catch {}
+      try {
+        globalThis.__agySupplierBridge(JSON.stringify({
+          type: 'saveHistory',
+          conversationId: clean,
+          turns,
+          ...(clearProtocol ? { clearProtocol: true } : {}),
+        }))
+      } catch {}
     }
     if (immediate) send()
     else {
@@ -644,7 +651,7 @@
       return Array.isArray(value) ? value.filter(x => x && typeof x === 'object') : []
     } catch { return [] }
   }
-  function writeHistory(history, key = historyKey(), { syncDisk = true } = {}) {
+  function writeHistory(history, key = historyKey(), { syncDisk = true, clearProtocol = false } = {}) {
     const compact = history.slice(-80).map(turn => {
       if (!turn || typeof turn !== 'object' || !Array.isArray(turn.images) || !turn.images.length) return turn
       const { images, ...rest } = turn
@@ -657,7 +664,7 @@
     }
     if (syncDisk && String(key || '').startsWith('agySupplierHistory:')) {
       const convId = String(key).slice('agySupplierHistory:'.length)
-      syncHistoryToSidecar(convId, compact, !compact.some(t => t.pending))
+      syncHistoryToSidecar(convId, compact, clearProtocol || !compact.some(t => t.pending), { clearProtocol })
     }
   }
   const cleanExecutorEffort = raw => {
@@ -1886,10 +1893,11 @@
       toolsEl.className = 'agy-supplier-tools'
       const tSum = document.createElement('summary')
       const running = turn.tools.find(t => t.status === 'running')
+      const totalToolCount = Math.max(turn.tools.length, Number.isFinite(Number(turn.toolCount)) ? Math.floor(Number(turn.toolCount)) : 0)
       const names = [...new Set(turn.tools.map(t => t.name))].slice(0, 4).join(', ')
       tSum.textContent = running
-        ? t("正在调用 {0}… ({1})", running.name, turn.tools.length)
-        : t("工具调用 · {0} 次 ({1})", turn.tools.length, names)
+        ? t("正在调用 {0}… ({1})", running.name, totalToolCount)
+        : t("工具调用 · {0} 次 ({1})", totalToolCount, names)
       const tList = document.createElement('div')
       tList.className = 'agy-supplier-tools-list'
       for (const item of turn.tools) {
@@ -2417,11 +2425,12 @@
     }
   }
 
-  function formatTurnToolsSummary(tools) {
+  function formatTurnToolsSummary(tools, totalCount = 0) {
     if (!Array.isArray(tools) || !tools.length) return ''
     const MAX_ITEMS = 30
-    const omitted = Math.max(0, tools.length - MAX_ITEMS)
-    const slice = omitted ? tools.slice(-MAX_ITEMS) : tools
+    const total = Math.max(tools.length, Number.isFinite(Number(totalCount)) ? Math.floor(Number(totalCount)) : 0)
+    const slice = tools.length > MAX_ITEMS ? tools.slice(-MAX_ITEMS) : tools
+    const omitted = Math.max(0, total - slice.length)
     const lines = slice.map(item => {
       const args = item?.args && typeof item.args === 'object' ? item.args : {}
       const hint = args.path || args.command || args.query || args.url || args.pattern || ''
@@ -2431,14 +2440,14 @@
       return `- ${item?.name || 'tool'}${shortHint}${status}${summary}`
     })
     const header = omitted
-      ? `[已执行工具步骤 (共 ${tools.length} 步，省略前 ${omitted} 步)]`
-      : `[已执行工具步骤 (${tools.length} 步)]`
+      ? `[已执行工具步骤 (共 ${total} 步，省略前 ${omitted} 步)]`
+      : `[已执行工具步骤 (${total} 步)]`
     return `${header}\n${lines.join('\n')}`
   }
 
   function buildTurnAssistantContext(turn) {
     const parts = []
-    const toolText = formatTurnToolsSummary(turn?.tools)
+    const toolText = formatTurnToolsSummary(turn?.tools, turn?.toolCount)
     if (toolText) parts.push(toolText)
     const ans = String(turn?.answer || '').trim()
     if (ans) parts.push(ans)
@@ -2447,15 +2456,50 @@
     return parts.join('\n\n').trim()
   }
 
-  async function collectContext(prompt) {
+  const CONTEXT_TURN_HIGH = 24
+  const CONTEXT_TURN_LOW = 16
+  const CONTEXT_CHAR_HIGH = 150000
+  const CONTEXT_CHAR_LOW = 90000
+  const contextTrimAnchors = new Map()
+
+  function getTrimAnchor(key) {
+    let anchor = contextTrimAnchors.get(key)
+    if (!anchor) {
+      if (contextTrimAnchors.size >= 200) {
+        const oldest = contextTrimAnchors.keys().next().value
+        if (oldest !== undefined) contextTrimAnchors.delete(oldest)
+      }
+      anchor = { turnFloorId: '', charDroppedCount: 0, lastLen: 0 }
+      contextTrimAnchors.set(key, anchor)
+    }
+    return anchor
+  }
+
+  async function collectContext(prompt, targetConvId = conversationId()) {
     const native = await nativeDialogMessages()
-    const validTurns = readHistory()
+    const resolvedConvId = String(targetConvId || conversationId() || 'default')
+    const anchor = getTrimAnchor(resolvedConvId)
+    const allValidTurns = readHistory(historyKeyFor(resolvedConvId))
       .filter(t => !t.pending && String(t.prompt || '').trim() && (
         Boolean(String(t.answer || '').trim())
         || (Array.isArray(t.tools) && t.tools.length > 0)
         || Boolean(t.error)
       ))
-      .slice(-20)
+    let startTurnIdx = 0
+    if (anchor.turnFloorId) {
+      const idx = allValidTurns.findIndex(t => t.id === anchor.turnFloorId)
+      if (idx >= 0) startTurnIdx = idx
+      else {
+        anchor.turnFloorId = ''
+        anchor.charDroppedCount = 0
+      }
+    }
+    let validTurns = allValidTurns.slice(startTurnIdx)
+    if (validTurns.length > CONTEXT_TURN_HIGH) {
+      validTurns = validTurns.slice(-CONTEXT_TURN_LOW)
+      anchor.turnFloorId = validTurns[0]?.id || ''
+      anchor.charDroppedCount = 0
+    }
 
     const buckets = new Map()
     const tailTurns = []
@@ -2489,24 +2533,73 @@
     }
     interleaved.push({ role: 'user', content: prompt })
 
-    const budget = 120000
-    let total = 0
-    const trimmed = []
-    for (let i = interleaved.length - 1; i >= 0; i--) {
-      const message = interleaved[i]
-      const content = String(message.content || '').trim()
-      if (!content) continue
-      const remaining = budget - total
-      if (remaining <= 0) break
-      trimmed.unshift({
+    const normalizedInterleaved = interleaved
+      .map(message => ({
         role: message.role === 'assistant' ? 'assistant' : 'user',
-        content: content.length > remaining ? content.slice(-remaining) : content,
-      })
-      total += Math.min(content.length, remaining)
+        content: String(message.content || '').trim(),
+      }))
+      .filter(m => m.content)
+    if (normalizedInterleaved.length < anchor.lastLen) {
+      anchor.charDroppedCount = 0
     }
-    while (trimmed.length > 1 && trimmed[0].role === 'assistant') {
-      trimmed.shift()
+    let charStart = Math.min(anchor.charDroppedCount, Math.max(0, normalizedInterleaved.length - 1))
+    let activeMsgs = normalizedInterleaved.slice(charStart)
+    let total = activeMsgs.reduce((sum, m) => sum + m.content.length, 0)
+    const trimmed = []
+    if (total > CONTEXT_CHAR_HIGH) {
+      let remainingTotal = 0
+      const lastIdx = normalizedInterleaved.length - 1
+      for (let i = lastIdx; i >= charStart; i--) {
+        const message = normalizedInterleaved[i]
+        if (i === lastIdx) {
+          trimmed.unshift({ role: message.role, content: message.content })
+          remainingTotal += message.content.length
+          continue
+        }
+        const remaining = CONTEXT_CHAR_LOW - remainingTotal
+        if (remaining <= 0) break
+        if (message.content.length > remaining) {
+          if (trimmed.length === 1 && remaining > 200) {
+            if (message.role === 'assistant' && i > charStart && normalizedInterleaved[i - 1].role === 'user') {
+              const prevUser = normalizedInterleaved[i - 1]
+              const userBudget = Math.min(prevUser.content.length, Math.max(16, Math.floor(remaining * 0.2)))
+              const asstBudget = Math.max(0, remaining - userBudget)
+              if (asstBudget > 8) {
+                const asstText = message.content.length > asstBudget
+                  ? `...\n${message.content.slice(-(asstBudget - 4))}`
+                  : message.content
+                const userText = prevUser.content.length > userBudget
+                  ? `${prevUser.content.slice(0, Math.max(0, userBudget - 4))}\n...`
+                  : prevUser.content
+                trimmed.unshift({ role: 'assistant', content: asstText })
+                trimmed.unshift({ role: 'user', content: userText })
+                remainingTotal += userText.length + asstText.length
+              }
+            } else if (message.role === 'user') {
+              const clipped = `...\n${message.content.slice(-(remaining - 4))}`
+              trimmed.unshift({ role: message.role, content: clipped })
+              remainingTotal += clipped.length
+            }
+          }
+          break
+        }
+        trimmed.unshift({ role: message.role, content: message.content })
+        remainingTotal += message.content.length
+      }
+      while (trimmed.length > 1 && trimmed[0].role === 'assistant') {
+        trimmed.shift()
+      }
+      anchor.charDroppedCount = Math.max(charStart, normalizedInterleaved.length - trimmed.length)
+    } else {
+      for (const message of activeMsgs) trimmed.push(message)
+      while (trimmed.length > 1 && trimmed[0].role === 'assistant') {
+        trimmed.shift()
+      }
+      if (trimmed.length < activeMsgs.length) {
+        anchor.charDroppedCount = Math.max(anchor.charDroppedCount, normalizedInterleaved.length - trimmed.length)
+      }
     }
+    anchor.lastLen = normalizedInterleaved.length
     const merged = []
     for (const msg of trimmed) {
       const prev = merged[merged.length - 1]
@@ -3009,7 +3102,7 @@
       updateTurn(id, { pending: false, answer: '', error: '供应商标记桥未连接，请重启 Antigravity 让插件 sidecar 完成注入。' }, targetConvId)
       return
     }
-    const contextMessages = await collectContext(prompt)
+    const contextMessages = await collectContext(prompt, targetConvId)
     if (totalImages && !prompt) {
       contextMessages.push({ role: 'user', content: '', ...(images.length ? { images } : {}) })
     } else if (images.length && contextMessages.length) {
@@ -3746,7 +3839,7 @@
       const id = del.getAttribute('data-agy-supplier-delete')
       const key = historyKey()
       const next = readHistory(key).filter(item => item.id !== id)
-      writeHistory(next, key)
+      writeHistory(next, key, { clearProtocol: true })
       document.querySelector(`[data-agy-supplier-turn="${safeEscape(id)}"]`)?.remove()
       syncTurns()
       return

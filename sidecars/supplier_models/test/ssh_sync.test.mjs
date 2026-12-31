@@ -100,7 +100,10 @@ describe('ssh_sync.mjs and per-host mix-settings storage (Issue #15)', () => {
       host: 'ubuntu-dev',
       mixConfig: { blindReviewMix: true, swarmMix: false, orchestratorExecutor: 'wb::glm-5.3' },
       providers: [
-        { id: 'wb', name: 'WorkBuddy', protocol: 'openai', baseUrl: 'https://api.example/v1', apiKey: 'sk-test', models: ['glm-5.3', 'qwen'] },
+        {
+          id: 'wb', name: 'WorkBuddy', protocol: 'openai', baseUrl: 'https://api.example/v1', apiKey: 'sk-test', models: ['glm-5.3', 'qwen'],
+          sessionAffinityHeader: false, promptCacheKey: false, protocolHistory: false,
+        },
       ],
       includeProviders: true,
       locale: 'zh-CN',
@@ -122,6 +125,9 @@ describe('ssh_sync.mjs and per-host mix-settings storage (Issue #15)', () => {
     const decodedRule = Buffer.from(kv.RULE, 'base64').toString('utf8')
     assert.equal(decodedMix.blindReviewMix, true)
     assert.equal(decodedCfg.providers[0].models.length, 2)
+    assert.equal(decodedCfg.providers[0].sessionAffinityHeader, false)
+    assert.equal(decodedCfg.providers[0].promptCacheKey, false)
+    assert.equal(decodedCfg.providers[0].protocolHistory, false)
     assert.match(decodedRule, /wb::glm-5\.3/)
 
     const failRes = await pushConfigToRemoteHost({

@@ -152,6 +152,9 @@ export async function pushConfigToRemoteHost({
       ...(p.maxTokens ? { maxTokens: p.maxTokens } : {}),
       ...(p.modelMeta ? { modelMeta: p.modelMeta } : {}),
       ...(p.reasoningEfforts !== undefined ? { reasoningEfforts: p.reasoningEfforts } : {}),
+      ...(typeof p.sessionAffinityHeader === 'boolean' ? { sessionAffinityHeader: p.sessionAffinityHeader } : {}),
+      ...(typeof p.promptCacheKey === 'boolean' ? { promptCacheKey: p.promptCacheKey } : {}),
+      ...(typeof p.protocolHistory === 'boolean' ? { protocolHistory: p.protocolHistory } : {}),
     }))
     syncedProviders = cleanProviders.length
     syncedModels = cleanProviders.reduce((sum, p) => sum + p.models.length, 0)

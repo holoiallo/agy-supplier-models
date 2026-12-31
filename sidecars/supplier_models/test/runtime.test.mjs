@@ -1658,4 +1658,292 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       env.cleanup()
     }
   })
+
+  it('trims context with hysteresis watermarks and resets char drop anchor when history shrinks', async () => {
+    const mkTurns = (count, size = 10) => Array.from({ length: count }, (_, i) => ({
+      id: `t_${i}`,
+      prompt: `Q${i}_` + 'u'.repeat(size),
+      answer: `A${i}_` + 'a'.repeat(size),
+      nativeCountAtSend: 0,
+      at: 1000 + i,
+    }))
+    const env = createHarness({
+      seedLocalStorage: {
+        'agySupplierHistory:convA': JSON.stringify(mkTurns(25)),
+      },
+    })
+    let seq = 0
+    env.sandbox.crypto = { randomUUID: () => `uuid-hyst-${++seq}` }
+    const sendAndFinish = async txt => {
+      await env.sendText(txt)
+      const req = env.bridgeCalls.filter(c => c.type === 'complete').at(-1)
+      env.sandbox.__agySupplierHost.complete(req.requestId, 'ok', req.conversationId)
+      return req.messages
+    }
+    try {
+      pickFirstSupplierModel(env)
+      const firstBatch = await sendAndFinish('next-after-trim')
+      assert.equal(firstBatch.length, 33)
+      const anchorPrompt = firstBatch[0].content
+      assert.match(anchorPrompt, /^Q9_/)
+
+      // Add one more turn (still <= 24 active turns from anchor) -> prefix must stay pinned at Q9_
+      env.sandbox.localStorage.setItem('agySupplierHistory:convA', JSON.stringify(mkTurns(26)))
+      const secondBatch = await sendAndFinish('still-under-high')
+      assert.equal(secondBatch[0].content, anchorPrompt)
+      assert.equal(secondBatch.length, 35)
+
+      // Trigger char-level hysteresis trimming (>150k chars), then shrink history and confirm no double-drop
+      const hugeTurns = Array.from({ length: 10 }, (_, i) => ({
+        id: `h_${i}`,
+        prompt: `H${i}_` + 'u'.repeat(10_000),
+        answer: `HA${i}_` + 'a'.repeat(10_000),
+        nativeCountAtSend: 0,
+        at: 2000 + i,
+      }))
+      env.sandbox.localStorage.setItem('agySupplierHistory:convA', JSON.stringify(hugeTurns))
+      const afterHuge = await sendAndFinish('trigger-char-trim')
+      assert.ok(afterHuge.length < 21, `expected char hysteresis trim, got ${afterHuge.length}`)
+      // Next turn under high watermark must keep the exact same first retained message (no snap-back slice mismatch)
+      const afterHugeNext = await sendAndFinish('follow-up-after-char-trim')
+      assert.equal(afterHugeNext[0].content, afterHuge[0].content)
+
+      const shrunk = Array.from({ length: 3 }, (_, i) => ({
+        id: `h_${i}`,
+        prompt: `H${i}_` + 'u'.repeat(10),
+        answer: `HA${i}_` + 'a'.repeat(10),
+        nativeCountAtSend: 0,
+        at: 2000 + i,
+      }))
+      env.sandbox.localStorage.setItem('agySupplierHistory:convA', JSON.stringify(shrunk))
+      const afterShrink = await sendAndFinish('after-shrink')
+      assert.equal(afterShrink.length, 7)
+      assert.match(afterShrink[0].content, /^H0_/)
+    } finally {
+      env.cleanup()
+    }
+  })
+
+  it('isolates runtime context trim anchors per conversation even with identical history lengths', async () => {
+    const hugeTurns = Array.from({ length: 10 }, (_, i) => ({
+      id: `a_${i}`,
+      prompt: `A${i}_` + 'u'.repeat(10_000),
+      answer: `AA${i}_` + 'a'.repeat(10_000),
+      nativeCountAtSend: 0,
+      at: 1000 + i,
+    }))
+    const convBTurns = Array.from({ length: 10 }, (_, i) => ({
+      id: `b_${i}`,
+      prompt: `B${i}_short`,
+      answer: `BA${i}_short`,
+      nativeCountAtSend: 0,
+      at: 2000 + i,
+    }))
+    const env = createHarness({
+      seedLocalStorage: {
+        'agySupplierHistory:convA': JSON.stringify(hugeTurns),
+        'agySupplierHistory:convB': JSON.stringify(convBTurns),
+      },
+    })
+    let seq = 0
+    env.sandbox.crypto = { randomUUID: () => `uuid-iso-${++seq}` }
+    try {
+      pickFirstSupplierModel(env)
+      await env.sendText('trigger-convA-trim')
+      const reqA = env.bridgeCalls.filter(c => c.type === 'complete').at(-1)
+      assert.equal(reqA.conversationId, 'convA')
+      assert.ok(reqA.messages.length < 21, `expected convA char trim, got ${reqA.messages.length}`)
+      env.sandbox.__agySupplierHost.complete(reqA.requestId, 'doneA', 'convA')
+
+      // Switch route to convB which has the exact same number of turns (10), all short
+      env.sandbox.location.pathname = '/c/convB'
+      await env.sendText('ask-convB')
+      const reqB = env.bridgeCalls.filter(c => c.type === 'complete').at(-1)
+      assert.equal(reqB.conversationId, 'convB')
+      assert.equal(reqB.messages.length, 21)
+      assert.equal(reqB.messages[0].content, 'B0_short')
+    } finally {
+      env.cleanup()
+    }
+  })
+
+  it('preserves recent turn context when previous assistant reply exceeds char low watermark', async () => {
+    const turns = [
+      {
+        id: 'early',
+        prompt: 'EARLY_Q_' + 'q'.repeat(30_000),
+        answer: 'EARLY_A_' + 'a'.repeat(30_000),
+        nativeCountAtSend: 0,
+        at: 1000,
+      },
+      {
+        id: 'recent',
+        prompt: 'RECENT_Q_keep_constraints',
+        answer: 'RECENT_A_HEAD_' + 'x'.repeat(95_000) + '_RECENT_A_TAIL',
+        nativeCountAtSend: 0,
+        at: 2000,
+      },
+    ]
+    const env = createHarness({
+      seedLocalStorage: {
+        'agySupplierHistory:convA': JSON.stringify(turns),
+      },
+    })
+    let seq = 0
+    env.sandbox.crypto = { randomUUID: () => `uuid-r7-${++seq}` }
+    try {
+      pickFirstSupplierModel(env)
+      await env.sendText('继续')
+      const req = env.bridgeCalls.filter(c => c.type === 'complete').at(-1)
+      assert.ok(req.messages.length >= 2, `expected recent turn preserved, got ${req.messages.length}`)
+      assert.equal(req.messages[0].role, 'user')
+      assert.match(req.messages[0].content, /^RECENT_Q_keep_constraints/)
+      const prevAssistant = req.messages.find(m => m.role === 'assistant')
+      assert.ok(prevAssistant, 'expected previous assistant reply to be retained')
+      assert.ok(prevAssistant.content.endsWith('_RECENT_A_TAIL'))
+      assert.equal(req.messages.at(-1).content, '继续')
+      const totalChars = req.messages.reduce((sum, m) => sum + m.content.length, 0)
+      assert.ok(totalChars <= 90_000, `expected total chars <= 90000, got ${totalChars}`)
+    } finally {
+      env.cleanup()
+    }
+  })
+
+  it('keeps charDroppedCount monotonic and never re-adds dropped user message before charStart', async () => {
+    const turns = [
+      {
+        id: 'm0',
+        prompt: 'DROPPED_U0_' + 'u'.repeat(40_000),
+        answer: 'DROPPED_A0_' + 'a'.repeat(40_000),
+        nativeCountAtSend: 0,
+        at: 1000,
+      },
+      {
+        id: 'm1',
+        prompt: 'DROPPED_U1_BEFORE_BOUNDARY',
+        answer: 'BOUNDARY_A1_' + 'b'.repeat(85_000) + '_END_A1',
+        nativeCountAtSend: 0,
+        at: 2000,
+      },
+      {
+        id: 'm2',
+        prompt: 'KEEP_U2_prompt',
+        answer: 'KEEP_A2_' + 'c'.repeat(20_000),
+        nativeCountAtSend: 0,
+        at: 3000,
+      },
+    ]
+    const env = createHarness({
+      seedLocalStorage: {
+        'agySupplierHistory:convA': JSON.stringify(turns),
+      },
+    })
+    let seq = 0
+    env.sandbox.crypto = { randomUUID: () => `uuid-mono-${++seq}` }
+    try {
+      pickFirstSupplierModel(env)
+      // Step 1: initial char trim drops m0 and m1.prompt (starts at KEEP_U2_prompt or later)
+      await env.sendText('step1')
+      const req1 = env.bridgeCalls.filter(c => c.type === 'complete').at(-1)
+      env.sandbox.__agySupplierHost.complete(req1.requestId, 'S1_' + 'd'.repeat(135_000), 'convA')
+
+      // Step 2: trigger a second char trim where pairing branch checks i - 1 against charStart
+      await env.sendText('step2')
+      const req2 = env.bridgeCalls.filter(c => c.type === 'complete').at(-1)
+      assert.ok(!req2.messages.some(m => m.content.includes('DROPPED_U0_')), 'must not re-add dropped turn 0')
+      assert.ok(!req2.messages.some(m => m.content.includes('DROPPED_U1_BEFORE_BOUNDARY')), 'must not re-add dropped user before charStart')
+    } finally {
+      env.cleanup()
+    }
+  })
+
+  it('preserves current user prompt intact when total chars exceed high watermark', async () => {
+    const turns = [{
+      id: 'prev',
+      prompt: 'p'.repeat(10),
+      answer: 'a'.repeat(60_000),
+      nativeCountAtSend: 0,
+      at: 1000,
+    }]
+    const env = createHarness({
+      seedLocalStorage: {
+        'agySupplierHistory:convA': JSON.stringify(turns),
+      },
+    })
+    let seq = 0
+    env.sandbox.crypto = { randomUUID: () => `uuid-keep-prompt-${++seq}` }
+    try {
+      pickFirstSupplierModel(env)
+      const currentPrompt = 'RULE:' + 'x'.repeat(99_995)
+      await env.sendText(currentPrompt)
+      const req = env.bridgeCalls.filter(c => c.type === 'complete').at(-1)
+      assert.equal(req.messages.at(-1).role, 'user')
+      assert.equal(req.messages.at(-1).content.length, 100_000)
+      assert.ok(req.messages.at(-1).content.startsWith('RULE:'))
+    } finally {
+      env.cleanup()
+    }
+  })
+
+  it('sends clearProtocol flag when deleting a single turn from a multi-turn conversation', async () => {
+    const turns = [
+      { id: 't1', prompt: 'keep', answer: 'keep ans', nativeCountAtSend: 0, at: 1000 },
+      { id: 't2', prompt: 'remove me', answer: 'secret tool output', nativeCountAtSend: 0, at: 2000 },
+    ]
+    const env = createHarness({
+      seedLocalStorage: {
+        'agySupplierHistory:convA': JSON.stringify(turns),
+      },
+    })
+    try {
+      pickFirstSupplierModel(env)
+      const delBtn = env.doc.querySelector('[data-agy-supplier-delete="t2"]')
+      assert.ok(delBtn, 'expected delete button for second turn')
+      env.allBridgeCalls.length = 0
+      env.clickEl(delBtn)
+      const saveCall = env.allBridgeCalls.find(c => c.type === 'saveHistory')
+      assert.ok(saveCall, 'expected saveHistory bridge call on delete')
+      assert.equal(saveCall.turns.length, 1)
+      assert.equal(saveCall.turns[0].id, 't1')
+      assert.equal(saveCall.clearProtocol, true)
+    } finally {
+      env.cleanup()
+    }
+  })
+
+  it('uses persisted toolCount in collectContext summary and rendered tool header after tail truncation', async () => {
+    const tailTools = Array.from({ length: 200 }, (_, i) => {
+      const n = 35 + i
+      return { id: `t_${n}`, name: 'read_file', args: { path: `src/f${n}.js` }, status: 'ok', summary: `f${n}.js L1-10` }
+    })
+    const env = createHarness({
+      seedLocalStorage: {
+        'agySupplierHistory:convA': JSON.stringify([{
+          id: 'turn_235',
+          prompt: 'audit repo',
+          answer: 'review complete',
+          nativeCountAtSend: 0,
+          at: 5000,
+          tools: tailTools,
+          toolCount: 235,
+        }]),
+      },
+    })
+    try {
+      pickFirstSupplierModel(env)
+      const renderedSummary = env.doc.querySelector('.agy-supplier-tools summary')
+      assert.ok(renderedSummary, 'expected persisted tool summary element')
+      assert.match(renderedSummary.textContent, /235/)
+      await env.sendText('continue')
+      const req = env.bridgeCalls.filter(c => c.type === 'complete').at(-1)
+      const prevAssistant = req.messages.find(m => m.role === 'assistant')
+      assert.ok(prevAssistant, 'expected prior assistant context')
+      assert.ok(prevAssistant.content.startsWith('[已执行工具步骤 (共 235 步，省略前 205 步)]'))
+      assert.ok(prevAssistant.content.includes('src/f205.js'))
+      assert.ok(prevAssistant.content.includes('src/f234.js'))
+      assert.ok(!prevAssistant.content.includes('src/f204.js'))
+    } finally {
+      env.cleanup()
+    }
+  })
 })

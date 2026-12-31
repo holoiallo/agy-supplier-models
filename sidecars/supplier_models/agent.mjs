@@ -14,9 +14,45 @@ const runningTasks = new Map()
 const sessionSummaryCache = new Map()
 const READ_ONLY_TOOLS = new Set(['web_search', 'web_fetch', 'list_dir', 'find_files', 'search_files', 'read_file'])
 
-export function compactProtocolToolOutputs(protocol, protocolMessages, { maxTotalChars = 100_000, keepRecent = 6, maxStaleChars = 600 } = {}) {
+export const DEFAULT_MAX_TOOL_OUTPUT_CHARS = 12_000
+export const COMPACT_HIGH_WATERMARK_CHARS = 240_000
+export const COMPACT_LOW_WATERMARK_CHARS = 120_000
+
+export function measureEffectiveProtocolChars(protocolMessages) {
   if (!Array.isArray(protocolMessages) || !protocolMessages.length) return 0
-  if (JSON.stringify(protocolMessages).length <= maxTotalChars) return 0
+  return JSON.stringify(protocolMessages, function (key, value) {
+    if (key === 'encrypted_content' && this && typeof this === 'object' && this.type === 'reasoning') {
+      return undefined
+    }
+    return value
+  }).length
+}
+
+export function truncateToolOutput(output, maxChars = DEFAULT_MAX_TOOL_OUTPUT_CHARS) {
+  const text = typeof output === 'string' ? output : String(output ?? '')
+  if (!Number.isFinite(maxChars) || maxChars <= 0 || text.length <= maxChars) return text
+  const marker = `\n[Tool output truncated at write time; original length: ${text.length} characters]`
+  if (marker.length >= maxChars) return marker.slice(0, maxChars)
+  const bodyLen = Math.max(0, maxChars - marker.length - 1)
+  const headLen = Math.floor(bodyLen * 0.7)
+  const tailLen = bodyLen - headLen
+  return `${text.slice(0, headLen)}${marker}\n${text.slice(text.length - tailLen)}`
+}
+
+export function compactProtocolToolOutputs(protocol, protocolMessages, {
+  highWatermarkChars,
+  lowWatermarkChars,
+  maxTotalChars,
+  minBatchReclaimChars,
+  keepRecent = 6,
+  maxStaleChars = 600,
+} = {}) {
+  if (!Array.isArray(protocolMessages) || !protocolMessages.length) return 0
+  const high = highWatermarkChars ?? maxTotalChars ?? COMPACT_HIGH_WATERMARK_CHARS
+  const low = Math.min(high, lowWatermarkChars ?? (maxTotalChars != null ? Math.floor(maxTotalChars * 0.55) : COMPACT_LOW_WATERMARK_CHARS))
+  const minReclaim = minBatchReclaimChars ?? Math.floor(Math.max(0, high - low) * 0.5)
+  let totalChars = measureEffectiveProtocolChars(protocolMessages)
+  if (totalChars <= high) return 0
   const slots = []
   for (let i = 0; i < protocolMessages.length; i++) {
     const msg = protocolMessages[i]
@@ -38,15 +74,30 @@ export function compactProtocolToolOutputs(protocol, protocolMessages, { maxTota
     }
   }
   const cutoff = Math.max(0, slots.length - keepRecent)
+  const getSlotText = s => (
+    s.kind === 'openai' ? s.msg.content
+      : s.kind === 'responses' ? s.msg.output
+        : s.kind === 'anthropic' ? s.block.content
+          : s.part.functionResponse.response.output
+  )
+  let reclaimable = 0
+  for (let i = 0; i < cutoff; i++) {
+    const len = getSlotText(slots[i]).length
+    if (len > maxStaleChars) reclaimable += len - maxStaleChars
+  }
+  if (reclaimable === 0 || reclaimable < minReclaim) return 0
   let compacted = 0
   for (let i = 0; i < cutoff; i++) {
+    if (totalChars <= low) break
     const s = slots[i]
     const trim = txt => {
       if (txt.length <= maxStaleChars) return txt
       compacted++
       const marker = `\n[Earlier tool output truncated; original length: ${txt.length} characters]`
-      return marker.length >= maxStaleChars ? marker.slice(0, maxStaleChars)
+      const next = marker.length >= maxStaleChars ? marker.slice(0, maxStaleChars)
         : txt.slice(0, maxStaleChars - marker.length) + marker
+      totalChars -= Math.max(0, txt.length - next.length)
+      return next
     }
     if (s.kind === 'openai') s.msg.content = trim(s.msg.content)
     else if (s.kind === 'responses') s.msg.output = trim(s.msg.output)
@@ -250,7 +301,12 @@ function appendAssistantFinal(session, res) {
   }
 }
 
-export function appendToolRoundToProtocol(protocol, protocolMessages, res, toolResults) {
+export function appendToolRoundToProtocol(protocol, protocolMessages, res, toolResults, { maxToolOutputChars = DEFAULT_MAX_TOOL_OUTPUT_CHARS } = {}) {
+  const safeResults = toolResults.map(tr => ({
+    ...tr,
+    output: truncateToolOutput(tr.output, maxToolOutputChars),
+  }))
+  toolResults = safeResults
   if (protocol === 'openai') {
     const toolCallsPayload = res.rawAssistant?.tool_calls?.length
       ? res.rawAssistant.tool_calls
@@ -373,7 +429,7 @@ async function executeLoop(session, {
       session.currentTurn = turn
       session.updatedAt = Date.now()
       persistSession(session, sessionsDir)
-      if (turn > 1) compactProtocolToolOutputs(session.protocol, session.protocolMessages)
+      if (session.protocolMessages.length > 1) compactProtocolToolOutputs(session.protocol, session.protocolMessages)
       onProgress?.({ progress: turn, total: turnLimit, message: `第 ${turn}/${turnLimit} 轮：请求 ${session.ref}` })
       const turnStart = Date.now()
       const res = await streamTurnWithTools({
