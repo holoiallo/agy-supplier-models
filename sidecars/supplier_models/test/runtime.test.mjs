@@ -519,7 +519,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     } finally { env.cleanup() }
   })
 
-  it('throttles localStorage writes during streaming, shows 正在处理, and preserves <details open> on complete', async () => {
+  it('throttles localStorage writes during streaming, shows 智能体正在工作, and preserves <details open> on complete', async () => {
     const env = createHarness()
     pickFirstSupplierModel(env)
     await env.sendText('stream perf')
@@ -528,7 +528,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     env.localStorage.resetSetItemCount()
     for (let i = 0; i < 20; i++) env.sandbox.__agySupplierHost.reasoning(reqId, 'r')
     const bodyWhileThinking = env.doc.querySelector('.agy-supplier-body')
-    assert.match(bodyWhileThinking.textContent, /正在处理/)
+    assert.match(bodyWhileThinking.textContent, /智能体正在工作/)
 
     const detailsBefore = env.doc.querySelector('.agy-supplier-thinking')
     detailsBefore.setAttribute('open', '')
@@ -717,10 +717,11 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     await env.sendText('two rounds')
     const id = env.bridgeCalls[0].requestId
     const host = env.sandbox.__agySupplierHost
-    const emit = (round, key, status) => host.toolEvent(id, { id: key, round, name: 'read_file', status }, 'convA')
+    const emit = (round, key, status) => host.toolEvent(id, { id: key, round, name: 'read_file', args: { path: '/tmp/' + key + '.txt' }, status }, 'convA')
     host.reasoning(id, 'summary one', 'convA')
     host.delta(id, 'note one', 'convA')
     emit(1, 'a', 'running')
+    assert.match(env.doc.querySelector('.agy-supplier-tools-label').textContent, /正在读取 a\.txt/)
     emit(1, 'b', 'running')
     emit(1, 'b', 'ok')
     emit(1, 'a', 'ok')
@@ -737,7 +738,12 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     for (const { doc } of [env, replay]) {
       const box = doc.querySelector('.agy-supplier-process')
       assert.equal(box.hasAttribute('open'), false)
-      assert.deepEqual([...box.children].slice(1).map(n => n.className), ['agy-supplier-thinking', 'agy-supplier-note', 'agy-supplier-tools', 'agy-supplier-thinking', 'agy-supplier-note', 'agy-supplier-tools'])
+      assert.deepEqual([...box.children].slice(1).map(n => n.className), ['agy-supplier-thinking', 'agy-supplier-tools', 'agy-supplier-thinking', 'agy-supplier-note', 'agy-supplier-tools'])
+      const lead = doc.querySelector('.agy-supplier-note')
+      assert.match(lead.innerHTML, /note one/)
+      assert.equal(lead.parentNode, box.parentNode)
+      assert.match(box.querySelector('.agy-supplier-note').innerHTML, /note two/)
+      assert.match(box.querySelector('.agy-supplier-tools-label').textContent, /探索文件/)
       assert.equal(box.querySelectorAll('.agy-supplier-tool-item').length, 3)
       assert.match(box.querySelectorAll('.trace')[1].textContent, /^summary two$/)
       assert.match(doc.querySelector('.agy-supplier-body').innerHTML, /final/)
@@ -765,7 +771,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     const reqId = env.bridgeCalls[0].requestId
 
     assert.equal(env.sandbox.__agySupplierHost.toolEvent(reqId, { id: 't1', name: 'web_search', args: { query: 'Node 24' }, status: 'running' }, 'convA'), true)
-    assert.match(env.doc.querySelector('.agy-supplier-body').textContent, /正在处理/)
+    assert.match(env.doc.querySelector('.agy-supplier-body').textContent, /智能体正在工作/)
     assert.match(env.doc.querySelector('.agy-supplier-tools summary').textContent, /正在运行 web_search/)
     assert.match(env.doc.querySelector('.agy-supplier-tool-detail summary').textContent, /web_search\(Node 24\)/)
     assert.match(env.doc.querySelector('.agy-supplier-tool-args').textContent, /Node 24/)
@@ -774,7 +780,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     env.sandbox.__agySupplierHost.toolEvent(reqId, { id: 't2', name: 'run_command', args: { command: 'yuque --version && TOKEN=secret-value yuque show' }, status: 'error', summary: 'exit=1' }, 'convA')
     env.sandbox.__agySupplierHost.complete(reqId, 'Found Node 24 info', 'convA')
     const toolsSummary = env.doc.querySelector('.agy-supplier-tools summary')
-    assert.match(toolsSummary.textContent, /已运行 2 个步骤/)
+    assert.match(toolsSummary.textContent, /步骤失败/)
     assert.match(env.doc.querySelector('.agy-supplier-tools-list').textContent, /6 条结果/)
     assert.match(env.doc.querySelector('.agy-supplier-tools-list').textContent, /终端命令/)
     assert.equal(env.doc.querySelector('.agy-supplier-tool-args').textContent.includes('secret-value'), false)

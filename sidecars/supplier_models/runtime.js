@@ -933,7 +933,7 @@
       .agy-supplier-action:hover{color:var(--foreground,inherit);background:var(--secondary,rgba(128,128,128,.12))}
       .agy-supplier-action[disabled]{opacity:.55;cursor:default}
       .agy-supplier-process{display:flex;flex-direction:column;gap:5px;min-width:0}
-      .agy-supplier-process>summary,.agy-supplier-process details>summary{cursor:pointer;color:var(--vscode-descriptionForeground,inherit);font-size:12px;line-height:1.6}
+      .agy-supplier-process>summary,.agy-supplier-process details>summary{min-height:24px;box-sizing:border-box;cursor:pointer;color:var(--vscode-descriptionForeground,inherit);font-size:12px;line-height:1.6}
       .agy-supplier-process .agy-supplier-thinking,.agy-supplier-process .agy-supplier-tools{background:none;border:none;margin:0;border-radius:0}
       .agy-supplier-process .agy-supplier-tools>summary,.agy-supplier-process .agy-supplier-thinking>summary{padding:2px 0}
       .agy-supplier-note{line-height:1.55;overflow-wrap:anywhere;white-space:normal}
@@ -1554,12 +1554,28 @@
     return diagnostic(raw)
   }
 
-  // Native-style step group header: "正在运行 <step> 12s" while running, "已运行 N 个步骤" when done.
+  function activityLabel(list, running) {
+    if (running) {
+      const path = String(running.args?.path || '').split(/[\\/]/).filter(Boolean).pop()
+      if (running.name === 'read_file' && path) return t('正在读取 {0}', redactToolText(path))
+      if (running.name === 'run_command') return t('正在执行命令')
+      return t('正在运行 {0}', toolDescText(running))
+    }
+    if (list.some(item => item.status === 'error')) return t('步骤失败')
+    if (list.length && list.every(item => item.status === 'ok')) {
+      if (list.every(item => item.name === 'read_file')) return t('探索文件')
+      if (list.every(item => item.name === 'list_dir')) return t('探索目录')
+      if (list.every(item => item.name === 'search_files')) return t('搜索代码')
+      if (list.every(item => item.name === 'run_command')) return t('执行命令')
+    }
+    return t('已运行 {0} 个步骤', list.length)
+  }
+
   function fillToolsSummary(summaryEl, list, pending, startAt) {
     const running = list.find(item => item.status === 'running')
     const label = document.createElement('span')
     label.className = 'agy-supplier-tools-label'
-    label.textContent = running ? t("正在运行 {0}", toolDescText(running)) : t("已运行 {0} 个步骤", list.length)
+    label.textContent = activityLabel(list, running)
     summaryEl.replaceChildren(label)
     if (pending) {
       const timer = document.createElement('span')
@@ -1945,9 +1961,9 @@
       const summary = document.createElement('summary')
       const sLabel = document.createElement('span')
       sLabel.className = 'agy-supplier-thinking-label'
-      sLabel.textContent = turn.thinkMs >= 500
-        ? t("思考过程 · {0} · {1} 字", formatSeconds(turn.thinkMs), String(turn.trace).length)
-        : t("思考过程 · {0} 字", String(turn.trace).length)
+      sLabel.textContent = turn.pending && !turn.tools?.length
+        ? t('正在思考')
+        : turn.thinkMs >= 500 ? t('思考摘要 · {0}', formatSeconds(turn.thinkMs)) : t('思考摘要')
       const copyTrace = document.createElement('button')
       copyTrace.type = 'button'
       copyTrace.className = 'agy-supplier-action'
@@ -1978,14 +1994,14 @@
     return Boolean(turn.trace || turn.tools?.length)
   }
 
-  function renderProcess(turn) {
+  function renderProcess(turn, intro) {
     if (!processVisible(turn)) return null
     const done = !turn.pending && !turn.error && !turn.stopped
     const box = document.createElement(done ? 'details' : 'div')
     box.className = 'agy-supplier-process'
     if (done) {
       const summary = document.createElement('summary')
-      summary.textContent = turn.durationMs != null ? t('用时 {0}', formatSeconds(turn.durationMs)) : t('执行过程')
+      summary.textContent = turn.durationMs != null ? t('用时 {0}', t('{0}秒', Math.max(1, Math.round(turn.durationMs / 1000)))) : t('执行过程')
       box.appendChild(summary)
     }
     if (!turn.steps?.length) {
@@ -1994,7 +2010,7 @@
       box.append(...nodes)
       return box
     }
-    turn.steps.forEach((step, index) => appendRound(box, turn, index))
+    turn.steps.forEach((step, index) => appendRound(box, turn, index, index === 0 && done ? intro : null))
     const tail = currentText(turn, 'trace')
     if (tail) {
       const [thinking] = renderPhase({ ...turn, tools: [], trace: tail, thinkMs: turn.thinkMs })
@@ -2006,7 +2022,7 @@
     return box
   }
 
-  function appendRound(box, turn, index) {
+  function appendRound(box, turn, index, intro) {
     const step = turn.steps[index]
     const prev = turn.steps[index - 1]
     const text = (turn.answer || '').slice(prev?.answerEnd || 0, step.answerEnd).trim()
@@ -2018,7 +2034,8 @@
       const note = document.createElement('div')
       note.className = 'agy-supplier-note'
       note.innerHTML = renderMarkdown(text)
-      box.appendChild(note)
+      if (intro) intro.push(note)
+      else box.appendChild(note)
     }
     box.append(...nodes)
   }
@@ -2077,6 +2094,10 @@
     const time = document.createElement('span')
     time.textContent = new Date(turn.at || Date.now()).toLocaleTimeString(locale === 'vi' ? 'vi-VN' : locale, { hour: '2-digit', minute: '2-digit' })
     meta.append(mark, name, tag, time)
+    if (!turn.stopped && !turn.error) {
+      meta.style.display = 'none'
+      assistant.setAttribute('aria-label', turn.label || '')
+    }
     if (!processVisible(turn) && !turn.pending && turn.durationMs >= 200) {
       const dur = document.createElement('span')
       dur.className = 'agy-supplier-effort-note'
@@ -2100,11 +2121,11 @@
       stopped.textContent = t("· 已停止")
       meta.appendChild(stopped)
     }
-    const process = renderProcess(turn)
+    const intro = []
+    const process = renderProcess(turn, intro)
     const visibleAnswer = currentText(turn, 'answer')
     const body = document.createElement('div')
     body.className = 'agy-supplier-body'
-    const runningTool = Array.isArray(turn.tools) ? turn.tools.find(t => t.status === 'running') : null
     if (turn.error) {
       body.setAttribute('data-error', '')
       body.textContent = [visibleAnswer, diagnostic(turn.error)].filter(Boolean).join('\n\n')
@@ -2112,10 +2133,8 @@
       appendStreamText(body, visibleAnswer)
     } else if (visibleAnswer) {
       body.innerHTML = renderMarkdown(visibleAnswer)
-    } else if (turn.pending && (runningTool || turn.trace || (Array.isArray(turn.tools) && turn.tools.length))) {
-      body.textContent = t("正在处理")
     } else {
-      body.textContent = turn.pending ? t("连接中…") : (turn.stopped ? t("已停止") : '')
+      body.textContent = turn.pending ? t('智能体正在工作') : (turn.stopped ? t("已停止") : '')
     }
     if (turn.pending && !turn.error) {
       const caret = document.createElement('span')
@@ -2152,7 +2171,7 @@
       del.textContent = t("删除")
       actions.append(retry, del)
     }
-    assistant.append(meta, ...(process ? [process] : []), body, actions)
+    assistant.append(meta, ...intro, ...(process ? [process] : []), body, actions)
     section.append(user, assistant)
     if (live) {
       const thread = findThread()
@@ -3473,11 +3492,11 @@
             if (process) process.appendChild(details)
             else assistant?.insertBefore(details, body)
           }
-          details.querySelector('.agy-supplier-thinking-label').textContent = t("思考过程 · {0} 字", currentText(live.turn, 'trace').length)
+          details.querySelector('.agy-supplier-thinking-label').textContent = t('正在思考')
           const traceEl = details.querySelector('.trace')
           traceEl.textContent = currentText(live.turn, 'trace')
           if (body && !currentText(live.turn, 'answer')) {
-            body.textContent = t("正在处理")
+            body.textContent = t('智能体正在工作')
             const caret = document.createElement('span')
             caret.className = 'agy-supplier-caret'
             body.appendChild(caret)
@@ -3531,7 +3550,7 @@
             el.querySelector('.agy-supplier-active-thinking')?.remove()
             if (box) appendRound(box, live.turn, steps.length - 1)
             else parent.insertBefore(renderProcess(live.turn), body)
-            body.textContent = t('正在处理')
+            body.textContent = t('智能体正在工作')
           } else {
             const index = idx < 0 ? list.length - 1 : idx
             const batch = steps.findIndex(s => index < s.end)
