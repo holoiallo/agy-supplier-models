@@ -788,6 +788,9 @@ export function createSupplierInjector({
         if (fromPayloadCwd) {
           activeWorkspace = fromPayloadCwd
           saveActiveWorkspace(activeWorkspace, activeWorkspaceStore)
+        } else if (payload.clearWorkspace === true) {
+          activeWorkspace = ''
+          saveActiveWorkspace('', activeWorkspaceStore)
         }
         const cwd = fromPayloadCwd
           || parseWorkspacePath(activeWorkspace)

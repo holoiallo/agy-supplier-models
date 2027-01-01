@@ -406,13 +406,15 @@
     const cwd = resolveActiveWorkspaceUri(anchor)
     const remote = detectRemoteSshContext(anchor)
     const key = `${cwd}|${remote.isRemote ? remote.remoteHost : ''}|${remote.remotePath}`
-    if ((!cwd && !remote.isRemote && !state.lastSyncedRemoteHost) || key === state.lastSyncedWorkspace) return
+    const clearing = !cwd && !remote.isRemote
+    if ((clearing && !state.lastSyncedWorkspace && !state.lastSyncedRemoteHost) || key === state.lastSyncedWorkspace) return
     state.lastSyncedWorkspace = key
     state.lastSyncedRemoteHost = remote.isRemote ? remote.remoteHost : ''
     try {
       globalThis.__agySupplierBridge(JSON.stringify({
         type: 'setWorkspace',
         cwd,
+        ...(clearing ? { clear: true } : {}),
         isRemote: remote.isRemote,
         ...(remote.remoteHost ? { remoteHost: remote.remoteHost } : {}),
         ...(remote.remotePath ? { remotePath: remote.remotePath } : {}),
@@ -444,7 +446,18 @@
     } catch { return null }
   }
 
-  async function createLandingConversation(prompt = '', selectionRef = '', anchor = null) {
+  function clearLandingDraft(anchor) {
+    try {
+      const draftStore = fiberValue(fiberFallbackAnchor(anchor), value => typeof value?.deleteDraft === 'function')
+      if (draftStore) {
+        draftStore.deleteDraft('__home__')
+        return true
+      }
+    } catch {}
+    return false
+  }
+
+  async function createLandingConversation(prompt = '', selectionRef = '', anchor = null, onBeforeNavigate = null) {
     const service = nativeService(anchor)
     const router = nativeRouter(anchor)
     if (!service?.startCascade || !router?.navigate) throw new Error(t("当前页面无法自动创建会话"))
@@ -465,6 +478,9 @@
     await service.startCascade(request)
     const route = { to: `/c/${id}` }
     if (project) route.search = prev => ({ ...prev, project: project.projectId })
+    if (typeof onBeforeNavigate === 'function') {
+      try { onBeforeNavigate() } catch {}
+    }
     await router.navigate(route)
     for (let i = 0; i < 60; i++) {
       if (hasConversationView()) {
@@ -2927,17 +2943,26 @@
     state.creating = true
     let targetConvId = conversationId()
     try {
+      let clearedBeforeNavigate = false
       if (landing) {
         showLandingStatus(t("正在创建新的供应商会话…"), false, { timeoutMs: 0 })
         try {
-          await createLandingConversation(prompt || t("[图片]"), selected.ref, composer)
+          await createLandingConversation(prompt || t("[图片]"), selected.ref, composer, () => {
+            if (clearFromComposer) {
+              const ed = findEditor(composer) || findEditor()
+              if (ed) clearEditor(ed)
+              if (totalImages) clearComposerAttachments(composer)
+              clearedBeforeNavigate = true
+            }
+            clearLandingDraft(composer)
+          })
           showLandingStatus(t("已进入新会话，正在请求供应商…"), false, { timeoutMs: 3000 })
         } catch (error) {
           showLandingStatus(t("创建会话失败：{0}", error?.message || error), true)
           return
         }
       }
-      if (clearFromComposer) {
+      if (clearFromComposer && !clearedBeforeNavigate) {
         const ed = findEditor(composer) || findEditor()
         if (ed) clearEditor(ed)
         if (totalImages) clearComposerAttachments(composer)
@@ -3023,7 +3048,7 @@
       ref: selected.ref,
       reasoning,
       locale,
-      ...(activeWorkspaceUri ? { cwd: activeWorkspaceUri } : {}),
+      ...(activeWorkspaceUri ? { cwd: activeWorkspaceUri } : { clearWorkspace: true }),
       toolsMode: state.mixConfig?.chatToolsMode || 'web_readonly',
       messages: contextMessages,
       ...(images.length ? { images } : {}),
