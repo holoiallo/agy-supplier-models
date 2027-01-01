@@ -1,4 +1,13 @@
 export const EN = {
+  "已超时": "Timed out",
+  "已退出，退出码 {0}": "Exited with code {0}",
+  "已运行": "Ran",
+  "执行中": "Running",
+  "已运行 {0} 个步骤": "Ran {0} steps",
+  "正在运行 {0}": "Running {0}",
+  "正在处理": "Working",
+  "执行过程": "Activity",
+  "用时 {0}": "Worked for {0}",
   " 可用": " available",
   ", reasoning {0}": ", reasoning {0}",
   "Select model, current: {0}{1}": "Select model, current: {0}{1}",

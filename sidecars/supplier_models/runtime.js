@@ -932,6 +932,14 @@
       .agy-supplier-action{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);cursor:pointer;font-size:11px;line-height:18px;border-radius:4px;padding:0 4px}
       .agy-supplier-action:hover{color:var(--foreground,inherit);background:var(--secondary,rgba(128,128,128,.12))}
       .agy-supplier-action[disabled]{opacity:.55;cursor:default}
+      .agy-supplier-process{display:flex;flex-direction:column;gap:5px;min-width:0}
+      .agy-supplier-process>summary,.agy-supplier-process details>summary{cursor:pointer;color:var(--vscode-descriptionForeground,inherit);font-size:12px;line-height:1.6}
+      .agy-supplier-process .agy-supplier-thinking,.agy-supplier-process .agy-supplier-tools{background:none;border:none;margin:0;border-radius:0}
+      .agy-supplier-process .agy-supplier-tools>summary,.agy-supplier-process .agy-supplier-thinking>summary{padding:2px 0}
+      .agy-supplier-note{line-height:1.55;overflow-wrap:anywhere;white-space:normal}
+      .agy-supplier-note p{margin:3px 0}
+      .agy-supplier-tools-timer{margin-inline-start:8px;font-variant-numeric:tabular-nums;opacity:.75}
+      .agy-supplier-process .agy-supplier-tool-item[data-status="error"] summary{color:var(--vscode-errorForeground,#d65c55)}
       .agy-supplier-thinking{margin:0 0 4px;border:1px solid var(--border,rgba(128,128,128,.22));border-radius:8px;background:color-mix(in srgb,var(--secondary,rgba(128,128,128,.1)) 55%,transparent);overflow:hidden}
       .agy-supplier-thinking summary{cursor:pointer;list-style:none;padding:6px 9px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a);display:flex;align-items:center;justify-content:space-between;gap:6px;user-select:none}
       .agy-supplier-thinking summary::-webkit-details-marker{display:none}
@@ -1589,9 +1597,10 @@
     const details = document.createElement('details')
     details.className = 'agy-supplier-tool-detail'
     const summary = document.createElement('summary')
-    const prefix = item.status === 'running' || !item.status ? t("执行中") : t("已运行")
+    const prefix = item.status === 'error' ? t('执行失败') : item.status === 'stopped' ? t('已停止') : item.status === 'running' || !item.status ? t("执行中") : t("已运行")
     const outcome = toolOutcomeText(item)
     summary.textContent = `${prefix} ${toolDescText(item)}${outcome ? ` · ${outcome}` : ''}`
+    if (item.elapsedMs > 0) summary.textContent += ` · ${formatSeconds(item.elapsedMs)}`
     details.appendChild(summary)
     const fullArgs = toolArgsText(item.args)
     if (fullArgs) {
@@ -1919,6 +1928,101 @@
       .finally(() => { state.nativeCountInflight.delete(convId) })
   }
 
+  // Persist boundaries, not a duplicate copy of every delta. The flat fields remain
+  // canonical for context, export and clients reading pre-timeline conversations.
+  function currentText(turn, field) {
+    const last = turn.steps?.at(-1)
+    const text = turn[field] || ''
+    const offset = last?.[field + 'End'] || 0
+    return offset && offset <= text.length ? text.slice(offset).trimStart() : text
+  }
+
+  function renderPhase(turn) {
+    let details = null
+    if (turn.trace && String(turn.trace).trim()) {
+      details = document.createElement('details')
+      details.className = 'agy-supplier-thinking'
+      const summary = document.createElement('summary')
+      const sLabel = document.createElement('span')
+      sLabel.className = 'agy-supplier-thinking-label'
+      sLabel.textContent = turn.thinkMs >= 500
+        ? t("思考过程 · {0} · {1} 字", formatSeconds(turn.thinkMs), String(turn.trace).length)
+        : t("思考过程 · {0} 字", String(turn.trace).length)
+      const copyTrace = document.createElement('button')
+      copyTrace.type = 'button'
+      copyTrace.className = 'agy-supplier-action'
+      copyTrace.setAttribute('data-agy-supplier-copy-trace', turn.id)
+      copyTrace.textContent = t("复制思考")
+      summary.append(sLabel, copyTrace)
+      const trace = document.createElement('div')
+      trace.className = 'trace'
+      trace.textContent = turn.trace
+      details.append(summary, trace)
+    }
+    let toolsEl = null
+    if (Array.isArray(turn.tools) && turn.tools.length) {
+      toolsEl = document.createElement('details')
+      toolsEl.className = 'agy-supplier-tools'
+      const tSum = document.createElement('summary')
+      fillToolsSummary(tSum, turn.tools, Boolean(turn.pending && !turn.error && turn.tools.some(x => x.status === 'running')), turn.at)
+      const tList = document.createElement('div')
+      tList.className = 'agy-supplier-tools-list'
+      for (const item of turn.tools) tList.appendChild(renderToolRow(item))
+      toolsEl.append(tSum, tList)
+      if (turn.pending && turn.tools.some(x => x.status === 'running')) markAutoOpen(toolsEl)
+    }
+    return [details, toolsEl].filter(Boolean)
+  }
+
+  function processVisible(turn) {
+    return Boolean(turn.trace || turn.tools?.length)
+  }
+
+  function renderProcess(turn) {
+    if (!processVisible(turn)) return null
+    const done = !turn.pending && !turn.error && !turn.stopped
+    const box = document.createElement(done ? 'details' : 'div')
+    box.className = 'agy-supplier-process'
+    if (done) {
+      const summary = document.createElement('summary')
+      summary.textContent = turn.durationMs != null ? t('用时 {0}', formatSeconds(turn.durationMs)) : t('执行过程')
+      box.appendChild(summary)
+    }
+    if (!turn.steps?.length) {
+      const nodes = renderPhase(turn)
+      if (turn.pending && turn.trace?.trim()) nodes[0].className += ' agy-supplier-active-thinking'
+      box.append(...nodes)
+      return box
+    }
+    turn.steps.forEach((step, index) => appendRound(box, turn, index))
+    const tail = currentText(turn, 'trace')
+    if (tail) {
+      const [thinking] = renderPhase({ ...turn, tools: [], trace: tail, thinkMs: turn.thinkMs })
+      if (thinking) {
+        if (turn.pending) thinking.className += ' agy-supplier-active-thinking'
+        box.appendChild(thinking)
+      }
+    }
+    return box
+  }
+
+  function appendRound(box, turn, index) {
+    const step = turn.steps[index]
+    const prev = turn.steps[index - 1]
+    const text = (turn.answer || '').slice(prev?.answerEnd || 0, step.answerEnd).trim()
+    const thought = (turn.trace || '').slice(prev?.traceEnd || 0, step.traceEnd)
+    const tools = turn.tools.slice(prev?.end || 0, step.end)
+    const nodes = renderPhase({ ...turn, trace: thought, tools, thinkMs: step.thinkMs, at: tools[0]?.startedAt })
+    if (thought.trim()) box.appendChild(nodes.shift())
+    if (text) {
+      const note = document.createElement('div')
+      note.className = 'agy-supplier-note'
+      note.innerHTML = renderMarkdown(text)
+      box.appendChild(note)
+    }
+    box.append(...nodes)
+  }
+
   function renderTurn(turn, { live = false, convId = conversationId() } = {}) {
     const section = document.createElement('section')
     section.className = 'agy-supplier-turn'
@@ -1973,7 +2077,7 @@
     const time = document.createElement('span')
     time.textContent = new Date(turn.at || Date.now()).toLocaleTimeString(locale === 'vi' ? 'vi-VN' : locale, { hour: '2-digit', minute: '2-digit' })
     meta.append(mark, name, tag, time)
-    if (!turn.pending && turn.durationMs >= 200) {
+    if (!processVisible(turn) && !turn.pending && turn.durationMs >= 200) {
       const dur = document.createElement('span')
       dur.className = 'agy-supplier-effort-note'
       dur.textContent = `· ${formatSeconds(turn.durationMs)}`
@@ -1996,49 +2100,18 @@
       stopped.textContent = t("· 已停止")
       meta.appendChild(stopped)
     }
-    let details = null
-    if (turn.trace && String(turn.trace).trim()) {
-      details = document.createElement('details')
-      details.className = 'agy-supplier-thinking'
-      const summary = document.createElement('summary')
-      const sLabel = document.createElement('span')
-      sLabel.className = 'agy-supplier-thinking-label'
-      sLabel.textContent = turn.thinkMs >= 500
-        ? t("思考过程 · {0} · {1} 字", formatSeconds(turn.thinkMs), String(turn.trace).length)
-        : t("思考过程 · {0} 字", String(turn.trace).length)
-      const copyTrace = document.createElement('button')
-      copyTrace.type = 'button'
-      copyTrace.className = 'agy-supplier-action'
-      copyTrace.setAttribute('data-agy-supplier-copy-trace', turn.id)
-      copyTrace.textContent = t("复制思考")
-      summary.append(sLabel, copyTrace)
-      const trace = document.createElement('div')
-      trace.className = 'trace'
-      trace.textContent = turn.trace
-      details.append(summary, trace)
-    }
-    let toolsEl = null
-    if (Array.isArray(turn.tools) && turn.tools.length) {
-      toolsEl = document.createElement('details')
-      toolsEl.className = 'agy-supplier-tools'
-      const tSum = document.createElement('summary')
-      fillToolsSummary(tSum, turn.tools, Boolean(turn.pending && !turn.error), turn.at)
-      const tList = document.createElement('div')
-      tList.className = 'agy-supplier-tools-list'
-      for (const item of turn.tools) tList.appendChild(renderToolRow(item))
-      toolsEl.append(tSum, tList)
-      if (turn.pending && !turn.error) markAutoOpen(toolsEl)
-    }
+    const process = renderProcess(turn)
+    const visibleAnswer = currentText(turn, 'answer')
     const body = document.createElement('div')
     body.className = 'agy-supplier-body'
     const runningTool = Array.isArray(turn.tools) ? turn.tools.find(t => t.status === 'running') : null
     if (turn.error) {
       body.setAttribute('data-error', '')
-      body.textContent = diagnostic(turn.error)
-    } else if (turn.pending && turn.answer) {
-      appendStreamText(body, turn.answer)
-    } else if (turn.answer) {
-      body.innerHTML = renderMarkdown(turn.answer)
+      body.textContent = [visibleAnswer, diagnostic(turn.error)].filter(Boolean).join('\n\n')
+    } else if (turn.pending && visibleAnswer) {
+      appendStreamText(body, visibleAnswer)
+    } else if (visibleAnswer) {
+      body.innerHTML = renderMarkdown(visibleAnswer)
     } else if (turn.pending && (runningTool || turn.trace || (Array.isArray(turn.tools) && turn.tools.length))) {
       body.textContent = t("正在处理")
     } else {
@@ -2079,7 +2152,7 @@
       del.textContent = t("删除")
       actions.append(retry, del)
     }
-    assistant.append(meta, ...(details ? [details] : []), ...(toolsEl ? [toolsEl] : []), body, actions)
+    assistant.append(meta, ...(process ? [process] : []), body, actions)
     section.append(user, assistant)
     if (live) {
       const thread = findThread()
@@ -2662,9 +2735,9 @@
       live.paintQueued = false
       if (state.liveTurns.get(requestId) !== live || live.convId !== conversationId()) return
       const body = document.querySelector(`[data-agy-supplier-turn="${safeEscape(requestId)}"] .agy-supplier-body`)
-      if (!body || !live.turn.answer) return
+      if (!body || !currentText(live.turn, 'answer')) return
       const shouldScroll = isNearBottom()
-      appendStreamText(body, live.turn.answer)
+      appendStreamText(body, currentText(live.turn, 'answer'))
       if (!body.querySelector('.agy-supplier-caret')) {
         const caret = document.createElement('span')
         caret.className = 'agy-supplier-caret'
@@ -2719,36 +2792,35 @@
     if (live && live.convId === targetConvId) {
       if (live?.turn?.trace && !('trace' in patch)) turn.trace = live.turn.trace
       if (live?.turn?.answer && !('answer' in patch)) turn.answer = live.turn.answer
+      if (live.turn.steps?.length) {
+        // A provider may replace the partial output with a final-only snapshot.
+        const prefix = (live.turn.answer || '').slice(0, live.turn.steps.at(-1).answerEnd)
+        if (patch.answer != null && !patch.answer.startsWith(prefix)) patch.answer = prefix + patch.answer
+        turn.steps = live.turn.steps
+      }
       if (Array.isArray(live?.turn?.tools) && !('tools' in patch)) turn.tools = live.turn.tools
     }
     Object.assign(turn, patch)
+    if (!turn.pending && Array.isArray(turn.tools)) {
+      for (const tool of turn.tools) if (tool.status === 'running') tool.status = turn.error ? 'error' : 'stopped'
+    }
     writeHistory(history, key)
 
     if (targetConvId !== conversationId()) return
     const el = document.querySelector(`[data-agy-supplier-turn="${safeEscape(id)}"]`)
     const wasNearBottom = isNearBottom()
     if (el) {
-      const oldDetails = el.querySelector('.agy-supplier-thinking')
-      const wasOpen = Boolean(oldDetails && (oldDetails.open || oldDetails.hasAttribute('open')))
-      const oldTraceScroll = oldDetails?.querySelector('.trace')?.scrollTop || 0
-      const oldTools = el.querySelector('.agy-supplier-tools')
-      const wasToolsOpen = Boolean(oldTools && (oldTools.open || oldTools.hasAttribute('open')) && !oldTools.hasAttribute('data-auto-open'))
       const replacement = renderTurn(turn, { convId: targetConvId })
-      if (wasOpen) {
-        const newDetails = replacement.querySelector('.agy-supplier-thinking')
-        if (newDetails) {
-          newDetails.open = true
-          newDetails.setAttribute('open', '')
-          const newTrace = newDetails.querySelector('.trace')
-          if (newTrace) newTrace.scrollTop = oldTraceScroll
-        }
-      }
-      if (wasToolsOpen) {
-        const newTools = replacement.querySelector('.agy-supplier-tools')
-        if (newTools) {
-          newTools.open = true
-          newTools.setAttribute('open', '')
-        }
+      for (const selector of ['.agy-supplier-thinking', '.agy-supplier-tools', '.agy-supplier-tool-detail']) {
+        const next = replacement.querySelectorAll(selector)
+        el.querySelectorAll(selector).forEach((old, i) => {
+          if (!next[i] || !(old.open || old.hasAttribute('open'))) return
+          if (selector === '.agy-supplier-tools' && old.hasAttribute('data-auto-open')) return
+          next[i].open = true
+          next[i].setAttribute('open', '')
+          const trace = next[i].querySelector('.trace')
+          if (trace) trace.scrollTop = old.querySelector('.trace')?.scrollTop || 0
+        })
       }
       el.replaceWith(replacement)
     } else {
@@ -3350,8 +3422,8 @@
         live = { convId: targetConvId, turn: { ...stored }, lastWrite: 0 }
         state.liveTurns.set(requestId, live)
       }
-      if (live.thinkStartAt && !live.turn.thinkMs) {
-        live.turn.thinkMs = Math.max(1, Date.now() - live.thinkStartAt)
+      if (live.thinkStartAt && !live.roundThinkMs) {
+        live.turn.thinkMs = live.roundThinkMs = Math.max(1, Date.now() - live.thinkStartAt)
       }
       live.turn.answer = `${live.turn.answer || ''}${text || ''}`
       touchWatchdog(requestId, targetConvId)
@@ -3379,7 +3451,7 @@
           const shouldScroll = isNearBottom()
           const assistant = turnEl.querySelector('.agy-supplier-assistant')
           const body = turnEl.querySelector('.agy-supplier-body')
-          let details = turnEl.querySelector('.agy-supplier-thinking')
+          let details = turnEl.querySelector('.agy-supplier-active-thinking')
           if (!details) {
             details = document.createElement('details')
             details.className = 'agy-supplier-thinking'
@@ -3395,12 +3467,16 @@
             const trace = document.createElement('div')
             trace.className = 'trace'
             details.append(summary, trace)
-            assistant?.insertBefore(details, body)
+            details.className += ' agy-supplier-active-thinking'
+            markAutoOpen(details)
+            const process = turnEl.querySelector('.agy-supplier-process')
+            if (process) process.appendChild(details)
+            else assistant?.insertBefore(details, body)
           }
-          details.querySelector('.agy-supplier-thinking-label').textContent = t("思考过程 · {0} 字", live.turn.trace.length)
+          details.querySelector('.agy-supplier-thinking-label').textContent = t("思考过程 · {0} 字", currentText(live.turn, 'trace').length)
           const traceEl = details.querySelector('.trace')
-          traceEl.textContent = live.turn.trace
-          if (body && !live.turn.answer) {
+          traceEl.textContent = currentText(live.turn, 'trace')
+          if (body && !currentText(live.turn, 'answer')) {
             body.textContent = t("正在处理")
             const caret = document.createElement('span')
             caret.className = 'agy-supplier-caret'
@@ -3423,42 +3499,59 @@
       }
       const list = Array.isArray(live.turn.tools) ? [...live.turn.tools] : []
       const idx = list.findIndex(item => item.id === ev.id)
-      if (idx >= 0) list[idx] = { ...list[idx], ...ev }
-      else list.push(ev)
+      const now = Date.now()
+      const steps = live.turn.steps ||= []
+      let step = steps.at(-1)
+      const fresh = idx < 0 && (!step || step.round !== ev.round ||
+        step.answerEnd !== (live.turn.answer || '').length || step.traceEnd !== (live.turn.trace || '').length)
+      if (fresh) {
+        step = { round: ev.round, end: list.length, answerEnd: (live.turn.answer || '').length,
+          traceEnd: (live.turn.trace || '').length, thinkMs: live.roundThinkMs || (live.thinkStartAt ? Math.max(1, now - live.thinkStartAt) : 0) }
+        steps.push(step)
+        live.roundThinkMs = 0
+        live.turn.thinkMs = 0
+        live.thinkStartAt = 0
+      }
+      if (idx >= 0) list[idx] = { ...list[idx], ...ev, elapsedMs: now - (list[idx].startedAt || now) }
+      else {
+        list.push({ ...ev, startedAt: now })
+        step.end = list.length
+      }
       live.turn.tools = list
       touchWatchdog(requestId, targetConvId)
-      if (Date.now() - live.lastWrite >= 400) flushLiveTurn(requestId)
+      if (fresh || Date.now() - live.lastWrite >= 400) flushLiveTurn(requestId)
       if (targetConvId === conversationId()) {
-        const turnEl = document.querySelector(`[data-agy-supplier-turn="${safeEscape(requestId)}"]`)
-        if (turnEl) {
-          const shouldScroll = isNearBottom()
-          const assistant = turnEl.querySelector('.agy-supplier-assistant')
-          const body = turnEl.querySelector('.agy-supplier-body')
-          let toolsEl = turnEl.querySelector('.agy-supplier-tools')
-          if (!toolsEl) {
-            toolsEl = document.createElement('details')
-            toolsEl.className = 'agy-supplier-tools'
-            toolsEl.append(document.createElement('summary'), Object.assign(document.createElement('div'), { className: 'agy-supplier-tools-list' }))
-            markAutoOpen(toolsEl)
-            assistant?.insertBefore(toolsEl, body)
+        const el = document.querySelector(`[data-agy-supplier-turn="${safeEscape(requestId)}"]`)
+        if (el) {
+          const scroll = isNearBottom()
+          const body = el.querySelector('.agy-supplier-body')
+          const parent = el.querySelector('.agy-supplier-assistant')
+          let box = el.querySelector('.agy-supplier-process')
+          if (fresh || !box) {
+            el.querySelector('.agy-supplier-active-thinking')?.remove()
+            if (box) appendRound(box, live.turn, steps.length - 1)
+            else parent.insertBefore(renderProcess(live.turn), body)
+            body.textContent = t('正在处理')
+          } else {
+            const index = idx < 0 ? list.length - 1 : idx
+            const batch = steps.findIndex(s => index < s.end)
+            const start = steps[batch - 1]?.end || 0
+            const tools = list.slice(start, steps[batch].end)
+            const group = box.querySelectorAll('.agy-supplier-tools')[batch]
+            const rows = group.querySelector('.agy-supplier-tools-list')
+            const old = rows.children[index - start]
+            const row = renderToolRow(list[index])
+            if (old?.querySelector('details')?.open) markAutoOpen(row.querySelector('details'))
+            if (old) old.replaceWith(row)
+            else rows.appendChild(row)
+            const running = tools.some(tool => tool.status === 'running')
+            fillToolsSummary(group.querySelector('summary'), tools, running, tools[0].startedAt)
+            if (!running && group.hasAttribute('data-auto-open')) {
+              group.open = false
+              group.removeAttribute('open')
+            }
           }
-          const running = list.find(t => t.status === 'running')
-          fillToolsSummary(toolsEl.querySelector('summary'), list, true, live.turn.at)
-          const tList = toolsEl.querySelector('.agy-supplier-tools-list')
-          const openedRows = new Set([...tList.querySelectorAll('.agy-supplier-tool-detail[open]')].map(d => d.parentElement?.getAttribute('data-row-id')))
-          tList.replaceChildren(...list.map(item => {
-            const row = renderToolRow(item)
-            row.setAttribute('data-row-id', String(item.id || ''))
-            if (openedRows.has(String(item.id || ''))) row.querySelector('.agy-supplier-tool-detail')?.setAttribute('open', '')
-            return row
-          }))
-          if (body && !live.turn.answer) {
-            body.textContent = t("正在处理")
-            const caret = document.createElement('span')
-            caret.className = 'agy-supplier-caret'
-            body.appendChild(caret)
-          }
-          if (shouldScroll) scrollConversationToBottom()
+          if (scroll) scrollConversationToBottom()
         }
       }
       return true
@@ -3469,7 +3562,7 @@
       touchWatchdog(requestId, targetConvId)
       if (statusText && targetConvId === conversationId()) {
         const live = state.liveTurns.get(requestId)
-        if (live && !live.turn.answer) {
+        if (live && !currentText(live.turn, 'answer')) {
           const body = document.querySelector(`[data-agy-supplier-turn="${safeEscape(requestId)}"] .agy-supplier-body`)
           if (body) {
             body.textContent = diagnostic(statusText)
@@ -3855,8 +3948,9 @@
       const id = copyTrace.getAttribute('data-agy-supplier-copy-trace')
       const live = state.liveTurns.get(id)?.turn
       const turn = live || readHistory().find(item => item.id === id)
-      if (turn?.trace) {
-        void copyTextWithFallback(turn.trace).then(ok => flashButtonLabel(copyTrace, t("已复制"), t("复制失败"), t("复制思考"), ok))
+      const trace = copyTrace.closest?.('details')?.querySelector('.trace')?.textContent || turn?.trace
+      if (trace) {
+        void copyTextWithFallback(trace).then(ok => flashButtonLabel(copyTrace, t("已复制"), t("复制失败"), t("复制思考"), ok))
       }
       return
     }

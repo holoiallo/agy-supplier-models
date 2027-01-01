@@ -982,9 +982,9 @@ export function createSupplierInjector({
 
           const runOneTool = async tc => {
             const evId = `${turn}_${tc.id || tc.name}`
-            await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: 'running' })
+            await emitToolEvent({ id: evId, round: turn, name: tc.name, args: tc.arguments, status: 'running' })
             const result = await executor.execute(tc.name, tc.arguments)
-            await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: result.ok ? 'ok' : 'error', summary: result.summary })
+            await emitToolEvent({ id: evId, round: turn, name: tc.name, args: tc.arguments, status: result.ok ? 'ok' : 'error', summary: result.summary })
             return { id: tc.id, name: tc.name, ok: result.ok, output: result.output }
           }
           const canParallelReadOnly = res.toolCalls.length > 1 && res.toolCalls.every(tc => READ_ONLY_TOOLS.has(tc.name))

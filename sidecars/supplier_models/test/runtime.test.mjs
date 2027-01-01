@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { compactTurns } from '../history_store.mjs'
 import util from 'node:util'
 import vm from 'node:vm'
 
@@ -687,6 +688,74 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     env.sandbox.__agySupplier.dispose()
     assert.equal(env.trigger.getAttribute('data-agy-supplier-mix-on'), null)
     env.cleanup()
+  })
+
+  it('uses the same activity UI for different catalog protocols and final-only snapshots', async () => {
+    for (const protocol of ['openai', 'openai-responses', 'anthropic', 'gemini']) {
+      const env = createHarness({ preferredLocale: 'en-US' })
+      const provider = `fixture-${protocol}`
+      env.sandbox.__agySupplier.setCatalog([{ id: provider, name: provider, protocol,
+        models: [{ ref: `${provider}::demo`, label: provider, provider, model: 'demo' }] }])
+      pickFirstSupplierModel(env)
+      await env.sendText('inspect')
+      const id = env.bridgeCalls.at(-1).requestId
+      const host = env.sandbox.__agySupplierHost
+      host.delta(id, 'plan', 'convA')
+      host.toolEvent(id, { id: 't', name: 'read_file', round: 1, status: 'running' }, 'convA')
+      host.toolEvent(id, { id: 't', name: 'read_file', round: 1, status: 'ok' }, 'convA')
+      host.complete(id, 'done', 'convA')
+      assert.match(env.doc.querySelector('.agy-supplier-process summary').textContent, /Worked for/)
+      assert.match(env.doc.querySelector('.agy-supplier-note').innerHTML, /plan/)
+      assert.match(env.doc.querySelector('.agy-supplier-body').innerHTML, /done/)
+      env.cleanup()
+    }
+  })
+
+  it('replays interleaved rounds without repeating notes in the final answer', async () => {
+    const env = createHarness()
+    pickFirstSupplierModel(env)
+    await env.sendText('two rounds')
+    const id = env.bridgeCalls[0].requestId
+    const host = env.sandbox.__agySupplierHost
+    const emit = (round, key, status) => host.toolEvent(id, { id: key, round, name: 'read_file', status }, 'convA')
+    host.reasoning(id, 'summary one', 'convA')
+    host.delta(id, 'note one', 'convA')
+    emit(1, 'a', 'running')
+    emit(1, 'b', 'running')
+    emit(1, 'b', 'ok')
+    emit(1, 'a', 'ok')
+    const first = env.doc.querySelector('.agy-supplier-tools')
+    host.reasoning(id, 'summary two', 'convA')
+    host.delta(id, 'note two', 'convA')
+    emit(2, 'c', 'running')
+    assert.equal(env.doc.querySelector('.agy-supplier-tools'), first)
+    emit(2, 'c', 'error')
+    host.complete(id, 'note onenote twofinal', 'convA', 'summary onesummary two')
+    const saved = compactTurns(JSON.parse(env.localStorage.getItem('agySupplierHistory:convA')))
+    assert.deepEqual(saved.at(-1).steps.map(s => s.end), [2, 3])
+    const replay = createHarness({ seedLocalStorage: { 'agySupplierHistory:convA': JSON.stringify(saved) } })
+    for (const { doc } of [env, replay]) {
+      const box = doc.querySelector('.agy-supplier-process')
+      assert.equal(box.hasAttribute('open'), false)
+      assert.deepEqual([...box.children].slice(1).map(n => n.className), ['agy-supplier-thinking', 'agy-supplier-note', 'agy-supplier-tools', 'agy-supplier-thinking', 'agy-supplier-note', 'agy-supplier-tools'])
+      assert.equal(box.querySelectorAll('.agy-supplier-tool-item').length, 3)
+      assert.match(box.querySelectorAll('.trace')[1].textContent, /^summary two$/)
+      assert.match(doc.querySelector('.agy-supplier-body').innerHTML, /final/)
+      assert.doesNotMatch(doc.querySelector('.agy-supplier-body').innerHTML, /note/)
+    }
+  })
+
+  it('keeps stopped tool activity visible without inventing a reasoning summary', async () => {
+    const env = createHarness()
+    pickFirstSupplierModel(env)
+    await env.sendText('stop')
+    const id = env.bridgeCalls[0].requestId
+    const host = env.sandbox.__agySupplierHost
+    host.toolEvent(id, { id: 'r', round: 1, name: 'read_file', status: 'running' }, 'convA')
+    host.stopped(id, 'convA')
+    assert.equal(env.doc.querySelector('.agy-supplier-tool-item').getAttribute('data-status'), 'stopped')
+    assert.equal(env.doc.querySelector('.agy-supplier-thinking'), null)
+    assert.equal(env.doc.querySelector('.agy-supplier-process').tagName, 'DIV')
   })
 
   it('renders live toolEvent progress and collapsible tool trace in chat turns', async () => {

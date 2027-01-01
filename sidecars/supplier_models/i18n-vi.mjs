@@ -1,4 +1,13 @@
 export const VI = {
+  "已超时": "Đã hết thời gian",
+  "已退出，退出码 {0}": "Đã thoát với mã {0}",
+  "已运行": "Đã chạy",
+  "执行中": "Đang chạy",
+  "已运行 {0} 个步骤": "Đã chạy {0} bước",
+  "正在运行 {0}": "Đang chạy {0}",
+  "正在处理": "Đang xử lý",
+  "执行过程": "Hoạt động",
+  "用时 {0}": "Đã làm việc trong {0}",
   " 可用": " khả dụng",
   ", reasoning {0}": ", mức suy luận {0}",
   "Select model, current: {0}{1}": "Chọn mô hình, hiện tại: {0}{1}",
