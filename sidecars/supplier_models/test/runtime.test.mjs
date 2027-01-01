@@ -1658,4 +1658,71 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       env.cleanup()
     }
   })
+  it('clears sidecar workspace when switching to No project and clears landing editor/draft before navigating (Issue #30)', async () => {
+    let currentProject = { id: 'proj-1', folderUris: ['file:///tmp/demo-project'], cascadeIds: ['conv-proj'] }
+    const deletedDraftKeys = []
+    let editorValueAtNavigate = null
+    let lexicalText = ''
+    const env = createHarness({ preferredLocale: 'zh-CN' })
+    try {
+      const draftCtx = { deleteDraft: key => deletedDraftKeys.push(key) }
+      const projectCtx = {
+        store: {
+          getState: () => ({
+            sidebarProjects: { projects: currentProject ? [currentProject] : [] },
+            projectSelection: currentProject
+              ? { lastSelectedProjectId: currentProject.id, selectedEnvironmentByProject: {} }
+              : { lastSelectedProjectId: 'outside-of-project', selectedEnvironmentByProject: {} },
+          }),
+        },
+      }
+      const origFiber = env.composer.__reactFiber$test
+      const fDraft = { tag: 10, memoizedProps: { value: draftCtx }, return: null }
+      const fProject = { tag: 10, memoizedProps: { value: projectCtx }, return: fDraft }
+      origFiber.return = fProject
+      origFiber.memoizedProps.value.navigate = async route => {
+        editorValueAtNavigate = lexicalText
+        env.location.pathname = route.to
+        env.doc.body.appendChild(env.view)
+      }
+
+      // 1. Sync a project workspace first
+      env.location.pathname = '/c/conv-proj'
+      env.listeners.win.find(l => l.type === 'popstate').fn()
+      const firstSetWs = env.allBridgeCalls.find(c => c.type === 'setWorkspace' && c.cwd === 'file:///tmp/demo-project')
+      assert.ok(firstSetWs, 'should sync initial project workspace to sidecar')
+
+      // 2. Switch to "No project" landing page: sidecar must receive setWorkspace with clear: true
+      currentProject = null
+      env.view.remove()
+      env.location.pathname = '/'
+      env.listeners.win.find(l => l.type === 'popstate').fn()
+      const clearWs = env.allBridgeCalls.find(c => c.type === 'setWorkspace' && c.cwd === '' && c.clear === true)
+      assert.ok(clearWs, 'switching to No project must send setWorkspace with clear: true')
+
+      // 3. Send first message from landing page: editor must be cleared & __home__ draft deleted BEFORE router.navigate()
+      pickFirstSupplierModel(env)
+      lexicalText = 'first landing prompt'
+      env.editor.__lexicalEditor = {
+        update(fn) { fn() },
+        getEditorState() {
+          return {
+            _nodeMap: new Map([['root', {
+              clear() { lexicalText = ''; env.editor.textContent = ''; env.editor.value = '' },
+              select() {},
+            }]]),
+          }
+        },
+      }
+      await env.sendText('first landing prompt')
+      await new Promise(resolve => setTimeout(resolve, 350))
+      assert.equal(editorValueAtNavigate, '', 'landing editor must be cleared before navigating away')
+      assert.ok(deletedDraftKeys.includes('__home__'), 'must delete __home__ draft on landing send')
+      const completeCall = env.bridgeCalls.find(c => c.type === 'complete')
+      assert.ok(completeCall, 'should dispatch complete request')
+      assert.equal(completeCall.clearWorkspace, true, 'No-project complete request must signal clearWorkspace: true')
+    } finally {
+      env.cleanup()
+    }
+  })
 })
