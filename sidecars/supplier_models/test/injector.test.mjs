@@ -604,16 +604,16 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
-  it('resolves configurable maxChatToolTurns (default 30, ceiling 100) and synthesizes a wrap-up answer on limit (Issue #13)', async () => {
+  it('resolves configurable maxChatToolTurns (default 500, ceiling 500) and synthesizes a wrap-up answer on limit (Issue #13)', async () => {
     const tmpCfg = path.join(tmpAppData, 'custom-config.json')
     fs.writeFileSync(tmpCfg, JSON.stringify({ maxChatToolTurns: 45 }))
-    assert.equal(resolveMaxChatToolTurns({ localConfigPath: path.join(tmpAppData, 'missing.json'), env: {} }), 30)
+    assert.equal(resolveMaxChatToolTurns({ localConfigPath: path.join(tmpAppData, 'missing.json'), env: {} }), 500)
     assert.equal(resolveMaxChatToolTurns({ localConfigPath: path.join(tmpAppData, 'missing.json'), env: { AGY_SUPPLIER_MAX_CHAT_TOOL_TURNS: '55' } }), 55)
     assert.equal(resolveMaxChatToolTurns({ localConfigPath: tmpCfg, env: { AGY_SUPPLIER_MAX_CHAT_TOOL_TURNS: '55' } }), 45)
     assert.equal(resolveMaxChatToolTurns({ mixCfg: { maxChatToolTurns: 60 }, localConfigPath: tmpCfg, env: {} }), 60)
     assert.equal(resolveMaxChatToolTurns({ mixCfg: { maxChatToolTurns: -1 }, localConfigPath: tmpCfg, env: {} }), -1)
     assert.equal(resolveMaxChatToolTurns({ payloadMax: 'unlimited', mixCfg: { maxChatToolTurns: 60 }, localConfigPath: tmpCfg, env: {} }), -1)
-    assert.equal(resolveMaxChatToolTurns({ payloadMax: 999, mixCfg: { maxChatToolTurns: 60 }, localConfigPath: tmpCfg, env: {} }), 100)
+    assert.equal(resolveMaxChatToolTurns({ payloadMax: 999, mixCfg: { maxChatToolTurns: 60 }, localConfigPath: tmpCfg, env: {} }), 500)
 
     const wsDir = path.join(tmpAppData, 'ws-wrap')
     fs.mkdirSync(wsDir, { recursive: true })

@@ -850,7 +850,7 @@ export async function completeTurn({
   return parseTurnJson(provider, data, providers)
 }
 
-function turnBodyFor(provider, messages, system = '', reasoning = '', tools = [], stream = false) {
+function turnBodyFor(provider, messages, system = '', reasoning = '', tools = [], stream = false, { promptCacheKey = '' } = {}) {
   const effort = resolveEffortForModel(provider, reasoning)
   const budget = reasoningBudget(effort)
   const toolDefs = Array.isArray(tools) ? tools : []
@@ -874,14 +874,17 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
     }
   }
   if (provider.protocol === 'openai-responses') {
+    const cacheKey = String(promptCacheKey || '').trim().slice(0, 64)
     return {
       model: provider.model,
       instructions: system || undefined,
       input: Array.isArray(messages) ? messages : [],
       stream,
       max_output_tokens: provider.maxTokens || 8192,
+      ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
       ...(effort && effort !== 'off' ? { reasoning: { effort, summary: 'auto' } } : {}),
       ...(toolDefs.length ? {
+        parallel_tool_calls: true,
         tools: toolDefs.map(t => ({
           type: 'function',
           name: t.name,
@@ -1010,6 +1013,7 @@ export async function streamTurnWithTools({
   system = '',
   reasoning = '',
   tools = [],
+  promptCacheKey = '',
   onDelta,
   onReasoning,
   onToolDelta,
@@ -1019,16 +1023,32 @@ export async function streamTurnWithTools({
   signal,
   idleTimeoutMs = 240_000,
   keepaliveTimeoutMs = 420_000,
+  connectTimeoutMs = 30_000,
+  firstTokenTimeoutMs = 300_000,
+  requestTimeoutMs = 900_000,
   providers = loadCatalog(),
 }) {
   const provider = typeof ref === 'object' && ref?.protocol ? ref : resolveModelRef(ref, providers)
   const { url, headers } = endpointFor(provider, { sessionId })
-  const body = turnBodyFor(provider, messages, system, reasoning, tools, true)
+  const body = turnBodyFor(provider, messages, system, reasoning, tools, true, { promptCacheKey })
   const startedAt = Date.now()
 
   const idleAc = new AbortController()
-  const combinedSignal = signal ? AbortSignal.any([signal, idleAc.signal]) : idleAc.signal
+  const requestAc = new AbortController()
+  const firstTokenAc = new AbortController()
+  const combinedSignal = AbortSignal.any([
+    ...(signal ? [signal] : []),
+    idleAc.signal,
+    requestAc.signal,
+    firstTokenAc.signal,
+  ])
   let idleTimer = null
+  let connectTimer = null
+  let firstTokenTimer = null
+  let requestTimer = null
+  const clearFirstTokenTimer = () => {
+    if (firstTokenTimer) { clearTimeout(firstTokenTimer); firstTokenTimer = null }
+  }
   const bumpIdle = () => {
     if (idleTimer) clearTimeout(idleTimer)
     if (idleTimeoutMs > 0) {
@@ -1036,6 +1056,8 @@ export async function streamTurnWithTools({
     }
   }
   bumpIdle()
+  if (connectTimeoutMs > 0) connectTimer = setTimeout(() => requestAc.abort(new Error(`供应商连接超时（${Math.round(connectTimeoutMs / 1000)} 秒）`)), connectTimeoutMs)
+  if (requestTimeoutMs > 0) requestTimer = setTimeout(() => requestAc.abort(new Error(`供应商单轮请求超时（${Math.round(requestTimeoutMs / 1000)} 秒）`)), requestTimeoutMs)
 
   try {
     const res = await fetch(url, {
@@ -1048,13 +1070,15 @@ export async function streamTurnWithTools({
       const errText = await res.text().catch(() => '')
       throw new Error(redactText(`HTTP ${res.status}: ${errText.slice(0, 500)}`, providers))
     }
+    if (connectTimer) { clearTimeout(connectTimer); connectTimer = null }
+    if (firstTokenTimeoutMs > 0) firstTokenTimer = setTimeout(() => firstTokenAc.abort(new Error(`供应商首 token 超时（${Math.round(firstTokenTimeoutMs / 1000)} 秒）`)), firstTokenTimeoutMs)
     onConnected?.()
     const contentType = (res.headers.get('content-type') || '').toLowerCase()
     if (!contentType.includes('text/event-stream')) {
       const data = await res.json()
       const parsed = parseTurnJson(provider, data, providers)
-      if (parsed.reasoning) onReasoning?.(parsed.reasoning, parsed.reasoning)
-      if (parsed.text) onDelta?.(parsed.text, parsed.text)
+      if (parsed.reasoning) { clearFirstTokenTimer(); onReasoning?.(parsed.reasoning, parsed.reasoning) }
+      if (parsed.text) { clearFirstTokenTimer(); onDelta?.(parsed.text, parsed.text) }
       return parsed
     }
 
@@ -1062,8 +1086,8 @@ export async function streamTurnWithTools({
     let reasoningFull = ''
     let receivedPayload = false
     let keepaliveCount = 0
-    const emit = text => { if (text) { receivedPayload = true; full += text; onDelta?.(text, full) } }
-    const emitReasoning = text => { if (text) { receivedPayload = true; reasoningFull += text; onReasoning?.(text, reasoningFull) } }
+    const emit = text => { if (text) { clearFirstTokenTimer(); receivedPayload = true; full += text; onDelta?.(text, full) } }
+    const emitReasoning = text => { if (text) { clearFirstTokenTimer(); receivedPayload = true; reasoningFull += text; onReasoning?.(text, reasoningFull) } }
     const splitter = provider.protocol === 'openai' ? createThinkSplitter(emitReasoning, emit) : null
 
     const oaiToolMap = new Map()
@@ -1109,7 +1133,7 @@ export async function streamTurnWithTools({
           if (typeof tc?.function?.arguments === 'string') cur.args += tc.function.arguments
           else if (tc?.function?.arguments && typeof tc.function.arguments === 'object') cur.args = JSON.stringify(tc.function.arguments)
           oaiToolMap.set(idx, cur)
-          if (cur.name) { receivedPayload = true; onToolDelta?.({ index: idx, id: cur.id, name: cur.name, argsChars: cur.args.length }) }
+          if (cur.name) { clearFirstTokenTimer(); receivedPayload = true; onToolDelta?.({ index: idx, id: cur.id, name: cur.name, argsChars: cur.args.length }) }
         }
         return
       }
@@ -1125,6 +1149,7 @@ export async function streamTurnWithTools({
           const item = { ...payload.item, arguments: payload.item.arguments || '' }
           respItemsById.set(payload.item.id, item)
           if (item.type === 'function_call' && item.name) {
+            clearFirstTokenTimer()
             receivedPayload = true
             onToolDelta?.({ index: respItemsById.size - 1, id: item.call_id || item.id, name: item.name, argsChars: String(item.arguments || '').length })
           }
@@ -1132,7 +1157,7 @@ export async function streamTurnWithTools({
           const cur = respItemsById.get(payload.item_id) || { type: 'function_call', id: payload.item_id, call_id: payload.item_id, name: '', arguments: '' }
           cur.arguments = `${cur.arguments || ''}${payload.delta || ''}`
           respItemsById.set(payload.item_id, cur)
-          if (cur.name) { receivedPayload = true; onToolDelta?.({ index: 0, id: cur.call_id || cur.id, name: cur.name, argsChars: cur.arguments.length }) }
+          if (cur.name) { clearFirstTokenTimer(); receivedPayload = true; onToolDelta?.({ index: 0, id: cur.call_id || cur.id, name: cur.name, argsChars: cur.arguments.length }) }
         } else if (payload?.type === 'response.output_item.done' && payload?.item?.id) {
           respItemsById.set(payload.item.id, payload.item)
         } else if (['response.completed', 'response.incomplete'].includes(payload?.type) && Array.isArray(payload?.response?.output)) {
@@ -1149,6 +1174,7 @@ export async function streamTurnWithTools({
           const block = { ...payload.content_block, _json: '' }
           anthBlocks.set(idx, block)
           if (block.type === 'tool_use' && block.name) {
+            clearFirstTokenTimer()
             receivedPayload = true
             onToolDelta?.({ index: idx, id: block.id || '', name: block.name, argsChars: 0 })
           }
@@ -1166,6 +1192,7 @@ export async function streamTurnWithTools({
           } else if (payload?.delta?.type === 'input_json_delta' && block) {
             block._json = `${block._json || ''}${payload.delta.partial_json || ''}`
             if (block.type === 'tool_use' && block.name) {
+              clearFirstTokenTimer()
               receivedPayload = true
               onToolDelta?.({ index: idx, id: block.id || '', name: block.name, argsChars: block._json.length })
             }
@@ -1301,6 +1328,9 @@ export async function streamTurnWithTools({
     return { protocol: 'gemini', text: full, reasoning: reasoningFull, toolCalls, rawParts: gemParts, finishReason }
   } finally {
     if (idleTimer) clearTimeout(idleTimer)
+    if (connectTimer) clearTimeout(connectTimer)
+    if (firstTokenTimer) clearTimeout(firstTokenTimer)
+    if (requestTimer) clearTimeout(requestTimer)
   }
 }
 

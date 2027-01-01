@@ -7,9 +7,9 @@ import { loadCatalog, publicCatalog } from './provider.mjs'
 
 export const DEFAULT_SYNC_TIMEOUT_MS = 150_000
 
-export function resolveCallTimeout(value, fallback = DEFAULT_SYNC_TIMEOUT_MS) {
+export function resolveCallTimeout(value, fallback = DEFAULT_SYNC_TIMEOUT_MS, maxMs = 300_000) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
-  return Math.max(5000, Math.min(300_000, Math.floor(value)))
+  return Math.max(5000, Math.min(maxMs, Math.floor(value)))
 }
 
 const LONG_TASK_GUIDANCE = '预计超过 2 分钟的任务优先使用 `supplier_agent_start`，再分段调用 `supplier_agent_wait`（每次 timeoutMs <= 150000），对 stillRunningIds 继续等待。并发盲评可设置 quorum 达标早停。'
@@ -142,8 +142,8 @@ export function saveActiveWorkspace(cwd, storePath = defaultActiveWorkspacePath(
 
 const CHAT_TOOLS_MODES = new Set(['off', 'web_readonly', 'full'])
 export const EXECUTOR_REASONING_EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
-export const DEFAULT_MAX_CHAT_TOOL_TURNS = 30
-export const MAX_CHAT_TOOL_TURNS_CEILING = 100
+export const DEFAULT_MAX_CHAT_TOOL_TURNS = 500
+export const MAX_CHAT_TOOL_TURNS_CEILING = 500
 export const UNLIMITED_CHAT_TOOL_TURNS = -1
 
 export function normalizeExecutorReasoning(raw) {
@@ -215,8 +215,26 @@ export function normalizeMixConfig(raw) {
   }
 }
 
-export function resolveEffectivePermissions(mixCfg, { hostConfigPath = defaultHostConfigPath() } = {}) {
-  const host = readHostPermissions(hostConfigPath)
+/** Validate permission info reported by the UI for the current conversation (never trust raw payload). */
+export function normalizeSessionPermissions(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const preset = typeof raw.permissionPreset === 'string' && /^AGENT_PERMISSION_PRESET_[A-Z_]{1,32}$/.test(raw.permissionPreset) ? raw.permissionPreset : ''
+  const policy = typeof raw.nonWorkspaceFileAccessPolicy === 'string' && /^AGENT_SETTING_POLICY_[A-Z_]{1,32}$/.test(raw.nonWorkspaceFileAccessPolicy) ? raw.nonWorkspaceFileAccessPolicy : ''
+  if (!preset && !policy) return null
+  const isTurbo = preset === 'AGENT_PERMISSION_PRESET_TURBO'
+  return {
+    permissionPreset: preset,
+    nonWorkspaceFileAccessPolicy: policy,
+    isTurbo,
+    allowExternalPaths: isTurbo || policy === 'AGENT_SETTING_POLICY_ALLOW',
+  }
+}
+
+export function resolveEffectivePermissions(mixCfg, { hostConfigPath = defaultHostConfigPath(), sessionPermissions = null } = {}) {
+  const globalHost = readHostPermissions(hostConfigPath)
+  const session = normalizeSessionPermissions(sessionPermissions)
+  // Conversation-level settings (what the user toggled in this chat) take priority over the global user settings.
+  const host = session ? { ...session, source: 'session' } : { ...globalHost, source: 'global' }
   const followHostPermissions = mixCfg?.followHostPermissions !== false
   const allowExternalPaths = Boolean(mixCfg?.allowExternalPaths) || (followHostPermissions && host.allowExternalPaths)
   const isolateWorktree = mixCfg?.orchestratorWorktree !== false

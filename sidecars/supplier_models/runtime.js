@@ -401,6 +401,50 @@
     return ''
   }
 
+  // Read the permission preset (e.g. Turbo) the user chose for the current conversation from the native UI state.
+  function resolveSessionPermissions(anchor) {
+    const PRESET_RE = /^AGENT_PERMISSION_PRESET_[A-Z_]+$/
+    const POLICY_RE = /^AGENT_SETTING_POLICY_[A-Z_]+$/
+    const scan = root => {
+      if (!root || typeof root !== 'object') return null
+      const out = { permissionPreset: '', nonWorkspaceFileAccessPolicy: '' }
+      const seen = new Set()
+      const queue = [[root, 0]]
+      let visited = 0
+      while (queue.length && visited < 4000) {
+        const [node, depth] = queue.shift()
+        if (!node || typeof node !== 'object' || seen.has(node)) continue
+        seen.add(node)
+        visited++
+        let keys = []
+        try { keys = Object.keys(node) } catch { continue }
+        for (const key of keys) {
+          let val
+          try { val = node[key] } catch { continue }
+          if (typeof val === 'string') {
+            if (!out.permissionPreset && /permissionPreset/i.test(key) && PRESET_RE.test(val)) out.permissionPreset = val
+            else if (!out.nonWorkspaceFileAccessPolicy && /nonWorkspaceFileAccessPolicy/i.test(key) && POLICY_RE.test(val)) out.nonWorkspaceFileAccessPolicy = val
+          } else if (val && typeof val === 'object' && depth < 6) {
+            const isDom = typeof Node !== 'undefined' && val instanceof Node
+            if (!isDom) queue.push([val, depth + 1])
+          }
+        }
+        if (out.permissionPreset && out.nonWorkspaceFileAccessPolicy) break
+      }
+      return out.permissionPreset || out.nonWorkspaceFileAccessPolicy ? out : null
+    }
+    try {
+      const found = scan(nativeAgentState())
+      if (found) return found
+    } catch {}
+    try {
+      const store = fiberValue(anchor || findComposer(), v => typeof v?.store?.getState === 'function')?.store
+      const found = scan(store?.getState?.())
+      if (found) return found
+    } catch {}
+    return null
+  }
+
   function syncWorkspaceToSidecar(anchor) {
     if (!ensureBindings()) return
     const cwd = resolveActiveWorkspaceUri(anchor)
@@ -1468,6 +1512,98 @@
       .replaceAll("'", '&#39;')
   }
 
+  function redactToolText(value) {
+    let text = String(value ?? '')
+    text = text.replace(/((?:api[_-]?key|token|secret|password|cookie|authorization)\s*[:=]\s*)([^\s,;]+)/gi, '$1<REDACTED>')
+    text = text.replace(/([?&](?:key|token|secret|password|sig|signature)=)([^&\s]+)/gi, '$1<REDACTED>')
+    return text.length > 4000 ? `${text.slice(0, 4000)}\n…（已截断）` : text
+  }
+
+  function toolDisplayName(name) {
+    return name === 'run_command' ? '终端命令' : name
+  }
+
+  function toolArgsText(args) {
+    if (!args || typeof args !== 'object') return ''
+    if (typeof args.command === 'string') return redactToolText(args.command)
+    try {
+      return redactToolText(JSON.stringify(args, null, 2))
+    } catch { return '[参数无法展示]' }
+  }
+
+  function toolDescText(item) {
+    const argHint = item?.args?.query || item?.args?.url || item?.args?.path || item?.args?.pattern || item?.args?.command || ''
+    const firstLine = String(argHint).split('\n')[0].slice(0, 160)
+    return `${toolDisplayName(item?.name)}${firstLine ? `(${redactToolText(firstLine)})` : ''}`
+  }
+
+  function toolOutcomeText(item) {
+    const raw = String(item?.summary || '').trim()
+    if (!raw) return ''
+    const exit = raw.match(/^exit=(\d+)$/i)
+    if (exit) return t("已退出，退出码 {0}", exit[1])
+    if (/^exit=TIMEOUT$/i.test(raw)) return t("已超时")
+    return diagnostic(raw)
+  }
+
+  // Native-style step group header: "正在运行 <step> 12s" while running, "已运行 N 个步骤" when done.
+  function fillToolsSummary(summaryEl, list, pending, startAt) {
+    const running = list.find(item => item.status === 'running')
+    const label = document.createElement('span')
+    label.className = 'agy-supplier-tools-label'
+    label.textContent = running ? t("正在运行 {0}", toolDescText(running)) : t("已运行 {0} 个步骤", list.length)
+    summaryEl.replaceChildren(label)
+    if (pending) {
+      const timer = document.createElement('span')
+      timer.className = 'agy-supplier-tools-timer'
+      timer.setAttribute('data-agy-supplier-tools-timer', '')
+      timer.setAttribute('data-start', String(Number(startAt) || Date.now()))
+      timer.textContent = `${Math.max(0, Math.round((Date.now() - (Number(startAt) || Date.now())) / 1000))}s`
+      summaryEl.appendChild(timer)
+      ensureToolsTicker()
+    }
+  }
+
+  let toolsTickerId = 0
+  function ensureToolsTicker() {
+    if (toolsTickerId || typeof setInterval !== 'function') return
+    toolsTickerId = setInterval(() => {
+      const els = document.querySelectorAll('[data-agy-supplier-tools-timer]')
+      if (!els.length) { clearInterval(toolsTickerId); toolsTickerId = 0; return }
+      for (const el of els) el.textContent = `${Math.max(0, Math.round((Date.now() - Number(el.getAttribute('data-start'))) / 1000))}s`
+    }, 1000)
+    toolsTickerId?.unref?.()
+  }
+
+  function markAutoOpen(detailsEl) {
+    detailsEl.open = true
+    detailsEl.setAttribute('open', '')
+    detailsEl.setAttribute('data-auto-open', '')
+    detailsEl.querySelector('summary')?.addEventListener?.('click', () => detailsEl.removeAttribute('data-auto-open'))
+  }
+
+  function renderToolRow(item) {
+    const row = document.createElement('div')
+    row.className = 'agy-supplier-tool-item'
+    row.setAttribute('data-status', item.status || 'running')
+    const details = document.createElement('details')
+    details.className = 'agy-supplier-tool-detail'
+    const summary = document.createElement('summary')
+    const prefix = item.status === 'running' || !item.status ? t("执行中") : t("已运行")
+    const outcome = toolOutcomeText(item)
+    summary.textContent = `${prefix} ${toolDescText(item)}${outcome ? ` · ${outcome}` : ''}`
+    details.appendChild(summary)
+    const fullArgs = toolArgsText(item.args)
+    if (fullArgs) {
+      const pre = document.createElement('pre')
+      pre.className = 'agy-supplier-tool-args'
+      pre.textContent = fullArgs
+      details.appendChild(pre)
+    }
+    row.append(details)
+    return row
+  }
+
   function formatInlineLabel(raw) {
     return escapeHtml(raw)
       .replace(/\*\*\*([^*\n]+)\*\*\*/g, '<strong><em>$1</em></strong>')
@@ -1521,7 +1657,8 @@
     }
     let work = String(text || '')
     work = work.replace(/(`+)([^`\n]+?)\1/g, (_, _ticks, code) => hold(`<code>${escapeHtml(code)}</code>`))
-    work = work.replace(/\[([^\]\n]+)\]\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)/g, (full, label, rawTarget) => {
+    // Consume plain characters individually so partial streaming links remain cheap to render.
+    work = work.replace(/\[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g, (full, label, rawTarget) => {
       const url = normalizeLinkTarget(rawTarget)
       if (!url) return full
       return hold(buildLinkHtml(formatInlineLabel(label), url))
@@ -1885,26 +2022,12 @@
       toolsEl = document.createElement('details')
       toolsEl.className = 'agy-supplier-tools'
       const tSum = document.createElement('summary')
-      const running = turn.tools.find(t => t.status === 'running')
-      const names = [...new Set(turn.tools.map(t => t.name))].slice(0, 4).join(', ')
-      tSum.textContent = running
-        ? t("正在调用 {0}… ({1})", running.name, turn.tools.length)
-        : t("工具调用 · {0} 次 ({1})", turn.tools.length, names)
+      fillToolsSummary(tSum, turn.tools, Boolean(turn.pending && !turn.error), turn.at)
       const tList = document.createElement('div')
       tList.className = 'agy-supplier-tools-list'
-      for (const item of turn.tools) {
-        const row = document.createElement('div')
-        row.className = 'agy-supplier-tool-item'
-        const dot = document.createElement('span')
-        dot.className = 'agy-supplier-tool-dot'
-        dot.setAttribute('data-status', item.status || 'running')
-        const txt = document.createElement('span')
-        const argHint = item.args?.query || item.args?.url || item.args?.path || item.args?.pattern || item.args?.command || ''
-        txt.textContent = `${item.name}${argHint ? `(${String(argHint).slice(0, 50)})` : ''}${item.summary ? ` → ${diagnostic(item.summary)}` : ''}`
-        row.append(dot, txt)
-        tList.appendChild(row)
-      }
+      for (const item of turn.tools) tList.appendChild(renderToolRow(item))
       toolsEl.append(tSum, tList)
+      if (turn.pending && !turn.error) markAutoOpen(toolsEl)
     }
     const body = document.createElement('div')
     body.className = 'agy-supplier-body'
@@ -1912,12 +2035,12 @@
     if (turn.error) {
       body.setAttribute('data-error', '')
       body.textContent = diagnostic(turn.error)
+    } else if (turn.pending && turn.answer) {
+      appendStreamText(body, turn.answer)
     } else if (turn.answer) {
       body.innerHTML = renderMarkdown(turn.answer)
-    } else if (turn.pending && runningTool) {
-      body.textContent = t("正在执行 {0}…", runningTool.name)
-    } else if (turn.pending && turn.trace) {
-      body.textContent = t("正在思考…")
+    } else if (turn.pending && (runningTool || turn.trace || (Array.isArray(turn.tools) && turn.tools.length))) {
+      body.textContent = t("正在处理")
     } else {
       body.textContent = turn.pending ? t("连接中…") : (turn.stopped ? t("已停止") : '')
     }
@@ -2516,6 +2639,43 @@
     return merged
   }
 
+  // Keep the cursor and text node stable. A remounted body gets a fresh snapshot.
+  function appendStreamText(body, answer) {
+    let preview = body.querySelector('.agy-supplier-stream')
+    if (!preview) {
+      preview = document.createElement('span')
+      preview.className = 'agy-supplier-stream'
+      preview.style.whiteSpace = 'pre-wrap'
+      preview.style.overflowWrap = 'anywhere'
+      preview.appendChild(document.createTextNode(answer))
+      body.replaceChildren(preview)
+      return
+    }
+    const node = preview.firstChild
+    node.appendData(answer.slice(node.length))
+  }
+
+  function queueStreamPaint(requestId, live) {
+    if (live.paintQueued || live.convId !== conversationId()) return
+    live.paintQueued = true
+    const paint = () => {
+      live.paintQueued = false
+      if (state.liveTurns.get(requestId) !== live || live.convId !== conversationId()) return
+      const body = document.querySelector(`[data-agy-supplier-turn="${safeEscape(requestId)}"] .agy-supplier-body`)
+      if (!body || !live.turn.answer) return
+      const shouldScroll = isNearBottom()
+      appendStreamText(body, live.turn.answer)
+      if (!body.querySelector('.agy-supplier-caret')) {
+        const caret = document.createElement('span')
+        caret.className = 'agy-supplier-caret'
+        body.appendChild(caret)
+      }
+      if (shouldScroll) scrollConversationToBottom()
+    }
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(paint)
+    else paint()
+  }
+
   function flushLiveTurn(requestId) {
     const live = state.liveTurns.get(requestId)
     if (!live) return
@@ -2572,7 +2732,7 @@
       const wasOpen = Boolean(oldDetails && (oldDetails.open || oldDetails.hasAttribute('open')))
       const oldTraceScroll = oldDetails?.querySelector('.trace')?.scrollTop || 0
       const oldTools = el.querySelector('.agy-supplier-tools')
-      const wasToolsOpen = Boolean(oldTools && (oldTools.open || oldTools.hasAttribute('open')))
+      const wasToolsOpen = Boolean(oldTools && (oldTools.open || oldTools.hasAttribute('open')) && !oldTools.hasAttribute('data-auto-open'))
       const replacement = renderTurn(turn, { convId: targetConvId })
       if (wasOpen) {
         const newDetails = replacement.querySelector('.agy-supplier-thinking')
@@ -3016,6 +3176,7 @@
       contextMessages[contextMessages.length - 1] = { ...contextMessages[contextMessages.length - 1], images }
     }
     const activeWorkspaceUri = resolveActiveWorkspaceUri(composer)
+    const sessionPermissions = resolveSessionPermissions(composer)
     const payload = {
       type: 'complete',
       requestId: id,
@@ -3024,6 +3185,7 @@
       reasoning,
       locale,
       ...(activeWorkspaceUri ? { cwd: activeWorkspaceUri } : {}),
+      ...(sessionPermissions ? { sessionPermissions } : {}),
       toolsMode: state.mixConfig?.chatToolsMode || 'web_readonly',
       messages: contextMessages,
       ...(images.length ? { images } : {}),
@@ -3194,17 +3356,7 @@
       live.turn.answer = `${live.turn.answer || ''}${text || ''}`
       touchWatchdog(requestId, targetConvId)
       if (Date.now() - live.lastWrite >= 400) flushLiveTurn(requestId)
-      if (targetConvId === conversationId()) {
-        const body = document.querySelector(`[data-agy-supplier-turn="${safeEscape(requestId)}"] .agy-supplier-body`)
-        if (body) {
-          const shouldScroll = isNearBottom()
-          body.innerHTML = renderMarkdown(live.turn.answer)
-          const caret = document.createElement('span')
-          caret.className = 'agy-supplier-caret'
-          body.appendChild(caret)
-          if (shouldScroll) scrollConversationToBottom()
-        }
-      }
+      queueStreamPaint(requestId, live)
       return true
     },
     reasoning(requestId, text, convId) {
@@ -3249,7 +3401,7 @@
           const traceEl = details.querySelector('.trace')
           traceEl.textContent = live.turn.trace
           if (body && !live.turn.answer) {
-            body.textContent = t("正在思考…")
+            body.textContent = t("正在处理")
             const caret = document.createElement('span')
             caret.className = 'agy-supplier-caret'
             body.appendChild(caret)
@@ -3287,28 +3439,21 @@
             toolsEl = document.createElement('details')
             toolsEl.className = 'agy-supplier-tools'
             toolsEl.append(document.createElement('summary'), Object.assign(document.createElement('div'), { className: 'agy-supplier-tools-list' }))
+            markAutoOpen(toolsEl)
             assistant?.insertBefore(toolsEl, body)
           }
           const running = list.find(t => t.status === 'running')
-          const names = [...new Set(list.map(t => t.name))].slice(0, 4).join(', ')
-          toolsEl.querySelector('summary').textContent = running
-            ? t("正在调用 {0}… ({1})", running.name, list.length)
-            : t("工具调用 · {0} 次 ({1})", list.length, names)
+          fillToolsSummary(toolsEl.querySelector('summary'), list, true, live.turn.at)
           const tList = toolsEl.querySelector('.agy-supplier-tools-list')
+          const openedRows = new Set([...tList.querySelectorAll('.agy-supplier-tool-detail[open]')].map(d => d.parentElement?.getAttribute('data-row-id')))
           tList.replaceChildren(...list.map(item => {
-            const row = document.createElement('div')
-            row.className = 'agy-supplier-tool-item'
-            const dot = document.createElement('span')
-            dot.className = 'agy-supplier-tool-dot'
-            dot.setAttribute('data-status', item.status || 'running')
-            const txt = document.createElement('span')
-            const argHint = item.args?.query || item.args?.url || item.args?.path || item.args?.pattern || item.args?.command || ''
-            txt.textContent = `${item.name}${argHint ? `(${String(argHint).slice(0, 50)})` : ''}${item.summary ? ` → ${diagnostic(item.summary)}` : ''}`
-            row.append(dot, txt)
+            const row = renderToolRow(item)
+            row.setAttribute('data-row-id', String(item.id || ''))
+            if (openedRows.has(String(item.id || ''))) row.querySelector('.agy-supplier-tool-detail')?.setAttribute('open', '')
             return row
           }))
-          if (body && !live.turn.answer && running) {
-            body.textContent = t("正在执行 {0}…", running.name)
+          if (body && !live.turn.answer) {
+            body.textContent = t("正在处理")
             const caret = document.createElement('span')
             caret.className = 'agy-supplier-caret'
             body.appendChild(caret)

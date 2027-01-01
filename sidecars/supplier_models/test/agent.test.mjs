@@ -325,6 +325,27 @@ describe('agent_tools.mjs path sandboxing and permission modes', () => {
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
+  it('session-level permissions override global host settings and are validated', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sess-perm-'))
+    const hostCfg = path.join(tmp, 'host-config.json')
+    fs.writeFileSync(hostCfg, JSON.stringify({ userSettings: { permissionPreset: 'AGENT_PERMISSION_PRESET_AUTO', nonWorkspaceFileAccessPolicy: 'AGENT_SETTING_POLICY_ASK' } }))
+    const turbo = { permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO', nonWorkspaceFileAccessPolicy: 'AGENT_SETTING_POLICY_ASK' }
+    assert.equal(resolveEffectivePermissions({}, { hostConfigPath: hostCfg }).allowExternalPaths, false)
+    const withSession = resolveEffectivePermissions({}, { hostConfigPath: hostCfg, sessionPermissions: turbo })
+    assert.equal(withSession.allowExternalPaths, true)
+    assert.equal(withSession.host.source, 'session')
+    // session says non-turbo even if global is turbo -> follows the session
+    fs.writeFileSync(hostCfg, JSON.stringify({ userSettings: { permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO' } }))
+    const sessionAuto = { permissionPreset: 'AGENT_PERMISSION_PRESET_AUTO', nonWorkspaceFileAccessPolicy: 'AGENT_SETTING_POLICY_ASK' }
+    assert.equal(resolveEffectivePermissions({}, { hostConfigPath: hostCfg, sessionPermissions: sessionAuto }).allowExternalPaths, false)
+    // invalid / spoofed values are ignored and fall back to global
+    const bad = resolveEffectivePermissions({}, { hostConfigPath: hostCfg, sessionPermissions: { permissionPreset: 'turbo; rm -rf', allowExternalPaths: true } })
+    assert.equal(bad.host.source, 'global')
+    assert.equal(bad.allowExternalPaths, true)
+    // followHostPermissions=false disables session elevation
+    assert.equal(resolveEffectivePermissions({ followHostPermissions: false }, { hostConfigPath: hostCfg, sessionPermissions: turbo }).allowExternalPaths, false)
+  })
+
   it('supports Turbo allowExternalPaths across host folders while blocking sensitive credential stores', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-turbo-'))
     const work = path.join(tmp, 'ws')

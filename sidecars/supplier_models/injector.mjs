@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, extname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { appendToolRoundToProtocol, compactProtocolToolOutputs } from './agent.mjs'
+import { appendToolRoundToProtocol, compactProtocolToolOutputs, READ_ONLY_TOOLS } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import { defaultHistoryDir, defaultUiStatePath, loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from './history_store.mjs'
@@ -88,6 +88,24 @@ const IMAGE_EXT_MIME = {
 }
 const SENSITIVE_IMAGE_PATH_RE = /(?:^|[\\/])\.(?:ssh|aws|gnupg|kube|npmrc|netrc)(?:[\\/]|$)|[\\/]plugin_data[\\/]agy-powertools[\\/]/i
 const MAX_LOCAL_IMAGE_BYTES = 4 * 1024 * 1024
+
+const PROVIDER_RETRYABLE_RE = /(?:连接超时|首 token 超时|单轮请求超时|流式响应空闲超时|仅返回保活|fetch failed|network|socket|ECONNRESET|ETIMEDOUT|502|503|504|429)/i
+
+async function streamTurnWithBoundedRetry(options, { maxAttempts = 2, canRetry = () => true, onRetry } = {}) {
+  let lastError
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await streamTurnWithTools(options)
+    } catch (error) {
+      lastError = error
+      const text = String(error?.message || error || '')
+      if (attempt >= maxAttempts || !PROVIDER_RETRYABLE_RE.test(text) || !canRetry(error)) throw error
+      onRetry?.({ attempt, error: text })
+    }
+  }
+  throw lastError
+}
+
 
 export function readLocalImageDataUrl(rawUri) {
   const raw = String(rawUri || '').trim()
@@ -398,6 +416,7 @@ function buildChatSystem(baseSystem, executor) {
   }
   if (executor.hasLocalTools) {
     parts.push('When referencing local files, folders, or generated outputs on disk in your reply, provide clickable Markdown links using `file:///` (for example `[output.mp4](file:///C:/path/to/output.mp4)`), and do NOT wrap the Markdown link itself in backticks.')
+    parts.push('Efficiency: batch independent read-only inspections in parallel in a single turn (multiple `read_file`/`search_files`/`list_dir` calls together, or combine related read-only checks into one `run_command`) instead of running dozens of small sequential turns.')
   }
   parts.push('Never claim you cannot access the internet or files when these tools are provided—call the tools directly.')
   return parts.join('\n')
@@ -636,7 +655,8 @@ export function createSupplierInjector({
     if (entry.aborts.has(id)) return
 
     const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(new Error('供应商调用超时（20 分钟）')), 1_200_000)
+    const outerDeadlineMs = Math.max(5_000, Math.min(3_600_000, Math.floor(Number(payload.timeoutMs) || 3_600_000)))
+    const timeout = setTimeout(() => controller.abort(new Error(`供应商调用超时（${Math.round(outerDeadlineMs / 60_000)} 分钟）`)), outerDeadlineMs)
     const reqLocale = createLocale(payload.locale || preferredLocale)
     const noticeText = msg => reqLocale.diagnostic(msg)
     const fmtElapsed = ms => {
@@ -774,6 +794,12 @@ export function createSupplierInjector({
               onReasoning: pushReasoning,
               onConnected,
               onKeepalive,
+              connectTimeoutMs: 30_000,
+              firstTokenTimeoutMs: 300_000,
+              requestTimeoutMs: Math.min(900_000, Math.max(120_000, outerDeadlineMs)),
+            }, {
+              canRetry: () => !answer.trim() && !reasoningFull && !hasToolStream,
+              onRetry: () => pushDelta('> 上游请求短暂超时，正在用当前阶段检查点重试…\n\n'),
             })
           } else {
             throw err
@@ -794,7 +820,7 @@ export function createSupplierInjector({
           || parseWorkspacePath(mixCfg.defaultWorkspace)
           || parseWorkspacePath(localDefaultWs)
           || ''
-        const perms = resolveEffectivePermissions(mixCfg, { hostConfigPath })
+        const perms = resolveEffectivePermissions(mixCfg, { hostConfigPath, sessionPermissions: payload.sessionPermissions })
         let executor = null
         try {
           executor = createToolExecutor({
@@ -831,10 +857,13 @@ export function createSupplierInjector({
         let loopStoppedNotice = ''
 
         let lastToolProgressAt = 0
+        const initialProtocolChars = JSON.stringify(protocolMessages).length
+        const toolCompactThreshold = Math.max(140_000, initialProtocolChars + 60_000)
+        const promptCacheKey = convId ? `agy_${convId}` : ''
         const maxChatToolTurns = resolveMaxChatToolTurns({ payloadMax: payload.maxToolTurns, mixCfg })
         const isUnlimited = maxChatToolTurns === UNLIMITED_CHAT_TOOL_TURNS
         for (let turn = 1; isUnlimited || turn <= maxChatToolTurns; turn++) {
-          if (turn > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages)
+          if (turn > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages, { maxTotalChars: toolCompactThreshold })
           let sepAdded = false
           const separateFromPreviousTurn = answer.length > 0 && !continuing
           continuing = false
@@ -857,7 +886,7 @@ export function createSupplierInjector({
 
           let res
           try {
-            res = await streamTurnWithTools({
+            res = await streamTurnWithBoundedRetry({
               sessionId: convId,
               ref: provider,
               messages: protocolMessages,
@@ -866,6 +895,7 @@ export function createSupplierInjector({
                 : systemPrompt,
               reasoning: effectiveReasoning,
               tools: executor.definitions,
+              promptCacheKey,
               signal: controller.signal,
               providers,
               onDelta: onTurnDelta,
@@ -873,6 +903,12 @@ export function createSupplierInjector({
               onToolDelta,
               onConnected,
               onKeepalive,
+              connectTimeoutMs: 30_000,
+              firstTokenTimeoutMs: 300_000,
+              requestTimeoutMs: Math.min(900_000, Math.max(120_000, outerDeadlineMs)),
+            }, {
+              canRetry: () => !answer.trim() && !reasoningFull && !hasToolStream,
+              onRetry: () => pushDelta('> 上游请求短暂超时，正在用当前阶段检查点重试…\n\n'),
             })
           } catch (err) {
             if (turn === 1 && !answer && hasImages && !imagesStripped && isImagesUnsupportedError(err?.message || err)) {
@@ -944,13 +980,21 @@ export function createSupplierInjector({
           retryEmpty = false
           needsAnswer = true
 
-          const toolResults = []
-          for (const tc of res.toolCalls) {
+          const runOneTool = async tc => {
             const evId = `${turn}_${tc.id || tc.name}`
             await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: 'running' })
             const result = await executor.execute(tc.name, tc.arguments)
             await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: result.ok ? 'ok' : 'error', summary: result.summary })
-            toolResults.push({ id: tc.id, name: tc.name, ok: result.ok, output: result.output })
+            return { id: tc.id, name: tc.name, ok: result.ok, output: result.output }
+          }
+          const canParallelReadOnly = res.toolCalls.length > 1 && res.toolCalls.every(tc => READ_ONLY_TOOLS.has(tc.name))
+          const toolResults = canParallelReadOnly
+            ? await Promise.all(res.toolCalls.map(runOneTool))
+            : []
+          if (!canParallelReadOnly) {
+            for (const tc of res.toolCalls) {
+              toolResults.push(await runOneTool(tc))
+            }
           }
           const sig = JSON.stringify(toolResults.map((r, i) => [r.name, res.toolCalls[i]?.arguments || {}, r.ok, String(r.output || '').slice(0, 300)]))
           if (sig === lastToolSig) repeatToolCount++
@@ -963,17 +1007,18 @@ export function createSupplierInjector({
         }
         if (needsAnswer) {
           controller.signal.throwIfAborted()
-          compactProtocolToolOutputs(provider.protocol, protocolMessages)
+          compactProtocolToolOutputs(provider.protocol, protocolMessages, { maxTotalChars: toolCompactThreshold })
           let wrapSepAdded = false
           const needWrapSep = answer.length > 0
           try {
-            await streamTurnWithTools({
+            await streamTurnWithBoundedRetry({
               sessionId: convId,
               ref: provider,
               messages: protocolMessages,
               system: `${systemPrompt}\n\n[Tool call round limit (${isUnlimited ? 'repeat-guard' : maxChatToolTurns}) reached for this turn. Do NOT call any more tools. Summarize your findings and completed work clearly, and briefly list what remains if the user asks to continue.]`,
               reasoning: effectiveReasoning,
               tools: executor.definitions,
+              promptCacheKey,
               signal: controller.signal,
               providers,
               onDelta: d => {
@@ -986,6 +1031,12 @@ export function createSupplierInjector({
               onReasoning: pushReasoning,
               onConnected,
               onKeepalive,
+              connectTimeoutMs: 30_000,
+              firstTokenTimeoutMs: 300_000,
+              requestTimeoutMs: Math.min(900_000, Math.max(120_000, outerDeadlineMs)),
+            }, {
+              canRetry: () => !answer.trim() && !reasoningFull && !hasToolStream,
+              onRetry: () => pushDelta('> 上游请求短暂超时，正在用当前阶段检查点重试…\n\n'),
             })
           } catch (wrapErr) {
             if (controller.signal.aborted) throw wrapErr
@@ -1014,7 +1065,19 @@ export function createSupplierInjector({
       await flushChain.catch(() => {})
       const reasonMsg = controller.signal.reason?.message || ''
       const userStopped = controller.signal.aborted && reasonMsg === '用户停止生成'
-      if (userStopped) {
+      const timedOut = controller.signal.aborted && /超时|timeout/i.test(reasonMsg || error?.message || '')
+      // Preserve partial work as a resumable checkpoint instead of converting a long
+      // request with useful output into a hard error at the outer deadline.
+      if (timedOut && answer.trim()) {
+        const checkpoint = `\n\n> ${noticeText('已保存当前阶段检查点：供应商请求达到时间预算。可回复「继续」从当前结果继续，不会把本轮已输出内容视为失败。')}`
+        pushDelta(checkpoint)
+        if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
+        pendingDelta = ''
+        pendingReasoning = ''
+        await flushChain.catch(() => {})
+        await evaluate(entry, `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}) ? 1 : 0`).catch(() => {})
+        lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'checkpoint', chars: answer.length }
+      } else if (userStopped) {
         await evaluate(entry, `globalThis.__agySupplierHost?.stopped(${JSON.stringify(id)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
         lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'stopped', chars: answer.length }
       } else {

@@ -387,6 +387,25 @@ describe('provider.mjs streaming, reasoning, and error handling', () => {
     }
   })
 
+  it('forwards prompt_cache_key and parallel_tool_calls for openai-responses tool turns', async () => {
+    let seenBody = null
+    handler = (_req, res, body) => {
+      seenBody = JSON.parse(body)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ status: 'completed', output_text: 'ok', output: [] }))
+    }
+    const result = await streamTurnWithTools({
+      providers: mkProviders('openai-responses'),
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [{ name: 'read_file', description: 'read', parameters: { type: 'object', properties: {} } }],
+      promptCacheKey: 'agy_conv_123',
+    })
+    assert.equal(result.text, 'ok')
+    assert.equal(seenBody.prompt_cache_key, 'agy_conv_123')
+    assert.equal(seenBody.parallel_tool_calls, true)
+  })
+
   it('extracts Anthropic non-streaming thinking and rejects SSE error events', async () => {
     handler = (_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })

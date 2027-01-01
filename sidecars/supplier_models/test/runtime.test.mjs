@@ -40,6 +40,7 @@ class FakeElement {
     this._textContent = str
     if (str) this.appendChild(new FakeTextNode(str))
   }
+  get firstChild() { return this.children[0] ?? null }
   get innerText() { return this.textContent }
   set innerText(v) { this.textContent = v }
   get innerHTML() { return this._innerHTML }
@@ -120,6 +121,8 @@ class FakeElement {
 
 class FakeTextNode {
   constructor(text) { this._text = String(text ?? ''); this.parentElement = null; this.children = [] }
+  get length() { return this._text.length }
+  appendData(text) { this._text += text }
   get textContent() { return this._text }
   matches() { return false }
   closest() { return null }
@@ -468,7 +471,54 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     env.cleanup()
   })
 
-  it('throttles localStorage writes during streaming, shows 正在思考…, and preserves <details open> on complete', async () => {
+  it('batches deltas, reuses the text node and formats only the completed answer', async () => {
+    const env = createHarness()
+    try {
+      const frames = []
+      env.sandbox.requestAnimationFrame = fn => frames.push(fn)
+      pickFirstSupplierModel(env)
+      await env.sendText('stream batching')
+      const id = env.bridgeCalls[0].requestId
+      const host = env.sandbox.__agySupplierHost
+      const body = env.doc.querySelector('.agy-supplier-body')
+      for (let i = 0; i < 100; i++) host.delta(id, 'x')
+      assert.equal(frames.length, 1)
+      frames.shift()()
+      const node = body.querySelector('.agy-supplier-stream').children[0]
+      assert.equal(node.textContent, 'x'.repeat(100))
+      host.delta(id, '\n**ok**')
+      frames.shift()()
+      assert.equal(body.querySelector('.agy-supplier-stream').children[0], node)
+      assert.equal(node.textContent, 'x'.repeat(100) + '\n**ok**')
+      assert.equal(body.innerHTML, '')
+      host.delta(id, ' end')
+      host.complete(id, 'x'.repeat(100) + '\n**ok** end', 'convA')
+      frames.shift()()
+      assert.match(env.doc.querySelector('.agy-supplier-body').innerHTML, /<strong>ok<\/strong> end/)
+    } finally { env.cleanup() }
+  })
+
+  it('keeps unpainted text on stop and ignores stale frames after navigation', async () => {
+    const env = createHarness()
+    try {
+      const frames = []
+      env.sandbox.requestAnimationFrame = fn => frames.push(fn)
+      pickFirstSupplierModel(env)
+      await env.sendText('stream stop')
+      const id = env.bridgeCalls[0].requestId
+      const host = env.sandbox.__agySupplierHost
+      host.delta(id, 'saved')
+      env.location.pathname = '/c/convB'
+      env.listeners.win.find(l => l.type === 'popstate').fn()
+      frames.shift()()
+      assert.equal(env.doc.querySelector('.agy-supplier-stream'), null)
+      host.delta(id, ' tail', 'convA')
+      host.stopped(id, 'convA')
+      assert.equal(JSON.parse(env.localStorage.getItem('agySupplierHistory:convA'))[0].answer, 'saved tail')
+    } finally { env.cleanup() }
+  })
+
+  it('throttles localStorage writes during streaming, shows 正在处理, and preserves <details open> on complete', async () => {
     const env = createHarness()
     pickFirstSupplierModel(env)
     await env.sendText('stream perf')
@@ -477,7 +527,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     env.localStorage.resetSetItemCount()
     for (let i = 0; i < 20; i++) env.sandbox.__agySupplierHost.reasoning(reqId, 'r')
     const bodyWhileThinking = env.doc.querySelector('.agy-supplier-body')
-    assert.match(bodyWhileThinking.textContent, /正在思考…/)
+    assert.match(bodyWhileThinking.textContent, /正在处理/)
 
     const detailsBefore = env.doc.querySelector('.agy-supplier-thinking')
     detailsBefore.setAttribute('open', '')
@@ -646,14 +696,20 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     const reqId = env.bridgeCalls[0].requestId
 
     assert.equal(env.sandbox.__agySupplierHost.toolEvent(reqId, { id: 't1', name: 'web_search', args: { query: 'Node 24' }, status: 'running' }, 'convA'), true)
-    assert.match(env.doc.querySelector('.agy-supplier-body').textContent, /正在执行 web_search/)
-    assert.match(env.doc.querySelector('.agy-supplier-tools summary').textContent, /正在调用 web_search/)
+    assert.match(env.doc.querySelector('.agy-supplier-body').textContent, /正在处理/)
+    assert.match(env.doc.querySelector('.agy-supplier-tools summary').textContent, /正在运行 web_search/)
+    assert.match(env.doc.querySelector('.agy-supplier-tool-detail summary').textContent, /web_search\(Node 24\)/)
+    assert.match(env.doc.querySelector('.agy-supplier-tool-args').textContent, /Node 24/)
 
     env.sandbox.__agySupplierHost.toolEvent(reqId, { id: 't1', name: 'web_search', args: { query: 'Node 24' }, status: 'ok', summary: '6 条结果' }, 'convA')
+    env.sandbox.__agySupplierHost.toolEvent(reqId, { id: 't2', name: 'run_command', args: { command: 'yuque --version && TOKEN=secret-value yuque show' }, status: 'error', summary: 'exit=1' }, 'convA')
     env.sandbox.__agySupplierHost.complete(reqId, 'Found Node 24 info', 'convA')
     const toolsSummary = env.doc.querySelector('.agy-supplier-tools summary')
-    assert.match(toolsSummary.textContent, /工具调用 · 1 次/)
+    assert.match(toolsSummary.textContent, /已运行 2 个步骤/)
     assert.match(env.doc.querySelector('.agy-supplier-tools-list').textContent, /6 条结果/)
+    assert.match(env.doc.querySelector('.agy-supplier-tools-list').textContent, /终端命令/)
+    assert.equal(env.doc.querySelector('.agy-supplier-tool-args').textContent.includes('secret-value'), false)
+    assert.ok([...env.doc.querySelectorAll('.agy-supplier-tool-args')].some(el => el.textContent.includes('<REDACTED>')))
     env.cleanup()
   })
 
@@ -1322,6 +1378,34 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     await env.sendText('edit local file')
     const req = env.bridgeCalls.find(c => c.type === 'complete')
     assert.equal(req.cwd, 'file:///D:/my-app')
+    assert.equal(req.sessionPermissions, undefined)
+    env.cleanup()
+  })
+
+  it('forwards the conversation-level Turbo permission preset as payload.sessionPermissions', async () => {
+    const env = createHarness()
+    const prevFiber = env.composer.__reactFiber$test
+    env.composer.__reactFiber$test = {
+      tag: 10,
+      memoizedProps: {
+        value: {
+          ...prevFiber.memoizedProps.value,
+          store: {
+            getState: () => ({
+              conversation: { settings: { nested: { permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO', nonWorkspaceFileAccessPolicy: 'AGENT_SETTING_POLICY_ALLOW' } } },
+            }),
+          },
+        },
+      },
+      return: null,
+    }
+    pickFirstSupplierModel(env)
+    await env.sendText('read other repo')
+    const req = env.bridgeCalls.find(c => c.type === 'complete')
+    assert.deepEqual(req.sessionPermissions, {
+      permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO',
+      nonWorkspaceFileAccessPolicy: 'AGENT_SETTING_POLICY_ALLOW',
+    })
     env.cleanup()
   })
 
@@ -1557,11 +1641,16 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       // Partial unclosed markdown link mid-stream must not create a premature broken button
       await env.sendText('stream partial')
       const reqId2 = env.bridgeCalls.at(-1).requestId
-      env.sandbox.__agySupplierHost.delta(reqId2, '目录：[demo](file:///C:/project/' + 'x'.repeat(10000) + '(1)', 'convA')
+      const start = performance.now()
+      env.sandbox.__agySupplierHost.delta(reqId2, '目录：[demo](file:///C:/project/user_15317' + 'x'.repeat(10000) + '(1)', 'convA')
+      const elapsed = performance.now() - start
+      assert.ok(elapsed < 100, `Streaming link update blocked UI for ${elapsed.toFixed(1)} ms`)
       const streamBodies = env.doc.querySelectorAll('.agy-supplier-body')
       assert.equal(streamBodies.at(-1).innerHTML.includes('data-agy-supplier-file-link'), false)
       env.sandbox.__agySupplierHost.delta(reqId2, ')', 'convA')
-      assert.match(streamBodies.at(-1).innerHTML, /data-agy-supplier-file-link/)
+      // The live preview stays plain text until the stream completes.
+      env.sandbox.__agySupplierHost.complete(reqId2, '目录：[demo](file:///C:/project/user_15317' + 'x'.repeat(10000) + '(1))', 'convA')
+      assert.match(env.doc.querySelectorAll('.agy-supplier-body').at(-1).innerHTML, /data-agy-supplier-file-link/)
     } finally {
       env.cleanup()
     }

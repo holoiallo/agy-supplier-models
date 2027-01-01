@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, isCoolingDown, pickFallbackModel, recordFailure, recordSuccess } from './health.mjs'
-import { DEFAULT_SYNC_TIMEOUT_MS, loadActiveWorkspace, loadMixConfig, resolveEffectivePermissions } from './mix_settings.mjs'
+import { loadActiveWorkspace, loadMixConfig, resolveEffectivePermissions } from './mix_settings.mjs'
 import { loadCatalog, redactText, resolveModelRef, streamTurnWithTools } from './provider.mjs'
 import { applyWorktreeChanges, createIsolatedWorktree, removeIsolatedWorktree } from './worktree.mjs'
 
@@ -12,7 +12,25 @@ const MAX_SESSIONS = 30
 const sessions = new Map()
 const runningTasks = new Map()
 const sessionSummaryCache = new Map()
-const READ_ONLY_TOOLS = new Set(['web_search', 'web_fetch', 'list_dir', 'find_files', 'search_files', 'read_file'])
+export const READ_ONLY_TOOLS = new Set(['web_search', 'web_fetch', 'list_dir', 'find_files', 'search_files', 'read_file'])
+
+const PROVIDER_RETRYABLE_RE = /(?:连接超时|首 token 超时|单轮请求超时|流式响应空闲超时|仅返回保活|fetch failed|network|socket|ECONNRESET|ETIMEDOUT|502|503|504|429)/i
+
+async function streamTurnWithBoundedRetry(options, { maxAttempts = 2, canRetry = () => true, onRetry } = {}) {
+  let lastError
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await streamTurnWithTools(options)
+    } catch (error) {
+      lastError = error
+      const text = String(error?.message || error || '')
+      if (attempt >= maxAttempts || !PROVIDER_RETRYABLE_RE.test(text) || !canRetry(error)) throw error
+      onRetry?.({ attempt, error: text })
+    }
+  }
+  throw lastError
+}
+
 
 export function compactProtocolToolOutputs(protocol, protocolMessages, { maxTotalChars = 100_000, keepRecent = 6, maxStaleChars = 600 } = {}) {
   if (!Array.isArray(protocolMessages) || !protocolMessages.length) return 0
@@ -320,7 +338,7 @@ export function appendToolRoundToProtocol(protocol, protocolMessages, res, toolR
 
 async function executeLoop(session, {
   maxTurns = 30,
-  timeoutMs = DEFAULT_SYNC_TIMEOUT_MS,
+  timeoutMs = 1_800_000,
   providers,
   onProgress,
   includeReasoning = false,
@@ -329,8 +347,8 @@ async function executeLoop(session, {
   controller: externalController,
 } = {}) {
   const startedAt = Date.now()
-  const turnLimit = Math.max(1, Math.min(100, Math.floor(Number(maxTurns) || 30)))
-  const deadlineMs = Math.max(5000, Math.min(1_200_000, Math.floor(Number(timeoutMs) || DEFAULT_SYNC_TIMEOUT_MS)))
+  const turnLimit = Math.max(1, Math.min(500, Math.floor(Number(maxTurns) || 30)))
+  const deadlineMs = Math.max(5000, Math.min(3_600_000, Math.floor(Number(timeoutMs) || 1_800_000)))
   const controller = externalController || new AbortController()
   const timer = setTimeout(() => controller.abort(new Error(`子 Agent 运行超时（${Math.round(deadlineMs / 1000)} 秒）`)), deadlineMs)
   const reasoningParts = []
@@ -373,19 +391,23 @@ async function executeLoop(session, {
       session.currentTurn = turn
       session.updatedAt = Date.now()
       persistSession(session, sessionsDir)
-      if (turn > 1) compactProtocolToolOutputs(session.protocol, session.protocolMessages)
+      if (turn > 1) compactProtocolToolOutputs(session.protocol, session.protocolMessages, { maxTotalChars: 160_000 })
       onProgress?.({ progress: turn, total: turnLimit, message: `第 ${turn}/${turnLimit} 轮：请求 ${session.ref}` })
       const turnStart = Date.now()
-      const res = await streamTurnWithTools({
+      const res = await streamTurnWithBoundedRetry({
         sessionId: session.id,
         ref: session.provider,
         messages: session.protocolMessages,
         system: session.system,
         reasoning: session.reasoning,
         tools: session.executor.definitions,
+        promptCacheKey: session.id ? `agy_agent_${session.id}` : '',
         signal: controller.signal,
         idleTimeoutMs: Math.min(165_000, deadlineMs),
         providers,
+      }, {
+        canRetry: () => !lastText && session.toolTrace.length === 0,
+        onRetry: ({ attempt }) => onProgress?.({ progress: turnsUsed, total: turnLimit, message: `第 ${turnsUsed}/${turnLimit} 轮：供应商请求重试（${attempt + 1}/2）` }),
       })
       recordSuccess(session.ref, Date.now() - turnStart, healthStore)
       if (res.reasoning) reasoningParts.push(res.reasoning)
@@ -572,7 +594,7 @@ export async function createAgentSession({
     throw err
   }
 
-  const turnLimit = Math.max(1, Math.min(100, Math.floor(Number(maxTurns) || 30)))
+  const turnLimit = Math.max(1, Math.min(500, Math.floor(Number(maxTurns) || 30)))
   const explicitReasoning = String(reasoning || '').trim()
   const effectiveReasoning = explicitReasoning
     || ((perms.executorReasoning && (!perms.executor || resolvedRef === perms.executor || fallbackFrom === perms.executor))
@@ -626,7 +648,7 @@ export async function runSupplierAgent({
   reasoning = '',
   system = '',
   maxTurns = 30,
-  timeoutMs = DEFAULT_SYNC_TIMEOUT_MS,
+  timeoutMs = 1_800_000,
   includeReasoning = false,
   sessionId,
   providers = loadCatalog(),
@@ -673,7 +695,7 @@ export async function startSupplierAgent({
   reasoning = '',
   system = '',
   maxTurns = 30,
-  timeoutMs = 300_000,
+  timeoutMs = 1_800_000,
   includeReasoning = false,
   sessionId,
   providers = loadCatalog(),
@@ -741,7 +763,7 @@ export async function startSupplierAgent({
 export async function waitSupplierAgents({
   sessionIds,
   waitAll = true,
-  timeoutMs = DEFAULT_SYNC_TIMEOUT_MS,
+  timeoutMs = 1_800_000,
   sessionsDir = defaultSessionsDir(),
 } = {}) {
   const ids = Array.isArray(sessionIds)
@@ -749,7 +771,7 @@ export async function waitSupplierAgents({
     : []
   if (!ids.length) throw new Error('sessionIds 不能为空')
 
-  const waitMs = Math.max(1000, Math.min(1_200_000, Math.floor(Number(timeoutMs) || DEFAULT_SYNC_TIMEOUT_MS)))
+  const waitMs = Math.max(1000, Math.min(3_600_000, Math.floor(Number(timeoutMs) || 1_800_000)))
   const activePromises = ids.map(id => runningTasks.get(id)?.promise).filter(Boolean)
   const hasFinishedEarly = !waitAll && ids.some(id => !runningTasks.has(id))
 
@@ -904,7 +926,7 @@ export async function continueSupplierAgent({
   sessionId,
   prompt,
   maxTurns = 30,
-  timeoutMs = DEFAULT_SYNC_TIMEOUT_MS,
+  timeoutMs = 1_800_000,
   includeReasoning = false,
   providers = loadCatalog(),
   onProgress,
