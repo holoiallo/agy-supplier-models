@@ -541,6 +541,7 @@ function runAdapterOnce({
       return
     }
 
+    const toolArgsById = new Map()
     const handleEvent = ev => {
       if (!ev || typeof ev !== 'object') return
       const type = String(ev.type || '')
@@ -584,14 +585,26 @@ function runAdapterOnce({
       if (type === 'tool_start') {
         const id = String(ev.id || `adapter_tool_${Date.now()}`)
         const name = String(ev.name || 'tool')
-        const args = ev.path ? { path: ev.path } : (ev.command ? { command: ev.command } : {})
+        const args = {
+          ...(ev.path ? { path: ev.path } : {}),
+          ...(ev.command ? { command: ev.command } : {}),
+          ...(ev.query ? { query: ev.query } : {}),
+        }
+        toolArgsById.set(id, args)
         onToolEvent?.({ id, name, args, status: 'running' })
         return
       }
       if (type === 'tool_end') {
         const id = String(ev.id || `adapter_tool_${Date.now()}`)
         const name = String(ev.name || 'tool')
-        const args = ev.path ? { path: ev.path } : {}
+        const prevArgs = toolArgsById.get(id) || {}
+        toolArgsById.delete(id)
+        const args = {
+          ...prevArgs,
+          ...(ev.path ? { path: ev.path } : {}),
+          ...(ev.command ? { command: ev.command } : {}),
+          ...(ev.query ? { query: ev.query } : {}),
+        }
         onToolEvent?.({
           id,
           name,

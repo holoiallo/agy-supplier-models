@@ -997,16 +997,19 @@
       [data-agy-supplier-chat-tools]{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);border-radius:5px;padding:3px 7px;font-size:11px;line-height:15px;cursor:pointer;white-space:nowrap;transition:color .15s ease,background-color .15s ease}
       [data-agy-supplier-chat-tools]:hover{color:var(--foreground,inherit)}
       [data-agy-supplier-chat-tools][data-active]{background:var(--card,var(--background,#fff));color:var(--foreground,inherit);font-weight:500;box-shadow:0 1px 2px rgba(0,0,0,.08)}
-      .agy-supplier-tools{margin:0 0 4px;border:1px solid var(--border,rgba(128,128,128,.2));border-radius:8px;background:var(--secondary,rgba(128,128,128,.06));overflow:hidden}
-      .agy-supplier-tools summary{cursor:pointer;list-style:none;padding:5px 9px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a);display:flex;align-items:center;gap:6px;user-select:none}
+      .agy-supplier-tools{margin:0;border:0;border-radius:0;background:transparent;overflow:visible}
+      .agy-supplier-tools summary{cursor:pointer;list-style:none;display:inline-flex;align-items:center;gap:6px;min-height:28px;padding:2px 8px;margin-left:-8px;border-radius:8px;font-size:13px;line-height:19px;font-weight:400;color:var(--muted-foreground,#71717a);user-select:none;max-width:100%;transition:background-color .14s ease,color .14s ease}
+      .agy-supplier-tools summary:hover{background:var(--muted,color-mix(in srgb,var(--foreground,#888) 7%,transparent));color:var(--foreground,inherit)}
       .agy-supplier-tools summary::-webkit-details-marker{display:none}
-      .agy-supplier-tools summary::before{content:'▸';font-size:10px;transition:transform .12s;display:inline-block}
-      .agy-supplier-tools[open] summary::before{transform:rotate(90deg)}
-      .agy-supplier-tools-list{padding:4px 9px 7px;border-top:1px solid var(--border,rgba(128,128,128,.12));display:flex;flex-direction:column;gap:3px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a)}
-      .agy-supplier-tool-item{display:flex;align-items:center;gap:6px}
-      .agy-supplier-tool-dot{width:6px;height:6px;border-radius:50%;flex:none;background:#d97706}
-      .agy-supplier-tool-dot[data-status="ok"]{background:#16a34a}
-      .agy-supplier-tool-dot[data-status="error"]{background:#dc2626}
+      .agy-supplier-tools summary::after{content:'';width:12px;height:12px;flex:none;background-color:currentColor;opacity:.62;-webkit-mask-image:${ICON_CHEVRON_RIGHT};mask-image:${ICON_CHEVRON_RIGHT};-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;-webkit-mask-position:center;mask-position:center;-webkit-mask-size:contain;mask-size:contain;transition:transform .14s ease}
+      .agy-supplier-tools[open] summary::after{transform:rotate(90deg)}
+      .agy-supplier-tools-list{margin:2px 0 6px 6px;padding:2px 0 4px 12px;border-left:1.5px solid var(--border,color-mix(in srgb,var(--foreground,#888) 16%,transparent));display:flex;flex-direction:column;gap:4px;font-size:12.5px;line-height:18px;color:var(--muted-foreground,#71717a)}
+      .agy-supplier-tool-item{display:flex;align-items:center;gap:7px;min-width:0}
+      .agy-supplier-tool-item span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .agy-supplier-tool-dot{width:5px;height:5px;border-radius:50%;flex:none;background:var(--muted-foreground,#71717a);opacity:.85}
+      .agy-supplier-tool-dot[data-status="running"]{background:#f59e0b;animation:agySupplierBlink 1.2s ease-in-out infinite}
+      .agy-supplier-tool-dot[data-status="ok"]{background:#10b981;opacity:.8}
+      .agy-supplier-tool-dot[data-status="error"]{background:#ef4444;opacity:1}
       [data-agy-supplier-group]{padding:4px 8px 2px;font-size:11px;line-height:16px;font-weight:500;color:var(--muted-foreground,#71717a)}
       [data-agy-supplier-effort-row]{display:flex;flex-direction:column;gap:5px;padding:4px 8px 2px}
       [data-agy-supplier-effort-head]{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a)}
@@ -1044,12 +1047,13 @@
       [data-agy-supplier-empty]{padding:8px;font-size:12px;color:var(--muted-foreground,#71717a);line-height:18px}
       [data-agy-supplier-hide-empty="true"]{display:none!important}
       [data-agy-supplier-thread]{width:min(100%,768px);margin:0 auto;display:flex;flex-direction:column;gap:12px;padding:16px 0 24px;flex-shrink:0}
-      .agy-supplier-turn{width:100%;display:flex;flex-direction:column;gap:10px;padding-top:20px;flex-shrink:0}
+      .agy-supplier-turn{width:100%;display:flex;flex-direction:column;gap:6px;padding-top:12px;flex-shrink:0}
       .agy-supplier-user>div:not(.agy-supplier-user-images):not(.agy-supplier-user-actions){max-width:min(82%,760px);border-radius:14px;padding:9px 13px;background:var(--secondary,rgba(128,128,128,.14));white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:21px;user-select:text}
-      .agy-supplier-assistant{max-width:min(100%,900px);display:flex;flex-direction:column;gap:7px}
-      .agy-supplier-meta{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--muted-foreground,#71717a);line-height:18px;flex-wrap:wrap}
-      .agy-supplier-meta b{color:var(--foreground,inherit);opacity:.75;font-size:11px}
+      .agy-supplier-assistant{max-width:min(100%,900px);display:flex;flex-direction:column;gap:4px}
+      .agy-supplier-meta{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--muted-foreground,#71717a);line-height:16px;opacity:.68;transition:opacity .15s ease;flex-wrap:wrap}
+      .agy-supplier-turn:hover .agy-supplier-meta{opacity:1}
       .agy-supplier-body{padding:2px 2px 0;font-size:14px;line-height:1.68;overflow-wrap:anywhere;user-select:text}
+      .agy-supplier-body[data-pending-status="true"]{font-size:13px;color:var(--muted-foreground,#71717a)}
       .agy-supplier-body[data-error]{color:var(--error,#dc2626);white-space:pre-wrap}
       .agy-supplier-body p{margin:0 0 .55em}
       .agy-supplier-body p:last-child{margin-bottom:0}
@@ -1069,17 +1073,26 @@
       .agy-supplier-body pre code{padding:0;background:none;font-size:12px;line-height:18px}
       .agy-supplier-body a,.agy-supplier-body .agy-supplier-file-link{color:var(--primary,#2563eb);text-decoration:underline;cursor:pointer}
       .agy-supplier-body .agy-supplier-file-link{appearance:none!important;border:0!important;background:transparent!important;padding:0!important;margin:0!important;font:inherit!important;line-height:inherit!important;display:inline!important;text-align:left!important;word-break:break-all;box-shadow:none!important;user-select:none!important}
-      .agy-supplier-actions{display:flex;gap:8px;align-items:center;min-height:18px;flex-wrap:wrap}
+      .agy-supplier-actions{display:flex;gap:8px;align-items:center;min-height:18px;flex-wrap:wrap;opacity:.55;transition:opacity .15s ease}
+      .agy-supplier-turn:hover .agy-supplier-actions,.agy-supplier-turn:focus-within .agy-supplier-actions{opacity:1}
       .agy-supplier-action{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);cursor:pointer;font-size:11px;line-height:18px;border-radius:4px;padding:0 4px}
       .agy-supplier-action:hover{color:var(--foreground,inherit);background:var(--secondary,rgba(128,128,128,.12))}
       .agy-supplier-action[disabled]{opacity:.55;cursor:default}
-      .agy-supplier-thinking{margin:0 0 4px;border:1px solid var(--border,rgba(128,128,128,.22));border-radius:8px;background:color-mix(in srgb,var(--secondary,rgba(128,128,128,.1)) 55%,transparent);overflow:hidden}
-      .agy-supplier-thinking summary{cursor:pointer;list-style:none;padding:6px 9px;font-size:11px;line-height:16px;color:var(--muted-foreground,#71717a);display:flex;align-items:center;justify-content:space-between;gap:6px;user-select:none}
+      .agy-supplier-thinking{margin:0;border:0;border-radius:0;background:transparent;overflow:visible}
+      .agy-supplier-thinking summary{cursor:pointer;list-style:none;display:inline-flex;align-items:center;gap:6px;min-height:28px;padding:2px 8px;margin-left:-8px;border-radius:8px;font-size:13px;line-height:19px;font-weight:400;color:var(--muted-foreground,#71717a);user-select:none;max-width:100%;transition:background-color .14s ease,color .14s ease}
+      .agy-supplier-thinking summary:hover{background:var(--muted,color-mix(in srgb,var(--foreground,#888) 7%,transparent));color:var(--foreground,inherit)}
       .agy-supplier-thinking summary::-webkit-details-marker{display:none}
-      .agy-supplier-thinking-label{display:flex;align-items:center;gap:6px}
-      .agy-supplier-thinking-label::before{content:'▸';font-size:10px;transition:transform .12s;display:inline-block}
-      .agy-supplier-thinking[open] .agy-supplier-thinking-label::before{transform:rotate(90deg)}
-      .agy-supplier-thinking .trace{max-height:260px;overflow:auto;padding:6px 9px 8px;font-size:12px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted-foreground,#71717a);border-top:1px solid var(--border,rgba(128,128,128,.14))}
+      .agy-supplier-thinking-label{display:inline-flex;align-items:center;gap:6px}
+      .agy-supplier-thinking summary::after{content:'';width:12px;height:12px;flex:none;background-color:currentColor;opacity:.62;-webkit-mask-image:${ICON_CHEVRON_RIGHT};mask-image:${ICON_CHEVRON_RIGHT};-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;-webkit-mask-position:center;mask-position:center;-webkit-mask-size:contain;mask-size:contain;transition:transform .14s ease}
+      .agy-supplier-thinking[open] summary::after{transform:rotate(90deg)}
+      .agy-supplier-thinking .trace{margin:2px 0 6px 6px;padding:2px 0 4px 12px;border-left:1.5px solid var(--border,color-mix(in srgb,var(--foreground,#888) 16%,transparent));max-height:300px;overflow:auto;font-size:12.5px;line-height:1.6;overflow-wrap:anywhere;color:var(--muted-foreground,#71717a)}
+      .agy-supplier-thinking .trace-md p{margin:0 0 .45em}
+      .agy-supplier-thinking .trace-md p:last-child{margin-bottom:0}
+      .agy-supplier-thinking .trace-md ul,.agy-supplier-thinking .trace-md ol{margin:.25em 0 .45em;padding-left:1.25em}
+      .agy-supplier-thinking .trace-md ul{list-style:disc}
+      .agy-supplier-thinking .trace-md ol{list-style:decimal}
+      .agy-supplier-thinking .trace-md code{font-family:ui-monospace,Consolas,monospace;font-size:.9em;padding:.05em .28em;border-radius:3px;background:var(--muted,rgba(128,128,128,.14))}
+      .agy-supplier-thinking .trace-foot{display:flex;justify-content:flex-end;padding-top:4px}
       .agy-supplier-effort-note{font-size:10px;color:var(--muted-foreground,#71717a);opacity:.85}
       .agy-supplier-caret{display:inline-block;width:6px;height:14px;margin-left:2px;vertical-align:-2px;background:currentColor;animation:agySupplierBlink 1s steps(2,end) infinite;opacity:.5}
       [data-agy-supplier-status]{position:fixed;left:50%;bottom:152px;transform:translateX(-50%);z-index:80;max-width:min(540px,90vw);padding:9px 12px;border-radius:10px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 18%,transparent));background:var(--card,var(--popover,#fff));color:var(--foreground,#18181b);font-size:12px;line-height:18px;box-shadow:0 8px 24px rgba(0,0,0,.14);display:flex;align-items:center;gap:8px}
@@ -2118,6 +2131,69 @@
       .finally(() => { state.nativeCountInflight.delete(convId) })
   }
 
+  function formatToolStepText(item) {
+    const rawName = String(item?.name || 'tool')
+    const baseName = p => String(p || '').replace(/^["']|["']$/g, '').split(/[\\/]/).filter(Boolean).pop() || String(p || '')
+    const args = item?.args && typeof item.args === 'object' ? item.args : {}
+    const labels = {
+      read_file: '读取文件',
+      edit_file: '编辑文件',
+      apply_patch: '编辑文件',
+      write_file: '写入文件',
+      delete_file: '删除文件',
+      list_dir: '浏览目录',
+      find_files: '查找文件',
+      search_files: '搜索代码',
+      run_command: '运行命令',
+      exec_command: '运行命令',
+      web_search: '联网搜索',
+      web_fetch: '抓取网页',
+    }
+    const verb = labels[rawName] || rawName
+    let target = ''
+    if (args.path) target = baseName(args.path)
+    else if (args.query) target = String(args.query).slice(0, 48)
+    else if (args.url) target = String(args.url).replace(/^https?:\/\//i, '').slice(0, 48)
+    else if (args.pattern) target = String(args.pattern).slice(0, 42)
+    else if (args.command) target = String(args.command).replace(/\s+/g, ' ').slice(0, 52)
+    const sum = item?.summary ? diagnostic(item.summary) : ''
+    const dedupSum = sum && target && sum.toLowerCase() === target.toLowerCase() ? '' : sum
+    return `${verb}${target ? ` · ${target}` : ''}${dedupSum ? ` — ${dedupSum}` : ''}`
+  }
+
+  function finalizePendingTools(tools, finalStatus = 'ok') {
+    if (!Array.isArray(tools) || !tools.length) return tools
+    return tools.map(item => (item?.status === 'running' ? { ...item, status: finalStatus } : item))
+  }
+
+  function buildThinkingDetails(turnId, traceText, thinkMs = 0) {
+    const details = document.createElement('details')
+    details.className = 'agy-supplier-thinking'
+    const summary = document.createElement('summary')
+    const sLabel = document.createElement('span')
+    sLabel.className = 'agy-supplier-thinking-label'
+    sLabel.textContent = thinkMs >= 500
+      ? t("思考过程 · {0} · {1} 字", formatSeconds(thinkMs), String(traceText).length)
+      : t("思考过程 · {0} 字", String(traceText).length)
+    summary.appendChild(sLabel)
+    const trace = document.createElement('div')
+    trace.className = 'trace'
+    const md = document.createElement('div')
+    md.className = 'trace-md'
+    md.innerHTML = renderMarkdown(traceText)
+    const foot = document.createElement('div')
+    foot.className = 'trace-foot'
+    const copyTrace = document.createElement('button')
+    copyTrace.type = 'button'
+    copyTrace.className = 'agy-supplier-action'
+    copyTrace.setAttribute('data-agy-supplier-copy-trace', turnId)
+    copyTrace.textContent = t("复制思考")
+    foot.appendChild(copyTrace)
+    trace.append(md, foot)
+    details.append(summary, trace)
+    return details
+  }
+
   function renderTurn(turn, { live = false, convId = conversationId() } = {}) {
     const section = document.createElement('section')
     section.className = 'agy-supplier-turn'
@@ -2163,31 +2239,18 @@
     assistant.className = 'agy-supplier-assistant'
     const meta = document.createElement('div')
     meta.className = 'agy-supplier-meta'
-    const mark = document.createElement('b')
-    mark.textContent = '◆'
+    const fullTime = new Date(turn.at || Date.now()).toLocaleTimeString(locale === 'vi' ? 'vi-VN' : locale, { hour: '2-digit', minute: '2-digit' })
+    const tipParts = [turn.label, fullTime]
+    if (turn.effort) tipParts.push(t("· 思考：{0}", effortLabel(turn.effort)))
+    meta.title = tipParts.filter(Boolean).join(' ')
     const name = document.createElement('span')
     name.textContent = turn.label
-    const tag = document.createElement('span')
-    tag.textContent = t("· 外接")
-    const time = document.createElement('span')
-    time.textContent = new Date(turn.at || Date.now()).toLocaleTimeString(locale === 'vi' ? 'vi-VN' : locale, { hour: '2-digit', minute: '2-digit' })
-    meta.append(mark, name, tag, time)
+    meta.appendChild(name)
     if (!turn.pending && turn.durationMs >= 200) {
       const dur = document.createElement('span')
       dur.className = 'agy-supplier-effort-note'
       dur.textContent = `· ${formatSeconds(turn.durationMs)}`
       meta.appendChild(dur)
-    }
-    if (turn.effort) {
-      const effort = document.createElement('span')
-      effort.textContent = t("· 思考：{0}", effortLabel(turn.effort))
-      meta.appendChild(effort)
-      if (!turn.pending && !turn.trace && !turn.error && !turn.stopped) {
-        const missing = document.createElement('span')
-        missing.className = 'agy-supplier-effort-note'
-        missing.textContent = t("· 无思考过程")
-        meta.appendChild(missing)
-      }
     }
     if (turn.stopped) {
       const stopped = document.createElement('span')
@@ -2197,24 +2260,7 @@
     }
     let details = null
     if (turn.trace && String(turn.trace).trim()) {
-      details = document.createElement('details')
-      details.className = 'agy-supplier-thinking'
-      const summary = document.createElement('summary')
-      const sLabel = document.createElement('span')
-      sLabel.className = 'agy-supplier-thinking-label'
-      sLabel.textContent = turn.thinkMs >= 500
-        ? t("思考过程 · {0} · {1} 字", formatSeconds(turn.thinkMs), String(turn.trace).length)
-        : t("思考过程 · {0} 字", String(turn.trace).length)
-      const copyTrace = document.createElement('button')
-      copyTrace.type = 'button'
-      copyTrace.className = 'agy-supplier-action'
-      copyTrace.setAttribute('data-agy-supplier-copy-trace', turn.id)
-      copyTrace.textContent = t("复制思考")
-      summary.append(sLabel, copyTrace)
-      const trace = document.createElement('div')
-      trace.className = 'trace'
-      trace.textContent = turn.trace
-      details.append(summary, trace)
+      details = buildThinkingDetails(turn.id, turn.trace, turn.thinkMs || 0)
     }
     let toolsEl = null
     if (Array.isArray(turn.tools) && turn.tools.length) {
@@ -2235,8 +2281,8 @@
         dot.className = 'agy-supplier-tool-dot'
         dot.setAttribute('data-status', item.status || 'running')
         const txt = document.createElement('span')
-        const argHint = item.args?.query || item.args?.url || item.args?.path || item.args?.pattern || item.args?.command || ''
-        txt.textContent = `${item.name}${argHint ? `(${String(argHint).slice(0, 50)})` : ''}${item.summary ? ` → ${diagnostic(item.summary)}` : ''}`
+        txt.textContent = formatToolStepText(item)
+        txt.title = `${item.name}${item.summary ? ` → ${item.summary}` : ''}`
         row.append(dot, txt)
         tList.appendChild(row)
       }
@@ -2251,10 +2297,13 @@
     } else if (turn.answer) {
       body.innerHTML = renderMarkdown(turn.answer)
     } else if (turn.pending && runningTool) {
+      body.setAttribute('data-pending-status', 'true')
       body.textContent = t("正在执行 {0}…", runningTool.name)
     } else if (turn.pending && turn.trace) {
+      body.setAttribute('data-pending-status', 'true')
       body.textContent = t("正在思考…")
     } else {
+      if (turn.pending) body.setAttribute('data-pending-status', 'true')
       body.textContent = turn.pending ? t("连接中…") : (turn.stopped ? t("已停止") : '')
     }
     if (turn.pending && !turn.error) {
@@ -3534,6 +3583,7 @@
         const body = document.querySelector(`[data-agy-supplier-turn="${safeEscape(requestId)}"] .agy-supplier-body`)
         if (body) {
           const shouldScroll = isNearBottom()
+          body.removeAttribute('data-pending-status')
           body.innerHTML = renderMarkdown(live.turn.answer)
           const caret = document.createElement('span')
           caret.className = 'agy-supplier-caret'
@@ -3545,6 +3595,7 @@
     },
     reasoning(requestId, text, convId) {
       if (!text) return false
+      if (!state.pending.has(requestId) && !state.liveTurns.has(requestId)) return false
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       let live = state.liveTurns.get(requestId)
       if (!live) {
@@ -3565,26 +3616,19 @@
           const body = turnEl.querySelector('.agy-supplier-body')
           let details = turnEl.querySelector('.agy-supplier-thinking')
           if (!details) {
-            details = document.createElement('details')
-            details.className = 'agy-supplier-thinking'
-            const summary = document.createElement('summary')
-            const sLabel = document.createElement('span')
-            sLabel.className = 'agy-supplier-thinking-label'
-            const copyTrace = document.createElement('button')
-            copyTrace.type = 'button'
-            copyTrace.className = 'agy-supplier-action'
-            copyTrace.setAttribute('data-agy-supplier-copy-trace', requestId)
-            copyTrace.textContent = t("复制思考")
-            summary.append(sLabel, copyTrace)
-            const trace = document.createElement('div')
-            trace.className = 'trace'
-            details.append(summary, trace)
+            details = buildThinkingDetails(requestId, live.turn.trace, 0)
             assistant?.insertBefore(details, body)
+          } else {
+            details.querySelector('.agy-supplier-thinking-label').textContent = t("思考过程 · {0} 字", live.turn.trace.length)
+            const mdEl = details.querySelector('.trace-md')
+            if (mdEl) mdEl.innerHTML = renderMarkdown(live.turn.trace)
+            else {
+              const traceEl = details.querySelector('.trace')
+              if (traceEl) traceEl.textContent = live.turn.trace
+            }
           }
-          details.querySelector('.agy-supplier-thinking-label').textContent = t("思考过程 · {0} 字", live.turn.trace.length)
-          const traceEl = details.querySelector('.trace')
-          traceEl.textContent = live.turn.trace
           if (body && !live.turn.answer) {
+            body.setAttribute('data-pending-status', 'true')
             body.textContent = t("正在思考…")
             const caret = document.createElement('span')
             caret.className = 'agy-supplier-caret'
@@ -3597,6 +3641,7 @@
     },
     toolEvent(requestId, ev, convId) {
       if (!ev || !ev.name) return false
+      if (!state.pending.has(requestId) && !state.liveTurns.has(requestId)) return false
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       let live = state.liveTurns.get(requestId)
       if (!live) {
@@ -3607,8 +3652,16 @@
       }
       const list = Array.isArray(live.turn.tools) ? [...live.turn.tools] : []
       const idx = list.findIndex(item => item.id === ev.id)
-      if (idx >= 0) list[idx] = { ...list[idx], ...ev }
-      else list.push(ev)
+      if (idx >= 0) {
+        const prev = list[idx]
+        const mergedArgs = {
+          ...(prev.args && typeof prev.args === 'object' ? prev.args : {}),
+          ...(ev.args && typeof ev.args === 'object' ? ev.args : {}),
+        }
+        list[idx] = { ...prev, ...ev, args: mergedArgs }
+      } else {
+        list.push(ev)
+      }
       live.turn.tools = list
       touchWatchdog(requestId, targetConvId)
       if (Date.now() - live.lastWrite >= 400) flushLiveTurn(requestId)
@@ -3638,13 +3691,14 @@
             dot.className = 'agy-supplier-tool-dot'
             dot.setAttribute('data-status', item.status || 'running')
             const txt = document.createElement('span')
-            const argHint = item.args?.query || item.args?.url || item.args?.path || item.args?.pattern || item.args?.command || ''
-            txt.textContent = `${item.name}${argHint ? `(${String(argHint).slice(0, 50)})` : ''}${item.summary ? ` → ${diagnostic(item.summary)}` : ''}`
+            txt.textContent = formatToolStepText(item)
+            txt.title = `${item.name}${item.summary ? ` → ${item.summary}` : ''}`
             row.append(dot, txt)
             return row
           }))
-          if (body && !live.turn.answer && running) {
-            body.textContent = t("正在执行 {0}…", running.name)
+          if (body && !live.turn.answer) {
+            body.setAttribute('data-pending-status', 'true')
+            body.textContent = running ? t("正在执行 {0}…", running.name) : t("正在思考…")
             const caret = document.createElement('span')
             caret.className = 'agy-supplier-caret'
             body.appendChild(caret)
@@ -3682,6 +3736,7 @@
       const now = Date.now()
       const storedAt = live?.startedAt || live?.turn?.at || readHistory(historyKeyFor(targetConvId)).find(t => t.id === requestId)?.at || now
       const patch = { answer: text || '', pending: false, error: null, stopped: false, durationMs: Math.max(0, now - storedAt) }
+      if (Array.isArray(live?.turn?.tools)) patch.tools = finalizePendingTools(live.turn.tools, 'ok')
       if (meta && typeof meta.label === 'string' && meta.label.trim()) patch.label = meta.label.trim()
       if (trace) patch.trace = trace
       else if (live?.turn?.trace) patch.trace = live.turn.trace
@@ -3702,6 +3757,7 @@
       const now = Date.now()
       const storedAt = live?.startedAt || live?.turn?.at || readHistory(historyKeyFor(targetConvId)).find(t => t.id === requestId)?.at || now
       const patch = { pending: false, error: null, stopped: true, durationMs: Math.max(0, now - storedAt) }
+      if (Array.isArray(live?.turn?.tools)) patch.tools = finalizePendingTools(live.turn.tools, 'error')
       if (live?.turn?.answer) patch.answer = live.turn.answer
       if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
@@ -3721,6 +3777,7 @@
       const now = Date.now()
       const storedAt = live?.startedAt || live?.turn?.at || readHistory(historyKeyFor(targetConvId)).find(t => t.id === requestId)?.at || now
       const patch = { pending: false, error: String(message || "供应商调用失败"), stopped: false, durationMs: Math.max(0, now - storedAt) }
+      if (Array.isArray(live?.turn?.tools)) patch.tools = finalizePendingTools(live.turn.tools, 'error')
       if (live?.turn?.answer) patch.answer = live.turn.answer
       if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs

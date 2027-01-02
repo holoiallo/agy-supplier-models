@@ -1772,4 +1772,42 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       env.cleanup()
     }
   })
+
+  it('merges tool_end args without erasing tool_start args, finalizes dangling running tools, blocks late events, and renders native borderless thinking/tools', async () => {
+    const env = createHarness({ preferredLocale: 'zh-CN' })
+    try {
+      pickFirstSupplierModel(env)
+      await env.sendText('run check')
+      const reqId = env.bridgeCalls.at(-1).requestId
+
+      assert.equal(env.sandbox.__agySupplierHost.reasoning(reqId, '**检查步骤**\n- 核对 `app.js` <script>x</script>', 'convA'), true)
+      assert.equal(env.sandbox.__agySupplierHost.toolEvent(reqId, { id: 'cmd_1', name: 'run_command', args: { command: 'npm test' }, status: 'running' }, 'convA'), true)
+      assert.equal(env.sandbox.__agySupplierHost.toolEvent(reqId, { id: 'cmd_1', name: 'run_command', args: {}, status: 'ok', summary: 'exit=0' }, 'convA'), true)
+      assert.equal(env.sandbox.__agySupplierHost.toolEvent(reqId, { id: 'patch_2', name: 'apply_patch', args: { path: 'src/app.js' }, status: 'running' }, 'convA'), true)
+
+      env.sandbox.__agySupplierHost.complete(reqId, '全部通过', 'convA')
+
+      // Late events after complete must be rejected
+      assert.equal(env.sandbox.__agySupplierHost.toolEvent(reqId, { id: 'late_1', name: 'web_search', status: 'running' }, 'convA'), false)
+      assert.equal(env.sandbox.__agySupplierHost.reasoning(reqId, 'late thought', 'convA'), false)
+
+      const stored = JSON.parse(env.localStorage.getItem('agySupplierHistory:convA')).at(-1)
+      assert.equal(stored.tools[0].args.command, 'npm test', 'tool_end empty args must preserve tool_start command')
+      assert.equal(stored.tools[1].status, 'ok', 'dangling running tool must be finalized on complete')
+
+      const metaText = env.doc.querySelector('.agy-supplier-meta').textContent
+      assert.equal(metaText.includes('◆'), false)
+      assert.equal(metaText.includes('无思考过程'), false)
+
+      const traceHtml = env.doc.querySelector('.agy-supplier-thinking .trace-md').innerHTML
+      assert.ok(traceHtml.includes('<strong>检查步骤</strong>'))
+      assert.equal(traceHtml.includes('<script>'), false, 'HTML inside thinking trace must be escaped')
+
+      const toolsText = env.doc.querySelector('.agy-supplier-tools-list').textContent
+      assert.match(toolsText, /运行命令 · npm test/)
+      assert.match(toolsText, /编辑文件 · app\.js/)
+    } finally {
+      env.cleanup()
+    }
+  })
 })

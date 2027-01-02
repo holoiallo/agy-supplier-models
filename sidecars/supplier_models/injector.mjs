@@ -1054,11 +1054,12 @@ export function createSupplierInjector({
 
       controller.signal.throwIfAborted()
       if (!answer.trim()) throw new Error('供应商未返回回答。')
-      finished = true
       if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
+      flushChunks()
+      await flushChain.catch(() => {})
+      finished = true
       pendingDelta = ''
       pendingReasoning = ''
-      await flushChain.catch(() => {})
       recordSuccess(ref, Date.now() - reqState.startedAt, healthStore)
       const completeExpr = resolvedTurnLabel
         ? `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}, ${JSON.stringify({ label: resolvedTurnLabel })}) ? 1 : 0`
