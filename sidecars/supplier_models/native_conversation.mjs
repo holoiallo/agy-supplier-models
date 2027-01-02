@@ -242,9 +242,83 @@ export function createNativeConversation({ composer, service, conversationId, hi
     schedule()
   }
 
+  // The renderer truncates its turn-key registry at the server cursor on
+  // every new slice. Display-only turns therefore remount even for unchanged
+  // steps. Preserve explicit choices across replacements, not native defaults.
+  function trackDisclosures(owner) {
+    const view = composer()?.closest?.('[data-testid="conversation-view"]')
+    if (!view?.addEventListener || !view.removeEventListener || typeof MutationObserver !== 'function') return
+    const worked = 'button[data-testid="worked-for-collapsible"]'
+    const group = 'button[data-testid="tool-group-collapsible"]'
+    const tool = '[data-testid="mcp-tool-step"] [role="button"][aria-expanded]'
+    const selector = [worked, group, tool].join(',')
+    const choices = new Map()
+    const seen = new WeakSet()
+    const current = () => binding === owner && owner.id === conversationId() &&
+      owner.owned && owner.pair.optimisticState.getState() === owner.owned
+
+    function identity(button) {
+      const kind = button.matches(worked) ? 'turn' : button.matches(group) ? 'group' : 'tool'
+      const key = Object.keys(button).find(k => k.startsWith('__reactFiber$'))
+      for (let node = button[key]; node; node = node.return) {
+        const props = node.memoizedProps
+        const step = kind === 'turn' ? props?.segment?.steps?.[0] :
+          kind === 'group' ? props?.steps?.[0] : props?.step?.metadata ? props.step : null
+        if (!step?.metadata || (kind === 'tool' && step.step?.case !== 'mcpTool')) continue
+        const { executionId, sourceTrajectoryStepInfo: info } = step.metadata
+        if (!owner.cache.has(executionId) || info?.trajectoryId !== `supplier-${executionId}`) return
+        const anchor = kind === 'turn' ? '' : step.step?.value?.toolCall?.id
+        if (anchor != null) return JSON.stringify([executionId, kind, anchor])
+        return
+      }
+    }
+    function remember(event) {
+      if (!event.isTrusted || !current()) return
+      if (event.type === 'keydown' && (event.repeat || !['Enter', ' '].includes(event.key))) return
+      const button = event.target?.closest?.(selector)
+      if (!button || button.disabled) return
+      const id = identity(button)
+      if (!id) return
+      // Real input dispatch can run microtasks before React's bubble handler.
+      // Capture the requested toggle before it runs. Native buttons also emit
+      // click on keyboard activation; only custom headers need keydown here.
+      if (event.type === 'keydown' && !button.matches(tool)) return
+      const before = button.getAttribute('aria-expanded')
+      if (before !== 'true' && before !== 'false') return
+      seen.add(button)
+      choices.set(id, before === 'true' ? 'false' : 'true')
+    }
+    function restore(button) {
+      if (!button.isConnected || seen.has(button) || button.disabled) return
+      seen.add(button)
+      const wanted = choices.get(identity(button))
+      // Use the native control once on mount. Never toggle existing controls
+      // on a timer or override subsequent interactions on the same element.
+      if (wanted != null && button.getAttribute('aria-expanded') !== wanted) button.click()
+    }
+    const observer = new MutationObserver(records => {
+      if (!choices.size || !current()) return
+      for (const record of records) for (const node of record.addedNodes) {
+        if (node.nodeType !== 1 || !node.isConnected) continue
+        if (node.matches(selector)) restore(node)
+        for (const button of node.querySelectorAll(selector)) restore(button)
+      }
+    })
+    observer.observe(view, { childList: true, subtree: true })
+    view.addEventListener('click', remember, true)
+    view.addEventListener('keydown', remember, true)
+    return () => {
+      observer.disconnect()
+      view.removeEventListener('click', remember, true)
+      view.removeEventListener('keydown', remember, true)
+      choices.clear()
+    }
+  }
+
   function release() {
     if (!binding) return
     const { pair, owned, subscription } = binding
+    binding.stopDisclosures?.()
     binding.follow?.dispose()
     binding = undefined
     subscription?.dispose?.()
@@ -278,6 +352,7 @@ export function createNativeConversation({ composer, service, conversationId, hi
       binding = { pair, id: conversationId(), cache: new Map(), subscription: pair.trueState.onDidChange(() => queueMicrotask(() => {
         if (binding?.pair === pair) refresh()
       })) }
+      binding.stopDisclosures = trackDisclosures(binding)
     }
     if (!force && binding.base === base && current === binding.owned && binding.owned) return true
     binding.slice = slice

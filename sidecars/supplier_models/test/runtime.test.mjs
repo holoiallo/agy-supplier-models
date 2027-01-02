@@ -1931,3 +1931,54 @@ it('reports only live turn IDs and terminal outcomes through optional activity v
   } finally { env.cleanup() }
   assert.deepEqual(events, [['dispose']])
 })
+
+it('restores only manually toggled supplier disclosures on native remount and releases observers', async () => {
+  const env = createHarness()
+  const { sandbox, view, composer } = env
+  const handlers = new Map()
+  let observe, disconnected = false
+  view.appendChild(composer)
+  view.addEventListener = (type, fn) => handlers.set(type, fn)
+  view.removeEventListener = type => handlers.delete(type)
+  sandbox.MutationObserver = class {
+    constructor(fn) { this.fn = fn }
+    observe(target) { if (target === view) observe = this.fn }
+    disconnect() { if (observe === this.fn) disconnected = true }
+  }
+  try {
+    pickFirstSupplierModel(env)
+    await env.sendText('inspect')
+    const id = env.bridgeCalls[0].requestId
+    sandbox.__agySupplierHost.toolEvent(id, { id: 'a', round: 1, name: 'read_file', status: 'running' }, 'convA')
+    const step = env.projected().find(s => s.step.case === 'mcpTool')
+    const button = (kind, expanded = false, data = step) => ({
+      nodeType: 1, isConnected: true, expanded, clicks: 0,
+      __reactFiber$test: { memoizedProps: { segment: { steps: [data] }, steps: [data], step: data } },
+      matches: sel => sel.includes(kind), closest() { return this }, querySelectorAll: () => [],
+      getAttribute() { return String(this.expanded) }, click() { this.expanded = !this.expanded; this.clicks++ },
+    })
+    const mount = (...addedNodes) => observe([{ addedNodes }])
+    for (const kind of ['worked-for-collapsible', 'tool-group-collapsible', 'mcp-tool-step']) {
+      const toggle = target => handlers.get('click')({ type: 'click', target, isTrusted: true })
+      const old = button(kind)
+      toggle(old)
+      const replacement = button(kind)
+      mount(replacement); mount(replacement)
+      assert.equal(replacement.clicks, 1)
+      assert.equal(replacement.expanded, true)
+      const native = button(kind, false, { ...step, metadata: { ...step.metadata, sourceTrajectoryStepInfo: { trajectoryId: 'native' } } })
+      mount(native)
+      assert.equal(native.clicks, 0)
+      toggle(replacement)
+      const collapsed = button(kind, true)
+      mount(collapsed)
+      assert.equal(collapsed.expanded, false)
+    }
+    env.location.pathname = '/c/convB'
+    const foreign = button('worked-for-collapsible', true)
+    mount(foreign)
+    assert.equal(foreign.clicks, 0)
+  } finally { env.cleanup() }
+  assert.equal(disconnected, true)
+  assert.equal(handlers.size, 0)
+})
