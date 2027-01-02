@@ -53,9 +53,12 @@ export function compactTurns(turns) {
     if (typeof turn.trajectoryId === 'string') out.trajectoryId = turn.trajectoryId
     if (typeof turn.predecessor === 'string') out.predecessor = turn.predecessor
     if (typeof turn.nativeCountAtSend === 'number') out.nativeCountAtSend = turn.nativeCountAtSend
-    if (Array.isArray(turn.metrics)) out.metrics = turn.metrics.slice(-500).filter(Boolean).map((m, i, list) => ({
+    const samples = Array.isArray(turn.metrics) ? turn.metrics.slice(-500).filter(Boolean) : null
+    const measured = samples?.findLast(m => m.input > 0 && (!m.estimated || m.inputConfirmed))
+    if (samples) out.metrics = samples.map((m, i, list) => ({
+      ...(m.inputConfirmed === true && { inputConfirmed: true }),
       ...(Number.isSafeInteger(m.cached) && m.cached >= 0 && m.cached <= m.input && { cached: m.cached }),
-      ...(i === list.length - 1 && m.breakdown && { breakdown: cleanContext(m.breakdown) }),
+      ...((i === list.length - 1 || m === measured) && m.breakdown && { breakdown: cleanContext(m.breakdown) }),
       ...Object.fromEntries(['input', 'output', 'elapsed', 'generation', 'ttft', 'tps'].filter(k => Number.isFinite(m[k]) && m[k] >= 0).map(k => [k, m[k]])),
       estimated: !!m.estimated, speedEstimated: !!m.speedEstimated,
     }))

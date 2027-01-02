@@ -31,10 +31,11 @@ export function meterRequest(call, publish, now = Date.now) {
       const ms = generation >= 100 ? generation : elapsed
       const input = usage.input ?? inputEstimate
       publish({ input, output, elapsed, generation: ms,
-        ...(weights.length && { breakdown: allocateContext(weights, input, output) }),
+        ...(weights.length && { breakdown: allocateContext(weights, input) }),
         ...(usage.cached <= usage.input && { cached: usage.cached }),
         ...(first != null && { ttft: first - start }),
         ...(ms > 0 && output > 0 && { tps: Math.round(output * 10000 / ms) / 10 }),
+        ...(usage.input != null && usage.output == null && { inputConfirmed: true }),
         estimated: usage.input == null || usage.output == null,
         speedEstimated: usage.output == null || generation < 100 }, final)
     }
@@ -104,7 +105,7 @@ export function requestWeights(body) {
 }
 
 // Cumulative rounding keeps child and parent totals equal to the provider counts.
-export function allocateContext(weights, input, output) {
+export function allocateContext(weights, input) {
   const total = weights.reduce((n, w) => n + w.weight, 0)
   if (!total) return []
   let sum = 0, allocated = 0
@@ -115,7 +116,6 @@ export function allocateContext(weights, input, output) {
     allocated = end
     return { key, label, tokens }
   }).filter(row => row.tokens > 0)
-  if (output) rows.push({ key: 'messages', label: '本次输出', tokens: output })
   return rows
 }
 

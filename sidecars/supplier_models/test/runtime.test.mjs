@@ -203,7 +203,7 @@ function matchSelector(el, sel, scope) {
   })
 }
 
-function createHarness({ metrics, seedLocalStorage = {}, initialPath = '/c/convA', preferredLocale, browserLocale } = {}) {
+function createHarness({ metrics, activity, seedLocalStorage = {}, initialPath = '/c/convA', preferredLocale, browserLocale } = {}) {
   const store = new Map(Object.entries(seedLocalStorage))
   let setItemCount = 0
   const localStorage = {
@@ -269,7 +269,7 @@ function createHarness({ metrics, seedLocalStorage = {}, initialPath = '/c/convA
     optimisticState: { getState: () => projected, setState: value => { projected = value } },
   }
   const sandbox = {
-    __agyPowertools: metrics ? {metrics} : undefined,
+    __agyPowertools: metrics || activity ? {metrics, activity} : undefined,
     __agyNativeBindings: {
       Wb: (_, value) => value,
       I: { CascadeConfigSchema: {}, CascadePlannerConfigSchema: {}, PromptSectionCustomizationConfigSchema: {},
@@ -1723,11 +1723,11 @@ describe('native history boundaries', () => {
       try {
         pickFirstSupplierModel(other)
         const data = snapshot('convA')
-        assert.equal(data.contextWindow.usedTokens, 290)
+        assert.equal(data.contextWindow.usedTokens, 250)
         assert.equal(data.contextWindow.cacheReadTokens, 200)
         assert.equal(data.contextWindow.inputTokens, 50)
         assert.equal(data.contextWindow.categories.every(c => c.estimated), true)
-        assert.equal(data.contextWindow.categories.find(c=>c.key==='messages').children.length, 2)
+        assert.equal(data.contextWindow.categories.find(c=>c.key==='messages').children.length, 1)
         assert.equal(data.telemetry.totalTokens, 420)
         assert.equal(data.telemetry.latestTps, 40)
         assert.equal(data.telemetry.tps, 33.3)
@@ -1904,4 +1904,30 @@ describe('native history boundaries', () => {
     env.cleanup()
     assert.equal(env.pair.optimisticState.getState(), host)
   })
+})
+
+it('reports only live turn IDs and terminal outcomes through optional activity v1', async () => {
+  const events = []
+  const env = createHarness({ activity: { apiVersion: 1, registerProvider({ apiVersion }) {
+    assert.equal(apiVersion, 1)
+    return {
+      start: (...args) => events.push(['start', ...args]),
+      finish: (...args) => events.push(['finish', ...args]),
+      dispose: () => events.push(['dispose']),
+    }
+  } } })
+  try {
+    pickFirstSupplierModel(env)
+    const host = env.sandbox.__agySupplierHost
+    for (const outcome of ['completed', 'error', 'canceled']) {
+      await env.sendText('test prompt')
+      const id = env.bridgeCalls.filter(c => c.type === 'complete').at(-1).requestId
+      if (outcome === 'completed') host.complete(id, 'answer', 'convA')
+      else if (outcome === 'error') host.error(id, 'error', 'convA')
+      else host.stopped(id, 'convA')
+      assert.equal(host.complete(id, 'duplicate', 'convA'), false)
+      assert.deepEqual(events.splice(0), [['start', 'convA', id], ['finish', 'convA', id, outcome]])
+    }
+  } finally { env.cleanup() }
+  assert.deepEqual(events, [['dispose']])
 })

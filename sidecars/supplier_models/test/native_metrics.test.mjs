@@ -25,7 +25,7 @@ test('late registration, reload in both orders, navigation and native switch', (
   assert.equal(registrations,1)
   const read = conversationId => provider.getSnapshot({conversationId})
   assert.equal(read('A').contextWindow.cacheReadTokens,0)
-  assert.equal(read('A').contextWindow.usedTokens,1015)
+  assert.equal(read('A').contextWindow.usedTokens,1000)
   assert.equal(read('A').telemetry.latestTps,3)
   cid='B'; first.refresh()
   assert.deepEqual(invalidations,['A','B'])
@@ -49,4 +49,27 @@ test('a lost sidecar releases its metrics and re-registers on return', () => {
   expire(); assert.equal(active,0)
   m.heartbeat(); assert.equal(active,1)
   m.dispose(); assert.equal(active,0)
+})
+
+test('measured input survives provisional tool and turn updates, never carries stale cache into measured input', () => {
+  let read
+  const host = {__agyPowertools:{metrics:{apiVersion:1,registerProvider(p){read=()=>p.getSnapshot({conversationId:'A'});return {dispose(){}}}}}}
+  const ref='test::alpha', state={selected:{ref},liveTurns:new Map()}
+  const rows=[{id:'1',ref,metrics:[{input:1000,output:300,cached:800}]}]
+  const m=createNativeMetrics({host,state,history:()=>rows,conversationId:()=>'A',modelByRef:()=>({contextWindow:512000})})
+  rows.push({id:'2',ref,pending:true,metrics:[{input:9000,output:123,estimated:true}]})
+  assert.equal(read().contextWindow.usedTokens,1000)
+  assert.equal(read().contextWindow.cacheReadTokens,800)
+  assert.equal(read().telemetry.cacheSampleInputTokens,1000)
+  rows[1].metrics[0]={input:400,output:12,cached:0}
+  assert.equal(read().contextWindow.usedTokens,400)
+  assert.equal(read().contextWindow.cacheReadTokens,0)
+  rows[1].metrics.push({input:450,output:23})
+  assert.equal(read().contextWindow.cacheReadTokens,undefined)
+  assert.equal(read().telemetry.cacheReadTokens,800)
+  assert.equal(read().telemetry.cacheSampleInputTokens,1400)
+  state.selected={ref:'test::beta'}
+  assert.equal(read().contextWindow,undefined)
+  assert.equal(read().telemetry.requestCount,3)
+  m.dispose()
 })

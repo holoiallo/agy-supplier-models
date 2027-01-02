@@ -34,7 +34,7 @@ test('split input without double counting cache and never publish prompt text', 
     }, m => { sample = m })({})
     assert.equal(sample.cached, cached > 1000 ? undefined : cached)
     assert.equal(new Set(sample.breakdown.map(r=>r.key)).size, 8)
-    assert.equal(sample.breakdown.reduce((n,r)=>n+r.tokens,0),1037)
+    assert.equal(sample.breakdown.reduce((n,r)=>n+r.tokens,0),1000)
     assert.equal(JSON.stringify(sample).includes('private'), false)
   }
   assert.deepEqual(usageOf({usage:{prompt_tokens:56,prompt_tokens_details:{cached_tokens:0}}}),{input:56,cached:0})

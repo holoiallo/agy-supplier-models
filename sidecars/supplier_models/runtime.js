@@ -1713,6 +1713,7 @@
     const convId = state.requestConversations.get(id) || conversationId()
     const compStop = buttonEl || document.querySelector(`[data-agy-supplier-composer-stop="${safeEscape(id)}"]`)
     if (compStop) compStop.disabled = true
+    nativeMetrics.report(convId, id, 'canceled')
     try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'abort', requestId: id })) } catch {}
     if (!state.stopTimers.has(id)) {
       const timer = setTimeout(() => {
@@ -1956,7 +1957,7 @@
     const key = historyKeyFor(targetConvId)
     const history = readHistory(key)
     const turn = history.find(t => t.id === id)
-    if (!turn) return
+    if (!turn) { nativeMetrics.report(targetConvId, id, 'canceled'); return }
     const live = state.liveTurns.get(id)
     if (live && live.convId === targetConvId) {
       if (live?.turn?.metrics) turn.metrics = live.turn.metrics
@@ -1975,9 +1976,13 @@
       for (const tool of turn.tools) if (tool.status === 'running') tool.status = turn.error ? 'error' : 'stopped'
     }
     writeHistory(history, key)
-    if (targetConvId !== conversationId()) return
-    nativeMetrics.refresh(!turn.pending)
-    syncTurns()
+    const visible = targetConvId === conversationId()
+    if (visible) nativeMetrics.refresh(!turn.pending)
+    const rendered = visible && syncTurns()
+    if (!turn.pending) {
+      const outcome = turn.error ? 'error' : turn.stopped || !rendered || !turn.answer?.trim() ? 'canceled' : 'completed'
+      nativeMetrics.report(targetConvId, id, outcome)
+    }
   }
 
   const SUPPORTED_IMG_MIME_RE = /^image\/(?:png|jpeg|jpg|webp|gif)$/i
@@ -2389,6 +2394,7 @@
       showLandingStatus('原生会话渲染失败，未发送供应商请求。', true)
       return
     }
+    nativeMetrics.report(targetConvId, id, 'started')
     nativeMetrics.refresh()
     if (clearFromComposer) {
       const ed = findEditor(composer) || findEditor()
@@ -2512,7 +2518,12 @@
       if (!live || live.convId !== cid || !state.pending.has(id) || !Number.isSafeInteger(index) || index < 0 || index >= 500) return false
       const list = live.turn.metrics ||= []
       if (index > list.length || !Number.isFinite(sample?.input) || !Number.isFinite(sample?.output)) return false
-      if (index > 0) delete list[index - 1]?.breakdown
+      // Retain the last measured split while a tool follow-up is in flight.
+      if (index > 0) {
+        const prior = list.slice(0, index).findLast(m => m.input > 0 && (!m.estimated || m.inputConfirmed))
+        if (!sample.estimated || sample.inputConfirmed) { if (prior) delete prior.breakdown }
+        if (list[index - 1] !== prior) delete list[index - 1]?.breakdown
+      }
       list[index] = sample
       if (!sample.estimated) flushLiveTurn(id)
       if (cid === conversationId()) nativeMetrics.refresh(false)
