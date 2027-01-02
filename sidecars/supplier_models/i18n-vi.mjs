@@ -1,4 +1,8 @@
 export const VI = {
+  "当前会话分页不可用，已保留输入。请重新打开会话。": "Trang hội thoại không khả dụng. Đã giữ bản nháp. Hãy mở lại cuộc trò chuyện.",
+  "会话轨迹已变化，未发送。请核对当前分支后重试。": "Cuộc trò chuyện đã thay đổi. Chưa gửi. Hãy kiểm tra nhánh hiện tại và thử lại.",
+  "读取完整会话历史超时，已保留输入，请重试。": "Đọc toàn bộ lịch sử quá thời gian. Đã giữ bản nháp. Hãy thử lại.",
+  "无法读取完整会话历史，已保留输入。请检查会话服务。": "Không thể đọc toàn bộ lịch sử. Đã giữ bản nháp. Hãy kiểm tra dịch vụ hội thoại.",
   "执行命令": "Đã chạy lệnh",
   "正在处理": "Đang xử lý",
   " 可用": " khả dụng",

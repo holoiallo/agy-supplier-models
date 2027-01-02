@@ -1,4 +1,8 @@
 export const EN = {
+  "当前会话分页不可用，已保留输入。请重新打开会话。": "Conversation page unavailable. Draft kept. Reopen the conversation.",
+  "会话轨迹已变化，未发送。请核对当前分支后重试。": "Conversation changed. Not sent. Check the current branch and retry.",
+  "读取完整会话历史超时，已保留输入，请重试。": "Loading the full history timed out. Draft kept. Try again.",
+  "无法读取完整会话历史，已保留输入。请检查会话服务。": "Full history unavailable. Draft kept. Check the conversation service.",
   "执行命令": "Ran command",
   "正在处理": "Working",
   " 可用": " available",

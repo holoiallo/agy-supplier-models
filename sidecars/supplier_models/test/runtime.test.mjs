@@ -1646,8 +1646,9 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       const sent = env.bridgeCalls.at(-1).messages
       assert.deepEqual(sent.map(m => m.role), ['user', 'assistant', 'user', 'assistant', 'user'])
       assert.equal(sent[0].content, '创建一个三维微缩场景')
-      assert.match(sent[1].content, /write_file\(src\/scene\.js\)/)
-      assert.match(sent[1].content, /run_command\(npm run build\)/)
+      assert.match(sent[1].content, /write_file \[ok\] -> 写入 src\/scene\.js/)
+      assert.match(sent[1].content, /run_command \[ok\] -> exit=0/)
+      assert.doesNotMatch(sent[1].content, /npm run build/)
       assert.match(sent[1].content, /连接已中断或页面已刷新/)
       assert.equal(sent[2].content, '继续完善材质')
       assert.match(sent[3].content, /响应已达到长度限制/)
@@ -1981,4 +1982,181 @@ it('restores only manually toggled supplier disclosures on native remount and re
   } finally { env.cleanup() }
   assert.equal(disconnected, true)
   assert.equal(handlers.size, 0)
+})
+
+describe('legacy supplier history on a paged native conversation', () => {
+  function fixture() {
+    const env = createHarness()
+    const svc = env.composer.__reactFiber$test.memoizedProps.value
+    const steps = ['userInput', 'mcpTool', 'plannerResponse', 'userInput', 'userInput', 'plannerResponse'].map((kind, i) => ({
+      metadata: { createdAt: { seconds: 10 + i }, executionId: `native-${i}` },
+      step: { case: kind, value: { userResponse: `Q${i}`, response: `A${i}` } },
+    }))
+    const page = { trajectoryId: 'branch', stepsSlice: { startIndex: 4 }, totalStepsLength: 6, stepsInSlice: steps.slice(4) }
+    const base = { conversationId: 'convA', fullyIdle: true, trajectorySlice: page }
+    env.pair.trueState.getState = () => ({ agentState: base })
+    const turns = [
+      { id:'previous', prompt:'old', answer:'old answer', nativeCountAtSend:2, at:12500 },
+      { id:'odd', prompt:'odd count', answer:'middle answer', nativeCountAtSend:3, at:13500 },
+      { id:'recent', prompt:'latest', answer:'latest answer', nativeCountAtSend:5, at:16000, trace:'private trace',
+        tools:[{id:'read', name:'read_file', status:'ok', args:{path:'private path'}}] },
+      { id:'wrong', prompt:'wrong', answer:'wrong branch', trajectoryId:'foreign', nativeCountAtSend:5 },
+      { id:'future', prompt:'future', answer:'future', nativeCountAtSend:99, at:20000 },
+    ]
+    const hydrate = () => env.sandbox.__agySupplierHost.hydrateHistory('convA', [...turns, turns[1]])
+    const users = () => Array.from(env.projected().filter(s => s.step.case === 'userInput'), s => s.step.value.userResponse)
+    return { env, svc, steps, base, turns, hydrate, users, full:{trajectory:{trajectoryId:'branch',steps}} }
+  }
+
+  it('restores the visible tail once, loads earlier turns in order and reuses positions on send', async () => {
+    const { env, svc, steps, base, hydrate, users, full } = fixture()
+    try {
+      let reads = 0
+      svc.getCascadeTrajectory = async () => { reads++; return full }
+      hydrate(); hydrate()
+      await new Promise(r => setImmediate(r))
+      assert.deepEqual(users(), ['odd count','Q4','latest'])
+      assert.equal(reads, 1)
+      assert.equal(env.projected().filter(s => s.step.case === 'mcpTool').length, 1)
+      assert.equal(env.pair.optimisticState.getState().agentState.trajectorySlice.totalStepsLength, 6)
+      assert.ok(!env.allBridgeCalls.some(c => c.type === 'saveHistory'))
+      assert.ok(JSON.parse(env.localStorage.getItem('agySupplierHistory:convA')).every(t => t.nativeStep === undefined))
+      pickFirstSupplierModel(env)
+      await env.sendText('next')
+      const call = env.bridgeCalls.find(c => c.type === 'complete')
+      assert.deepEqual(call.messages.filter(m => m.role === 'user').map(m => m.content), ['Q0','old','Q3\n\nodd count','Q4','latest','next'])
+      assert.doesNotMatch(JSON.stringify(call.messages), /private trace|private path|wrong branch|future/)
+      env.sandbox.__agySupplierHost.complete(call.requestId, 'ok', 'convA')
+      base.trajectorySlice = { ...base.trajectorySlice, stepsSlice:{startIndex:0}, stepsInSlice:steps }
+      hydrate()
+      assert.deepEqual(users(), ['Q0','old','Q3','odd count','Q4','latest','next'])
+    } finally { env.cleanup() }
+  })
+
+  it('uses the same recovered tail for consecutive sends, anchors and official handoff', async () => {
+    const { env, svc, base, hydrate, full } = fixture()
+    try {
+      svc.getCascadeTrajectory = async () => full
+      svc.sendUserCascadeMessage = async payload => payload
+      hydrate()
+      await new Promise(r => setImmediate(r))
+      pickFirstSupplierModel(env)
+      const empty = { ...base.trajectorySlice, stepsSlice: { startIndex: 6 }, stepsInSlice: [] }
+      base.trajectorySlice = empty
+      for (const text of ['first', 'second']) {
+        await env.sendText(text)
+        const call = env.bridgeCalls.filter(c => c.type === 'complete').at(-1)
+        assert.equal(call?.messages.at(-1).content, text)
+        assert.equal(call.messages.filter(m => m.content.includes('latest answer')).length, 1)
+        if (text === 'second') assert.ok(call.messages.some(m => m.content === 'reply first'))
+        env.sandbox.__agySupplierHost.complete(call.requestId, 'reply ' + text, 'convA')
+        const turn = JSON.parse(env.localStorage.getItem('agySupplierHistory:convA')).at(-1)
+        assert.equal(turn.nativeStep, 6)
+        assert.equal(turn.predecessor, 'native-5')
+        assert.equal(turn.trajectoryId, 'branch')
+      }
+      const request = await svc.sendUserCascadeMessage({ cascadeId:'convA', items:[{chunk:{case:'text',value:'continue'}}] })
+      const sections = request.cascadeConfig.plannerConfig.promptSectionCustomizationConfig.appendPromptSections
+      assert.equal(sections.length, 1)
+      assert.match(sections[0].content, /old answer[\s\S]*latest answer[\s\S]*reply second/)
+      assert.equal(empty.stepsInSlice.length, 0)
+      assert.equal(empty.stepsSlice.startIndex, 6)
+    } finally { env.cleanup() }
+  })
+
+  it('accepts an empty cursor during fetch but rejects real branch, predecessor or range changes', async () => {
+    for (const mode of ['empty', 'branch', 'rollback', 'predecessor', 'older', 'failed', 'timeout']) {
+      const { env, svc, base, hydrate, full } = fixture()
+      try {
+        svc.getCascadeTrajectory = async () => full
+        hydrate()
+        await new Promise(r => setImmediate(r))
+        pickFirstSupplierModel(env)
+        if (mode === 'timeout') {
+          const schedule = env.sandbox.setTimeout
+          env.sandbox.setTimeout = (fn, ms) => {
+            if (ms !== 8000) return schedule(fn, ms)
+            env.sandbox.setTimeout = schedule
+            return schedule(fn, 1)
+          }
+        }
+        svc.getCascadeTrajectory = async () => {
+          if (mode === 'timeout') return new Promise(() => {})
+          const page = base.trajectorySlice
+          if (mode === 'failed') throw Error('unavailable')
+          if (mode === 'branch') base.trajectorySlice = { ...page, trajectoryId:'other' }
+          if (mode === 'rollback') base.trajectorySlice = { ...page, totalStepsLength:5, stepsInSlice:page.stepsInSlice.slice(0,1) }
+          if (mode === 'predecessor') base.trajectorySlice = { ...page, stepsInSlice:[page.stepsInSlice[0], {metadata:{executionId:'changed'}}] }
+          if (mode === 'older') base.trajectorySlice = { ...page, stepsSlice:{startIndex:0} }
+          if (mode === 'empty') base.trajectorySlice = { ...page, stepsSlice:{startIndex:7}, stepsInSlice:[] }
+          return full
+        }
+        await env.sendText('kept draft')
+        assert.equal(env.bridgeCalls.filter(c => c.type === 'complete').length, mode === 'empty' ? 1 : 0, mode)
+        if (mode !== 'empty') {
+          assert.equal(env.editor.textContent, 'kept draft')
+          const text = env.doc.querySelector('[data-agy-supplier-status]').textContent
+          const reason = { timeout: /超时|timed out/, failed: /无法读取|history unavailable/, older: /分页|page unavailable/ }
+          assert.match(text, reason[mode] || /轨迹已变化|Conversation changed/)
+        }
+      } finally { env.cleanup() }
+    }
+  })
+
+  it('waits for pending positions on official handoff and does not duplicate the prompt section', async () => {
+    const { env, svc, hydrate, full } = fixture()
+    try {
+      let finish
+      svc.getCascadeTrajectory = () => new Promise(resolve => { finish = resolve })
+      svc.sendUserCascadeMessage = async payload => payload
+      hydrate()
+      const sending = svc.sendUserCascadeMessage({ cascadeId:'convA', items:[{chunk:{case:'text', value:'continue'}}] })
+      finish(full)
+      const response = await sending
+      const sections = response.cascadeConfig.plannerConfig.promptSectionCustomizationConfig.appendPromptSections
+      assert.equal(sections.length, 1)
+      assert.match(sections[0].content, /old answer[\s\S]*middle answer[\s\S]*latest answer/)
+      assert.doesNotMatch(sections[0].content, /private path|private trace|wrong branch|future/)
+    } finally { env.cleanup() }
+  })
+
+  it('ignores late responses after navigation and never guesses from a partial or foreign trajectory', async () => {
+    for (const mode of ['navigate','partial','foreign','failed']) {
+      const { env, svc, full, hydrate } = fixture()
+      try {
+        svc.getCascadeTrajectory = async () => {
+          if (mode === 'failed') throw Error('unavailable')
+          if (mode === 'partial') full.trajectory.steps = full.trajectory.steps.slice(-2)
+          if (mode === 'foreign') full.trajectory.trajectoryId = 'foreign'
+          return full
+        }
+        hydrate()
+        if (mode === 'navigate') env.location.pathname = '/c/convB'
+        await new Promise(r => setImmediate(r))
+        assert.equal(env.projected().length, 0)
+      } finally { env.cleanup() }
+    }
+  })
+})
+
+it('uses timestamp brackets for an odd legacy offset and validates off-page predecessors', async () => {
+  const env = createHarness()
+  try {
+    const steps = ['userInput', 'plannerResponse', 'userInput', 'plannerResponse'].map((kind, i) => ({
+      metadata: { createdAt: { seconds: 10 + i }, executionId: `e${i}` },
+      step: { case: kind, value: { userResponse: `Q${i}`, response: `A${i}` } },
+    }))
+    const base = { conversationId:'convA', fullyIdle:true, trajectorySlice:{ trajectoryId:'t', stepsSlice:{startIndex:2},
+      totalStepsLength:4, stepsInSlice:steps.slice(2) } }
+    env.pair.trueState.getState = () => ({agentState:base})
+    env.composer.__reactFiber$test.memoizedProps.value.getCascadeTrajectory = async () => ({trajectory:{trajectoryId:'t',steps}})
+    env.sandbox.__agySupplierHost.hydrateHistory('convA', [
+      {id:'old', prompt:'legacy', answer:'answer', at:11500, nativeCountAtSend:3},
+      {id:'new', prompt:'anchored', answer:'answer', at:11600, nativeStep:2, predecessor:'e1'},
+      {id:'stale', prompt:'invalid', at:11700, nativeStep:2, predecessor:'reverted'},
+      {id:'unknown', prompt:'ambiguous', nativeCountAtSend:3},
+    ])
+    await new Promise(r => setImmediate(r))
+    assert.deepEqual(Array.from(env.projected().filter(s => s.step.case === 'userInput'), s => s.step.value.userResponse), ['legacy','anchored','Q2'])
+  } finally { env.cleanup() }
 })

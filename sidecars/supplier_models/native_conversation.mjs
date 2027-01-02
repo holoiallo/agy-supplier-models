@@ -1,5 +1,5 @@
 // Serialized into the renderer by i18n.mjs. Keep this factory self-contained.
-export function createNativeConversation({ composer, service, conversationId, history, redact, refresh }) {
+export function createNativeConversation({ composer, service, conversationId, history, dialogFromSteps, redact, refresh }) {
   let binding, hook, disposed = false
   const stats = { requests: 0, attached: 0, failures: 0 }
   // Reserve a display-only range. Native grouping uses source step indices;
@@ -26,7 +26,12 @@ export function createNativeConversation({ composer, service, conversationId, hi
 
   // A history flush deserializes turns again. Keep unchanged native objects
   // across flushes, but never share them between conversation bindings.
-  function displaySlice(raw) {
+  // Display, send validation, anchoring and handoff must all use the same
+  // native tail. An optimistic projection is never a backend cursor.
+  function effectiveSlice(pair, base = pair?.trueState.getState()?.agentState) {
+    if (disposed || !pair || base?.conversationId !== conversationId()) return
+    const raw = base.trajectorySlice
+    if (!Array.isArray(raw?.stepsInSlice)) return
     const start = raw.stepsSlice?.startIndex
     const total = raw.totalStepsLength
     const size = raw.stepsInSlice.length
@@ -36,7 +41,8 @@ export function createNativeConversation({ composer, service, conversationId, hi
     // valid older page as the tail, or write projected offsets to trueState.
     if (start < total) return
     if (total) {
-      const prior = binding?.slice
+      if (binding?.pair !== pair || binding.id !== base.conversationId) return
+      const prior = binding.slice
       if (!raw.trajectoryId || prior?.trajectoryId !== raw.trajectoryId || prior.totalStepsLength !== total || size) return
       return prior
     }
@@ -325,12 +331,127 @@ export function createNativeConversation({ composer, service, conversationId, hi
     if (owned && pair.optimisticState.getState() === owned) pair.optimisticState.setState(undefined)
   }
 
-  function compatible(turn, slice) {
+  function compatible(turn, slice, index) {
     if (turn.trajectoryId && turn.trajectoryId !== slice.trajectoryId) return false
     if (!Number.isInteger(turn.nativeStep)) return true
     if (turn.nativeStep > slice.totalStepsLength) return false
     const prev = slice.stepsInSlice[turn.nativeStep - slice.stepsSlice.startIndex - 1]
-    return !prev || !turn.predecessor || prev.metadata?.executionId === turn.predecessor
+    if (!turn.predecessor) return true
+    const predecessor = prev?.metadata?.executionId ?? index?.executions[turn.nativeStep - 1]
+    return predecessor === turn.predecessor
+  }
+
+  // Old clients counted visible dialogue messages, not tool steps or pairs.
+  // Keep only boundaries and execution IDs for rendering; never persist inferred anchors.
+  function indexDialog(steps, start = 0) {
+    const boundaries = []
+    const messages = dialogFromSteps(steps, boundaries, start)
+    const end = start + steps.length
+    const byCount = new Map()
+    for (const { at, count } of [...boundaries, { at: end, count: messages.length }]) {
+      if (!byCount.has(count)) byCount.set(count, [])
+      byCount.get(count).push(at)
+    }
+    const timed = boundaries.length > 0 && boundaries.every((b, i) =>
+      b.time > 0 && (!i || boundaries[i - 1].time < b.time))
+    const executions = start ? [] : steps.map(step => step.metadata?.executionId)
+    return { messages, index: { boundaries, byCount, timed, start, end, executions, count: messages.length } }
+  }
+
+  function locate(turn, index) {
+    if (Number.isInteger(turn.nativeStep)) return turn.nativeStep
+    if (!index || index.start) return
+    const { boundaries, byCount, end, count, timed } = index
+    const n = turn.nativeCountAtSend
+    if (!end) return n == null || n === 0 ? 0 : undefined
+    const matches = byCount.get(n)
+    if (matches?.length === 1) return matches[0]
+    // Message counts can straddle an unanswered prompt or a DOM-only row.
+    // Accept a timestamp only if it brackets the same boundary (±1 message).
+    if (!timed || !(turn.at > 0) || n > count) return
+    const next = boundaries.find(b => b.time > turn.at) ?? { at: end, count }
+    if (matches) return matches.includes(next.at) ? next.at : undefined
+    if (n == null || (Number.isSafeInteger(n) && n >= 0 && Math.abs(next.count - n) === 1)) return next.at
+  }
+
+  function positions(turns, slice, index, forMessages = false) {
+    const seen = new Set(), ordered = []
+    for (const turn of turns) {
+      if (!turn.id || seen.has(turn.id) || !compatible(turn, slice, index)) continue
+      const at = locate(turn, index)
+      if (at == null || at < 0) continue
+      seen.add(turn.id)
+      const count = forMessages ? index.boundaries.find(b => b.at >= at)?.count ?? index.count : undefined
+      ordered.push({ turn, at, count })
+    }
+    return ordered.sort((a, b) => a.at - b.at || (a.turn.at || 0) - (b.turn.at || 0))
+  }
+
+  function sameTrajectory(a, b) {
+    return a && b && a.trajectoryId === b.trajectoryId && a.totalStepsLength === b.totalStepsLength &&
+      a.stepsInSlice.at(-1)?.metadata?.executionId === b.stepsInSlice.at(-1)?.metadata?.executionId
+  }
+
+  async function fetchDialog(cid, slice) {
+    let timer
+    try {
+      const svc = service()
+      if (!svc?.getCascadeTrajectory) return { error: 'unavailable' }
+      const response = await Promise.race([svc.getCascadeTrajectory({ cascadeId: cid }),
+        new Promise(resolve => { timer = setTimeout(() => resolve(null), 8000) })])
+      if (response === null) return { error: 'timeout' }
+      const full = response?.trajectory
+      if (!Array.isArray(full?.steps)) return { error: 'unavailable' }
+      if (full.steps.length !== slice.totalStepsLength ||
+          (slice.trajectoryId && full.trajectoryId !== slice.trajectoryId)) return { error: 'changed' }
+      const tail = slice.stepsInSlice.at(-1)?.metadata?.executionId
+      if (tail && tail !== full.steps.at(-1)?.metadata?.executionId) return { error: 'changed' }
+      return indexDialog(full.steps)
+    } catch { return { error: 'unavailable' } } finally { clearTimeout(timer) }
+  }
+
+  function prepareIndex(owner, slice, turns) {
+    if (!sameTrajectory(owner.slice, slice)) {
+      owner.index = owner.loading = undefined
+      owner.retryAt = 0
+    }
+    owner.slice = slice
+    const start = slice.stepsSlice.startIndex
+    if (owner.index || !turns.some(t => !Number.isInteger(t.nativeStep) || (t.predecessor && t.nativeStep <= start))) return
+    if (!start) {
+      owner.loading = undefined
+      owner.index = indexDialog(slice.stepsInSlice).index
+      return
+    }
+    if (owner.loading || Date.now() < owner.retryAt) return
+    const pending = fetchDialog(owner.id, slice)
+    owner.loading = pending
+    pending.then(result => {
+      if (binding !== owner || owner.loading !== pending) return
+      owner.loading = undefined
+      if (owner.id !== conversationId()) return
+      if (result.error) { owner.retryAt = Date.now() + 30000; return }
+      owner.index = result.index
+      refresh()
+    })
+  }
+
+  async function dialog() {
+    const cid = conversationId(), pair = resolve()
+    const slice = effectiveSlice(pair)
+    if (!slice) return { error: 'page' }
+    const pending = binding?.pair === pair && sameTrajectory(binding.slice, slice) && binding.loading
+    const full = slice.stepsSlice.startIndex ? await (pending || fetchDialog(cid, slice)) : indexDialog(slice.stepsInSlice)
+    if (disposed || conversationId() !== cid || pair !== resolve()) return { error: 'changed' }
+    const current = effectiveSlice(pair)
+    if (!current) return { error: 'page' }
+    if (!sameTrajectory(slice, current)) return { error: 'changed' }
+    if (full.error) return full
+    if (binding?.pair === pair && sameTrajectory(binding.slice, slice) && !binding.index) {
+      binding.index = full.index
+      refresh()
+    }
+    return { pair, slice, messages: full.messages, positions: positions(history(), slice, full.index, true) }
   }
 
   function sync(turns, force = false, sent = false) {
@@ -339,7 +460,7 @@ export function createNativeConversation({ composer, service, conversationId, hi
     if (pair !== binding?.pair || (binding && binding.id !== conversationId())) release()
     if (!pair) return false
     const base = pair.trueState.getState().agentState
-    const slice = displaySlice(base.trajectorySlice)
+    const slice = effectiveSlice(pair, base)
     const start = slice?.stepsSlice.startIndex
     const current = pair.optimisticState.getState()
     if (current && current !== binding?.owned) { release(); return false }
@@ -354,23 +475,14 @@ export function createNativeConversation({ composer, service, conversationId, hi
       })) }
       binding.stopDisclosures = trackDisclosures(binding)
     }
+    prepareIndex(binding, slice, turns)
     if (!force && binding.base === base && current === binding.owned && binding.owned) return true
-    binding.slice = slice
     const buckets = new Map()
     const native = slice.stepsInSlice
     const seen = new Set()
     let nextIndex = displayBase, request
-    for (const turn of turns) {
-      if (!turn.id || seen.has(turn.id) || !compatible(turn, slice)) continue
+    for (const { turn, at } of positions(turns, slice, binding.index)) {
       seen.add(turn.id)
-      let at = turn.nativeStep
-      if (!Number.isInteger(at)) {
-        // Legacy history counts dialogue messages, not raw tool steps.
-        if (start) continue
-        let users = Math.ceil((turn.nativeCountAtSend ?? Infinity) / 2)
-        at = native.findIndex(step => step.step?.case === 'userInput' && users-- === 0)
-        if (at < 0) at = native.length
-      }
       const firstIndex = nextIndex
       nextIndex += 2 + (turn.steps?.length || 0) + (turn.tools?.length || 0)
       if (at < start) continue
@@ -379,7 +491,14 @@ export function createNativeConversation({ composer, service, conversationId, hi
       buckets.get(at).push(...stepsFor(turn, bindings(), firstIndex))
     }
     for (const id of binding.cache.keys()) if (!seen.has(id)) binding.cache.delete(id)
-    if (!buckets.size) { release(); return true }
+    if (!buckets.size) {
+      // Keep the subscription and in-flight index alive even if all old turns
+      // precede this page. Never move an earlier turn to the visible tail.
+      const prior = binding.owned
+      binding.owned = undefined
+      if (prior && current === prior) pair.optimisticState.setState(undefined)
+      return true
+    }
     const stepsInSlice = []
     for (let i = 0; i <= native.length; i++) {
       if (buckets.has(start + i)) stepsInSlice.push(...buckets.get(start + i))
@@ -399,9 +518,10 @@ export function createNativeConversation({ composer, service, conversationId, hi
     return true
   }
 
-  function anchor() {
-    const slice = resolve()?.trueState.getState().agentState.trajectorySlice
-    if (!slice) return
+  function anchor(snapshot) {
+    const pair = resolve()
+    const slice = effectiveSlice(pair)
+    if (snapshot.pair !== pair || !sameTrajectory(snapshot.slice, slice)) return
     return { trajectoryId: slice.trajectoryId, nativeStep: slice.totalStepsLength,
       predecessor: slice.stepsInSlice.at(-1)?.metadata?.executionId }
   }
@@ -410,7 +530,8 @@ export function createNativeConversation({ composer, service, conversationId, hi
   function handoff(payload) {
     if (disposed || payload?.cascadeId !== conversationId() || !payload.items?.some(x => x.chunk?.case === 'text') ||
         globalThis.__agyNativeAdapter?.isAutoCommitConversation?.(payload.cascadeId)) return payload
-    const slice = resolve()?.trueState.getState().agentState.trajectorySlice
+    const pair = resolve()
+    const slice = effectiveSlice(pair)
     if (!slice) return payload
     const cfg = payload.cascadeConfig || {}
     const planner = cfg.plannerConfig || {}
@@ -418,8 +539,10 @@ export function createNativeConversation({ composer, service, conversationId, hi
     const title = 'supplier_conversation_history'
     const entries = []
     let budget = 11700
-    for (const turn of history().slice().reverse()) {
-      if (turn.pending || !compatible(turn, slice)) continue
+    const cached = binding?.pair === pair && binding.id === payload.cascadeId && sameTrajectory(binding.slice, slice) ? binding.index : null
+    const index = cached ?? (!slice.stepsSlice.startIndex ? indexDialog(slice.stepsInSlice).index : null)
+    for (const { turn } of positions(history(), slice, index).reverse()) {
+      if (turn.pending) continue
       const entry = JSON.stringify({ question: redact(turn.prompt), answer: redact(String(turn.answer || '').slice(-4000)),
         status: turn.error ? 'failed' : turn.stopped ? 'stopped' : 'complete',
         tools: turn.tools?.slice(-12).map(x => [x.name, x.status]) })
@@ -452,6 +575,16 @@ export function createNativeConversation({ composer, service, conversationId, hi
         if (!next.active || next.wrapped !== wrapped || payload?.cascadeId !== conversationId()) {
           return original.call(this, payload, ...args)
         }
+        const owner = binding
+        if (owner?.loading && owner.id === payload.cascadeId) {
+          return owner.loading.then(() => {
+            if (disposed || binding !== owner || conversationId() !== owner.id) return original.call(this, payload, ...args)
+            return forward.call(this, payload, ...args)
+          })
+        }
+        return forward.call(this, payload, ...args)
+      }
+      function forward(payload, ...args) {
         stats.requests++
         let request = payload
         try { request = handoff(payload) } catch {
@@ -493,5 +626,5 @@ export function createNativeConversation({ composer, service, conversationId, hi
     }
     return false
   }
-  return { sync, anchor, connect, compatible, isDisplayAction, stats, dispose() { disposed = true; detach(); release() } }
+  return { sync, anchor, connect, dialog, isDisplayAction, stats, dispose() { disposed = true; detach(); release() } }
 }

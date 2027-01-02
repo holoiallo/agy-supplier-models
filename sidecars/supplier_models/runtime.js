@@ -210,7 +210,7 @@
       .join('\n')
       .trim()
   }
-  function dialogFromSteps(steps) {
+  function dialogFromSteps(steps, boundaries, start = 0) {
     if (!Array.isArray(steps) || !steps.length) return []
     const messages = []
     let pendingUser = ''
@@ -222,11 +222,14 @@
       pendingUser = ''
       lastAnswer = ''
     }
-    for (const step of steps) {
+    for (const [index, step] of steps.entries()) {
       const kind = step?.step?.case
       const value = step?.step?.value
       if (kind === 'userInput') {
         flush()
+        const time = step.metadata?.createdAt
+        boundaries?.push({ at: start + index, count: messages.length,
+          time: Number(time?.seconds || 0) * 1000 + Math.floor((time?.nanos || 0) / 1e6) })
         pendingUser = userStepText(value)
       } else if (kind === 'plannerResponse' && pendingUser) {
         const text = String(value?.modifiedResponse || value?.response || '').trim()
@@ -238,21 +241,6 @@
   }
   function collectNativeDialog() {
     return dialogFromSteps(nativeAgentState()?.trajectorySlice?.stepsInSlice)
-  }
-  async function collectNativeDialogFull() {
-    const local = collectNativeDialog()
-    if (conversationId() === '/') return local
-    const service = nativeService()
-    if (typeof service?.getCascadeTrajectory !== 'function') return local
-    try {
-      const response = await service.getCascadeTrajectory({ cascadeId: conversationId() })
-      const steps = response?.trajectory?.steps
-      const full = dialogFromSteps(steps)
-      return full.length >= local.length ? full : local
-    } catch {
-      return local
-    }
-
   }
 
   function normalizeWorkspaceUri(raw) {
@@ -1751,7 +1739,7 @@
     history: () => activeHistory?.key === historyKey() ? activeHistory.turns : readHistory() })
 
   const nativeConversation = createNativeConversation({
-    composer: findComposer, service: nativeService, conversationId, history: readHistory,
+    composer: findComposer, service: nativeService, conversationId, history: readHistory, dialogFromSteps,
     redact: redactToolText, refresh: () => syncTurns(true),
   })
   function syncTurns(force = true, sent = false) {
@@ -1815,12 +1803,9 @@
     const omitted = Math.max(0, tools.length - MAX_ITEMS)
     const slice = omitted ? tools.slice(-MAX_ITEMS) : tools
     const lines = slice.map(item => {
-      const args = item?.args && typeof item.args === 'object' ? item.args : {}
-      const hint = args.path || args.command || args.query || args.url || args.pattern || ''
-      const shortHint = hint ? `(${String(hint).slice(0, 80)})` : ''
       const status = item?.status ? ` [${item.status}]` : ''
-      const summary = item?.summary ? ` -> ${String(item.summary).slice(0, 80)}` : ''
-      return `- ${item?.name || 'tool'}${shortHint}${status}${summary}`
+      const summary = item?.summary ? ` -> ${redactToolText(item.summary).slice(0, 80)}` : ''
+      return `- ${item?.name || 'tool'}${status}${summary}`
     })
     const header = omitted
       ? `[已执行工具步骤 (共 ${tools.length} 步，省略前 ${omitted} 步)]`
@@ -1839,25 +1824,13 @@
     return parts.join('\n\n').trim()
   }
 
-  function collectContext(prompt, native, anchor) {
-    const slice = nativeAgentState()?.trajectorySlice
-    const validTurns = readHistory()
-      .filter(t => (slice ? nativeConversation.compatible(t, slice) : !t.trajectoryId || t.trajectoryId === anchor.trajectoryId) && !t.pending && String(t.prompt || '').trim() && (
-        Boolean(String(t.answer || '').trim())
-        || (Array.isArray(t.tools) && t.tools.length > 0)
-        || Boolean(t.error)
-      ))
-
+  function collectContext(prompt, { messages: native, positions }) {
     const buckets = new Map()
-    const tailTurns = []
-    for (const turn of validTurns) {
-      if (typeof turn.nativeCountAtSend === 'number' && turn.nativeCountAtSend >= 0 && turn.nativeCountAtSend <= native.length) {
-        const idx = turn.nativeCountAtSend
-        if (!buckets.has(idx)) buckets.set(idx, [])
-        buckets.get(idx).push(turn)
-      } else {
-        tailTurns.push(turn)
-      }
+    for (const { turn, count } of positions) {
+      if (turn.pending || !String(turn.prompt || '').trim() ||
+          !(String(turn.answer || '').trim() || turn.tools?.length || turn.error)) continue
+      if (!buckets.has(count)) buckets.set(count, [])
+      buckets.get(count).push(turn)
     }
 
     const interleaved = []
@@ -1871,12 +1844,6 @@
         }
       }
       if (i < native.length) interleaved.push(native[i])
-    }
-    for (const t of tailTurns) {
-      const assistantContent = buildTurnAssistantContext(t)
-      if (!assistantContent) continue
-      interleaved.push({ role: 'user', content: t.prompt })
-      interleaved.push({ role: 'assistant', content: assistantContent })
     }
     interleaved.push({ role: 'user', content: prompt })
 
@@ -2281,6 +2248,16 @@
     return { images, imageUris, hasUnsupported }
   }
 
+  function showHistoryError(code) {
+    const messages = {
+      page: t("当前会话分页不可用，已保留输入。请重新打开会话。"),
+      changed: t("会话轨迹已变化，未发送。请核对当前分支后重试。"),
+      timeout: t("读取完整会话历史超时，已保留输入，请重试。"),
+      unavailable: t("无法读取完整会话历史，已保留输入。请检查会话服务。"),
+    }
+    showLandingStatus(messages[code] || messages.unavailable, true)
+  }
+
   async function dispatchPrompt(prompt, selected, reasoning, { clearFromComposer = false, composer: explicitComposer = null, images: presetImages = null } = {}) {
     const composer = explicitComposer || findComposer()
     const extracted = Array.isArray(presetImages)
@@ -2350,13 +2327,15 @@
       state.creating = false
     }
 
-    const nativeSnapshot = await collectNativeDialogFull()
-    if (conversationId() !== targetConvId || !syncTurns(false) || activePendingForConversation()) return
-    const anchor = nativeConversation.anchor()
-    if (!anchor) return
+    const nativeSnapshot = await nativeConversation.dialog()
+    if (conversationId() !== targetConvId) return
+    if (nativeSnapshot.error) return showHistoryError(nativeSnapshot.error)
+    if (!syncTurns(false) || activePendingForConversation()) return showHistoryError('changed')
+    const anchor = nativeConversation.anchor(nativeSnapshot)
+    if (!anchor) return showHistoryError('changed')
     const key = historyKeyFor(targetConvId)
     const history = readHistory(key)
-    if (!landing && nativeSnapshot.length === 0 && history.length === 0 && !isLandingRoute(targetConvId)) {
+    if (!landing && nativeSnapshot.messages.length === 0 && history.length === 0 && !isLandingRoute(targetConvId)) {
       const title = String(prompt || '').replace(/\s+/g, ' ').trim().slice(0, 60)
       const svc = nativeService(composer)
       if (title && typeof svc?.updateConversationAnnotations === 'function') {
@@ -2377,7 +2356,7 @@
       answer: '',
       at: now,
       ...anchor,
-      nativeCountAtSend: nativeSnapshot.length,
+      nativeCountAtSend: nativeSnapshot.messages.length,
       pending: true,
     }
     history.push(turn)
@@ -2414,7 +2393,7 @@
       updateTurn(id, { pending: false, answer: '', error: '供应商标记桥未连接，请重启 Antigravity 让插件 sidecar 完成注入。' }, targetConvId)
       return
     }
-    const contextMessages = collectContext(prompt, nativeSnapshot, anchor)
+    const contextMessages = collectContext(prompt, nativeSnapshot)
     if (totalImages && !prompt) {
       contextMessages.push({ role: 'user', content: '', ...(images.length ? { images } : {}) })
     } else if (images.length && contextMessages.length) {
@@ -2543,7 +2522,14 @@
         if (!lt || typeof lt !== 'object' || !lt.id) continue
         const prev = byId.get(lt.id)
         if (!prev || lt.pending || (!prev.answer && lt.answer) || String(lt.answer || '').length >= String(prev.answer || '').length) {
-          byId.set(lt.id, lt)
+          const mergedTurn = { ...prev, ...lt }
+          // An older browser cache must not erase a validated disk anchor.
+          if (Number.isInteger(prev?.nativeStep) && !Number.isInteger(lt.nativeStep)) {
+            mergedTurn.nativeStep = prev.nativeStep
+            mergedTurn.trajectoryId = prev.trajectoryId
+            mergedTurn.predecessor = prev.predecessor
+          }
+          byId.set(lt.id, mergedTurn)
         }
       }
       const merged = [...byId.values()].sort((a, b) => Number(a.at || 0) - Number(b.at || 0))
