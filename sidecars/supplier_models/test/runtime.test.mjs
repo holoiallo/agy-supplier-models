@@ -711,7 +711,8 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     emit(1, 'b', 'running')
     assert.equal(env.projected()[0], first)
     assert.equal(env.projected().at(-3), running)
-    assert.equal(env.pair.optimisticState.getState().agentState.trajectorySlice.totalStepsLength, 0)
+    assert.equal(env.pair.optimisticState.getState().agentState.trajectorySlice.totalStepsLength, env.projected().length)
+    assert.equal(env.pair.trueState.getState().agentState.trajectorySlice.totalStepsLength, 0)
     emit(1, 'b', 'ok')
     emit(1, 'a', 'ok')
     host.reasoning(id, 'summary two', 'convA')
@@ -1713,7 +1714,7 @@ describe('native history boundaries', () => {
       host.metrics(id, 'convA', 0, {input: 100, output: 10, generation: 500, tps: 20, estimated: true})
       assert.equal(snapshot('convA').contextWindow.estimated, true)
       host.metrics(id, 'convA', 0, {input: 120, output: 10, generation: 500, tps: 20})
-      host.metrics(id, 'convA', 1, {input: 250, output: 40, generation: 1000, tps: 40, cached: 200,
+      host.metrics(id, 'convA', 1, {input: 250, output: 40, generation: 1000, tps: 40, cached: 200, responseModel: 'actual-v1',
         breakdown: [{key:'tools',label:'read_file',tokens:100},{key:'messages',label:'用户输入',tokens:150},
           {key:'messages',label:'本次输出',tokens:40},{key:'messages',label:'invalid',tokens:99}]})
       host.complete(id, 'answer', 'convA')
@@ -1729,6 +1730,12 @@ describe('native history boundaries', () => {
         assert.equal(data.contextWindow.inputTokens, 50)
         assert.equal(data.contextWindow.categories.every(c => c.estimated), true)
         assert.equal(data.contextWindow.categories.find(c=>c.key==='messages').children.length, 1)
+        assert.equal(data.requests.length, 2)
+        assert.equal(data.requests[0].cacheReadTokens, undefined)
+        assert.equal(data.requests[1].inputTokens, 50)
+        assert.equal(data.requests[1].responseModel, 'actual-v1')
+        assert.equal(data.telemetry.partialCoverage, false)
+        assert.equal(data.telemetry.cachePartialCoverage, true)
         assert.equal(data.telemetry.totalTokens, 420)
         assert.equal(data.telemetry.latestTps, 40)
         assert.equal(data.telemetry.tps, 33.3)
@@ -1785,19 +1792,42 @@ describe('native history boundaries', () => {
       events.scroll(); paint()
       assert.equal(thread.scrollTop, 1100)
       assert.equal(following(), true)
-      events.click({ target: { closest: () => true } })
+      thread.getBoundingClientRect = () => ({ top: 10 })
+      let y = 1200
+      const tool = { isConnected: true, matches: () => false, getBoundingClientRect: () => ({ top: y - thread.scrollTop }) }
+      const target = { closest: () => tool }
+      events.click({ target, isTrusted: false })
+      assert.equal(following(), true)
+      events.click({ target, isTrusted: true })
       thread.scrollHeight = 1300
       resize(); paint()
       assert.equal(thread.scrollTop, 1100)
       assert.equal(following(), false)
-      const clickArrow = parentElement => arrowClick({ target: { closest: selector =>
-        selector === 'button.agy-scroll-bottom' ? { parentElement } : null } })
+      y += 45
+      resize(); paint()
+      assert.equal(thread.scrollTop, 1145)
+      const clickArrow = (parentElement, side = 'bottom-4') => arrowClick({ target: { closest: selector =>
+        selector === 'button.agy-scroll-bottom' ? { parentElement, classList: { contains: c => c === side } } : null } })
       clickArrow(thread)
       assert.equal(following(), false)
       clickArrow(view)
       paint()
       assert.equal(following(), true)
       assert.equal(thread.scrollTop, 1200)
+      clickArrow(view, 'top-4'); paint()
+      assert.equal(following(), false)
+      thread.scrollTop = 10
+      events.scroll(); paint()
+      assert.equal(thread.scrollTop, 10)
+      sandbox.__agySupplierHost.complete(env.bridgeCalls[0].requestId, 'done', 'convA')
+      paint()
+      assert.equal(thread.scrollTop, 10)
+      clickArrow(view); paint()
+      for (const height of [1550, 1700, 1670]) {
+        thread.scrollHeight = height
+        resize(); paint()
+        assert.ok(Math.abs(height - thread.clientHeight - thread.scrollTop) <= 2)
+      }
       events.wheel({ deltaY: 100 })
       thread.scrollTop = 1190
       events.scroll()
@@ -1821,7 +1851,7 @@ describe('native history boundaries', () => {
       env.sandbox.__agySupplierHost.hydrateHistory('convA', turns)
       const slice = env.pair.optimisticState.getState().agentState.trajectorySlice
       assert.equal(slice.stepsSlice.startIndex, 0)
-      assert.equal(slice.totalStepsLength, 0)
+      assert.equal(slice.totalStepsLength, 43)
       assert.equal(slice.stepsInSlice.length, 43)
       assert.equal(raw.stepsSlice.startIndex, 43)
       assert.equal(raw.totalStepsLength, 0)
@@ -1849,7 +1879,8 @@ describe('native history boundaries', () => {
       env.sandbox.__agySupplierHost.hydrateHistory('convA', [...turns, turns[119]])
       assert.equal(env.projected().length, 59)
       const projectedPage = env.pair.optimisticState.getState().agentState.trajectorySlice
-      assert.equal(projectedPage.totalStepsLength, 119)
+      assert.equal(projectedPage.totalStepsLength, 159)
+      assert.equal(base.trajectorySlice.totalStepsLength, 119)
       assert.equal(projectedPage.stepsSlice.startIndex, 100)
       base.trajectorySlice.stepsSlice.startIndex = 0
       base.trajectorySlice.stepsInSlice = Array.from({ length: 119 }, () => ({ type: 15 }))
@@ -1933,55 +1964,34 @@ it('reports only live turn IDs and terminal outcomes through optional activity v
   assert.deepEqual(events, [['dispose']])
 })
 
-it('restores only manually toggled supplier disclosures on native remount and releases observers', async () => {
+it('keeps native turn keys inside the render range without replaying disclosure clicks', async () => {
   const env = createHarness()
-  const { sandbox, view, composer } = env
-  const handlers = new Map()
-  let observe, disconnected = false
-  view.appendChild(composer)
-  view.addEventListener = (type, fn) => handlers.set(type, fn)
-  view.removeEventListener = type => handlers.delete(type)
-  sandbox.MutationObserver = class {
-    constructor(fn) { this.fn = fn }
-    observe(target) { if (target === view) observe = this.fn }
-    disconnect() { if (observe === this.fn) disconnected = true }
-  }
   try {
-    pickFirstSupplierModel(env)
-    await env.sendText('inspect')
-    const id = env.bridgeCalls[0].requestId
-    sandbox.__agySupplierHost.toolEvent(id, { id: 'a', round: 1, name: 'read_file', status: 'running' }, 'convA')
-    const step = env.projected().find(s => s.step.case === 'mcpTool')
-    const button = (kind, expanded = false, data = step) => ({
-      nodeType: 1, isConnected: true, expanded, clicks: 0,
-      __reactFiber$test: { memoizedProps: { segment: { steps: [data] }, steps: [data], step: data } },
-      matches: sel => sel.includes(kind), closest() { return this }, querySelectorAll: () => [],
-      getAttribute() { return String(this.expanded) }, click() { this.expanded = !this.expanded; this.clicks++ },
-    })
-    const mount = (...addedNodes) => observe([{ addedNodes }])
-    for (const kind of ['worked-for-collapsible', 'tool-group-collapsible', 'mcp-tool-step']) {
-      const toggle = target => handlers.get('click')({ type: 'click', target, isTrusted: true })
-      const old = button(kind)
-      toggle(old)
-      const replacement = button(kind)
-      mount(replacement); mount(replacement)
-      assert.equal(replacement.clicks, 1)
-      assert.equal(replacement.expanded, true)
-      const native = button(kind, false, { ...step, metadata: { ...step.metadata, sourceTrajectoryStepInfo: { trajectoryId: 'native' } } })
-      mount(native)
-      assert.equal(native.clicks, 0)
-      toggle(replacement)
-      const collapsed = button(kind, true)
-      mount(collapsed)
-      assert.equal(collapsed.expanded, false)
+    const raw = { trajectoryId: 'branch', stepsSlice: { startIndex: 3677, endIndexExclusive: 3722 },
+      totalStepsLength: 3722, stepsInSlice: Array.from({ length: 45 }, () => ({ type: 15 })) }
+    const base = { conversationId: 'convA', fullyIdle: true, trajectorySlice: raw }
+    env.pair.trueState.getState = () => ({ agentState: base })
+    const host = env.sandbox.__agySupplierHost
+    const turns = Array.from({ length: 4 }, (_, i) => ({ id: `t${i}`, nativeStep: 3722, prompt: 'q', answer: 'a',
+      steps: [{ answerEnd: 0, end: 3 }], tools: Array.from({ length: 81 }, (_, j) => ({ name: 'read', id: `${j}` })) }))
+    host.hydrateHistory('convA', turns)
+    const first = env.projected().slice(45)
+    assert.equal(first.length, 332)
+    base.trajectorySlice = { ...raw, stepsSlice: { startIndex: 3722 }, stepsInSlice: [] }
+    for (let i = 0; i < 12; i++) {
+      host.hydrateHistory('convA', [])
+      const view = env.pair.optimisticState.getState().agentState.trajectorySlice
+      assert.equal(view.totalStepsLength, 4054)
+      assert.equal(view.stepsSlice.endIndexExclusive, 4054)
+      assert.equal(raw.stepsSlice.endIndexExclusive, 3722)
+      assert.equal(base.trajectorySlice.totalStepsLength, 3722)
+      assert.equal(view.stepsInSlice.length, 377)
+      first.forEach((step, j) => {
+        assert.equal(view.stepsInSlice[45 + j], step)
+        assert.equal(step.metadata.sourceTrajectoryStepInfo.stepIndex, 3722 + j)
+      })
     }
-    env.location.pathname = '/c/convB'
-    const foreign = button('worked-for-collapsible', true)
-    mount(foreign)
-    assert.equal(foreign.clicks, 0)
   } finally { env.cleanup() }
-  assert.equal(disconnected, true)
-  assert.equal(handlers.size, 0)
 })
 
 describe('legacy supplier history on a paged native conversation', () => {
@@ -2018,7 +2028,8 @@ describe('legacy supplier history on a paged native conversation', () => {
       assert.deepEqual(users(), ['odd count','Q4','latest'])
       assert.equal(reads, 1)
       assert.equal(env.projected().filter(s => s.step.case === 'mcpTool').length, 1)
-      assert.equal(env.pair.optimisticState.getState().agentState.trajectorySlice.totalStepsLength, 6)
+      assert.equal(env.pair.optimisticState.getState().agentState.trajectorySlice.totalStepsLength, 4 + env.projected().length)
+      assert.equal(base.trajectorySlice.totalStepsLength, 6)
       assert.ok(!env.allBridgeCalls.some(c => c.type === 'saveHistory'))
       assert.ok(JSON.parse(env.localStorage.getItem('agySupplierHistory:convA')).every(t => t.nativeStep === undefined))
       pickFirstSupplierModel(env)

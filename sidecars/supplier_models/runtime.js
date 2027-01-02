@@ -763,7 +763,7 @@
     const style = document.createElement('style')
     style.id = 'agy-supplier-style'
     style.textContent = `
-      [data-agy-supplier-following] > button.agy-scroll-bottom{visibility:hidden!important;opacity:0!important;pointer-events:none!important;transition:none!important}
+      [data-agy-supplier-following] > button.agy-scroll-bottom.bottom-4{visibility:hidden!important;opacity:0!important;pointer-events:none!important;transition:none!important}
       [data-agy-supplier-active="true"]{font-size:0!important;gap:0!important}
       [data-agy-supplier-active="true"] > *:not(.agy-supplier-selected-label){display:none!important}
       [data-agy-supplier-mix-on="true"]:not([data-agy-supplier-active="true"]){position:relative}
@@ -2640,7 +2640,9 @@
       touchWatchdog(requestId, targetConvId)
       const live = state.liveTurns.get(requestId)
       if (statusText && live && !live.turn.answer) {
-        live.turn.progress = diagnostic(statusText)
+        const progress = diagnostic(statusText)
+        if (live.turn.progress === progress) return true
+        live.turn.progress = progress
         queueStreamPaint(requestId, live)
       }
       return true

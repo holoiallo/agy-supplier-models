@@ -70,6 +70,19 @@ test('measured input survives provisional tool and turn updates, never carries s
   assert.equal(read().telemetry.cacheSampleInputTokens,1400)
   state.selected={ref:'test::beta'}
   assert.equal(read().contextWindow,undefined)
+  assert.deepEqual(read().telemetry,{})
+  state.selected={ref:'other::alpha'}
+  assert.deepEqual(read().telemetry,{})
+  rows.push({id:'3',ref:'other::alpha',metrics:[{input:20,output:10,cached:0,tps:195}],tools:[{elapsedMs:90}]})
+  assert.equal(read().telemetry.latestTps,195)
+  assert.equal(read().telemetry.totalTokens,30)
+  assert.equal(read().telemetry.turnCount,1)
+  assert.equal(read().telemetry.toolTimeMs,90)
+  state.selected={ref}
   assert.equal(read().telemetry.requestCount,3)
+  assert.equal(read().requests.length,3)
+  assert.equal(read().telemetry.totalTokens,2185)
+  assert.equal(read().telemetry.toolCount,0)
+  assert.equal(read().contextWindow.usedTokens,450)
   m.dispose()
 })

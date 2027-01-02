@@ -1,12 +1,21 @@
-// Counts only: never send a provider payload, prompt or tool arguments to the UI.
+// Allowlisted metrics only: never send a provider payload, prompt or tool arguments to the UI.
 export function usageOf(event) {
   const u = event?.response?.usage ?? event?.usage ?? event?.message?.usage ?? event?.usageMetadata
-  if (!u) return
+  const model = event?.response?.model ?? event?.message?.model ?? event?.modelVersion ?? event?.model
+  const usd = u?.cost_usd ?? event?.response?.cost_usd ?? event?.cost_usd
+  const metadata = {
+    ...(typeof model === 'string' && /^[a-zA-Z0-9._:/@-]{1,128}$/.test(model) && { responseModel: model }),
+    ...(Number.isFinite(usd) && usd >= 0 && { costUsd: usd }),
+  }
+  if (!u) return Object.keys(metadata).length ? metadata : undefined
+  const thinking = u.output_tokens_details?.reasoning_tokens ?? u.completion_tokens_details?.reasoning_tokens ?? u.thoughtsTokenCount
   const input = u.input_tokens ?? u.prompt_tokens ?? u.promptTokenCount
   const output = u.output_tokens ?? u.completion_tokens ?? u.candidatesTokenCount
   const count = n => Number.isSafeInteger(n) && n >= 0
   const cached = u.input_tokens_details?.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? u.cachedContentTokenCount
   return {
+    ...metadata,
+    ...(count(thinking) && { thinking }),
     ...(count(cached) && { cached }),
     ...(count(input) && { input: input + (count(u.cache_read_input_tokens) ? u.cache_read_input_tokens : 0) + (count(u.cache_creation_input_tokens) ? u.cache_creation_input_tokens : 0) }),
     ...(count(output) && { output: output + (count(u.thoughtsTokenCount) ? u.thoughtsTokenCount : 0) }),
@@ -30,7 +39,10 @@ export function meterRequest(call, publish, now = Date.now) {
       const generation = first == null ? 0 : last - first
       const ms = generation >= 100 ? generation : elapsed
       const input = usage.input ?? inputEstimate
-      publish({ input, output, elapsed, generation: ms,
+      publish({ input, output, elapsed, generation: ms, timestampMs: start, streamingMs: generation,
+        ...(usage.responseModel && { responseModel: usage.responseModel }),
+        ...(usage.costUsd != null && { costUsd: usage.costUsd }),
+        ...(usage.thinking <= output && { thinking: usage.thinking }),
         ...(weights.length && { breakdown: allocateContext(weights, input) }),
         ...(usage.cached <= usage.input && { cached: usage.cached }),
         ...(first != null && { ttft: first - start }),

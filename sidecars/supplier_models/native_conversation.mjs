@@ -2,9 +2,6 @@
 export function createNativeConversation({ composer, service, conversationId, history, dialogFromSteps, redact, refresh }) {
   let binding, hook, disposed = false
   const stats = { requests: 0, attached: 0, failures: 0 }
-  // Reserve a display-only range. Native grouping uses source step indices;
-  // missing or negative indices collapse all supplier turns into "initial".
-  const displayBase = 1_000_000_000
   const bindings = () => globalThis.__agyNativeBindings?.bindings || globalThis.__agyNativeBindings
 
   function resolve() {
@@ -107,67 +104,72 @@ export function createNativeConversation({ composer, service, conversationId, hi
     return steps
   }
 
-  // Follow only a live supplier turn. A larger scrollHeight is not evidence
-  // that the reader moved up. Observe the native content, not token counts.
-  const paused = new Set()
+  // One controller per mounted conversation, including the idle period after completion.
   function followTail(owner, request, sent) {
     const previous = owner.follow
-    if (!request) {
-      if (!previous || previous.finishing) return
-      previous.finishing = true
-      previous.schedule()
-      previous.timer = setTimeout(previous.dispose, 1200)
-      return
-    }
     const viewport = composer()?.closest?.('[data-testid="conversation-view"]')
       ?.querySelector?.('[data-testid="autoscroll-viewport"]')
-    if (!viewport || typeof requestAnimationFrame !== 'function') return
-    const host = viewport.parentElement
-    if (!host) return
-    if (previous?.viewport === viewport && previous.host === host && previous.request === request && !previous.finishing) {
-      previous.schedule()
+    const host = viewport?.parentElement
+    if (!host || typeof requestAnimationFrame !== 'function') { previous?.dispose(); return }
+    if (previous?.viewport === viewport && previous.host === host) {
+      if (sent && request && previous.request !== request) previous.resume()
+      previous.request = request
       return
     }
     previous?.dispose()
-    if (sent) paused.delete(request)
+    let following = sent || (previous?.following ?? !!request), anchor, pinned = false
     let top = viewport.scrollTop, frame = null, content, direction = 0, until = 0, dragging = false
     const gap = () => viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop
     const valid = () => binding === owner && owner.follow === follow && viewport.isConnected &&
       owner.id === conversationId() && owner.pair.optimisticState.getState() === owner.owned
     function schedule() {
-      if (owner.follow !== follow || frame !== null) return
+      if (owner.follow !== follow || frame !== null || !(following || anchor || pinned)) return
       frame = requestAnimationFrame(() => {
         frame = null
         if (!valid() || !viewport.clientHeight || dragging) return
-        if (paused.has(request)) {
-          // Native auto-scroll can still pull a reader to the bottom on resize.
-          if (Date.now() > until && viewport.scrollTop > top + 1 && gap() <= 1) viewport.scrollTop = top
-          return
+        if (anchor) {
+          if (!anchor.node.isConnected) {
+            const node = anchor.id && Array.from(viewport.querySelectorAll(selector)).find(el => identity(el) === anchor.id)
+            if (!node) { anchor = null; return }
+            anchor.node = node
+          }
+          const shift = offset(anchor.node) - anchor.y
+          if (Math.abs(shift) > 1) viewport.scrollTop += shift
+        } else if (following && Math.abs(gap()) > 1) {
+          const end = Math.max(0, viewport.scrollHeight - viewport.clientHeight)
+          if (viewport.scrollTo) viewport.scrollTo({ top: end, behavior: 'instant' })
+          else viewport.scrollTop = end
+        } else if (pinned && Date.now() > until && viewport.scrollTop > top + 1 && gap() <= 1) {
+          viewport.scrollTop = top
         }
-        if (gap() > 1) viewport.scrollTop = viewport.scrollHeight - viewport.clientHeight
         top = viewport.scrollTop
       })
     }
-    // The native arrow is a sibling, not a child of the viewport. Keep it
-    // suppressed across transient layout gaps without changing its own DOM.
     const marker = 'data-agy-supplier-following'
     function updateArrow() {
-      if (paused.has(request)) host.removeAttribute(marker)
-      else host.setAttribute(marker, '')
+      if (following) host.setAttribute(marker, '')
+      else host.removeAttribute(marker)
     }
     function pause() {
       top = viewport.scrollTop
-      paused.add(request)
-      updateArrow()
-      if (paused.size > 100) paused.delete(paused.values().next().value)
+      pinned = true
+      if (following) { following = false; updateArrow() }
     }
     function resume() {
-      if (paused.delete(request)) updateArrow()
+      anchor = null
+      pinned = false
+      until = 0
+      if (!following) { following = true; updateArrow() }
       schedule()
     }
     function returnToBottom(event) {
       const button = event.target.closest?.('button.agy-scroll-bottom')
-      if (button?.parentElement === host && valid()) resume()
+      if (event.isTrusted === false || button?.parentElement !== host || !valid()) return
+      if (button.classList.contains('top-4')) { intent(-1); pinned = false; return }
+      if (!button.classList.contains('bottom-4')) return
+      // The native handler targets the backend tail, not the projected tail.
+      event.stopPropagation?.()
+      resume()
     }
     // Native layout can move scrollTop backwards during Markdown reflow.
     // Only explicit input, not the scroll event by itself, changes intent.
@@ -178,16 +180,17 @@ export function createNativeConversation({ composer, service, conversationId, hi
         if (dragging && delta < 0) pause()
         if ((dragging || direction > 0) && delta > 0 && gap() <= 48) resume()
         top = viewport.scrollTop
-      } else if (!paused.has(request) || gap() <= 1) schedule()
+      } else if (following || anchor || gap() <= 1) schedule()
     }
     function intent(delta) {
+      anchor = null
       direction = Math.sign(delta)
       until = Date.now() + 250
       if (delta < 0) pause()
       if (delta > 0 && gap() <= 48) resume()
     }
     function wheel(event) {
-      if (event.ctrlKey || !event.deltaY) return
+      if (event.ctrlKey || !event.deltaY || !valid()) return
       // A scrollable code block must consume its own wheel input first.
       for (let el = event.target; el && el !== viewport; el = el.parentElement) {
         if (el.scrollHeight <= el.clientHeight || !/^(auto|scroll)$/.test(getComputedStyle(el).overflowY)) continue
@@ -196,73 +199,23 @@ export function createNativeConversation({ composer, service, conversationId, hi
       intent(event.deltaY)
     }
     function key(event) {
+      if (!valid() || event.target?.isContentEditable) return
       if (['PageUp', 'Home', 'ArrowUp'].includes(event.key)) intent(-1)
       if (['PageDown', 'End', 'ArrowDown'].includes(event.key)) intent(1)
     }
-    function down(event) { dragging = event.target === viewport || event.pointerType === 'touch' }
+    function down(event) {
+      dragging = event.target === viewport || event.pointerType === 'touch'
+      if (dragging) anchor = null
+    }
     function up() {
       if (dragging && gap() <= 1) resume()
       dragging = false
       direction = 0
     }
-    function click(event) {
-      if (event.target.closest?.('[data-testid="worked-for-collapsible"],summary,[aria-expanded]')) {
-        until = 0
-        pause()
-      }
-    }
-    const resize = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : null
-    function observe() {
-      if (owner.follow !== follow) return
-      if (content === viewport.firstElementChild) return
-      if (content) resize?.unobserve(content)
-      content = viewport.firstElementChild
-      if (content) resize?.observe(content)
-      schedule()
-    }
-    const children = typeof MutationObserver === 'function' ? new MutationObserver(observe) : null
-    function dispose() {
-      if (owner.follow !== follow) return
-      owner.follow = null
-      host.removeAttribute(marker)
-      if (follow.finishing) paused.delete(request)
-      clearTimeout(follow.timer)
-      if (frame !== null) cancelAnimationFrame(frame)
-      resize?.disconnect()
-      children?.disconnect()
-      listeners.abort()
-    }
-    const follow = owner.follow = { request, viewport, host, schedule, dispose }
-    const listeners = new AbortController()
-    const options = { passive: true, capture: true, signal: listeners.signal }
-    for (const [type, fn] of Object.entries({ scroll, wheel, click, keydown: key, pointerdown: down })) {
-      viewport.addEventListener(type, fn, options)
-    }
-    host.addEventListener('click', returnToBottom, options)
-    updateArrow()
-    window.addEventListener('pointerup', up, options)
-    window.addEventListener('pointercancel', up, options)
-    resize?.observe(viewport)
-    children?.observe(viewport, { childList: true })
-    observe()
-    schedule()
-  }
-
-  // The renderer truncates its turn-key registry at the server cursor on
-  // every new slice. Display-only turns therefore remount even for unchanged
-  // steps. Preserve explicit choices across replacements, not native defaults.
-  function trackDisclosures(owner) {
-    const view = composer()?.closest?.('[data-testid="conversation-view"]')
-    if (!view?.addEventListener || !view.removeEventListener || typeof MutationObserver !== 'function') return
     const worked = 'button[data-testid="worked-for-collapsible"]'
     const group = 'button[data-testid="tool-group-collapsible"]'
     const tool = '[data-testid="mcp-tool-step"] [role="button"][aria-expanded]'
     const selector = [worked, group, tool].join(',')
-    const choices = new Map()
-    const seen = new WeakSet()
-    const current = () => binding === owner && owner.id === conversationId() &&
-      owner.owned && owner.pair.optimisticState.getState() === owner.owned
-
     function identity(button) {
       const kind = button.matches(worked) ? 'turn' : button.matches(group) ? 'group' : 'tool'
       const key = Object.keys(button).find(k => k.startsWith('__reactFiber$'))
@@ -278,53 +231,54 @@ export function createNativeConversation({ composer, service, conversationId, hi
         return
       }
     }
-    function remember(event) {
-      if (!event.isTrusted || !current()) return
-      if (event.type === 'keydown' && (event.repeat || !['Enter', ' '].includes(event.key))) return
-      const button = event.target?.closest?.(selector)
-      if (!button || button.disabled) return
-      const id = identity(button)
-      if (!id) return
-      // Real input dispatch can run microtasks before React's bubble handler.
-      // Capture the requested toggle before it runs. Native buttons also emit
-      // click on keyboard activation; only custom headers need keydown here.
-      if (event.type === 'keydown' && !button.matches(tool)) return
-      const before = button.getAttribute('aria-expanded')
-      if (before !== 'true' && before !== 'false') return
-      seen.add(button)
-      choices.set(id, before === 'true' ? 'false' : 'true')
+    const offset = node => node.getBoundingClientRect().top - viewport.getBoundingClientRect().top
+    function click(event) {
+      if (event.isTrusted === false || !valid()) return
+      const node = event.target.closest?.(selector)
+      if (!node) return
+      until = 0
+      pause()
+      anchor = { node, id: identity(node), y: offset(node) }
+      schedule()
     }
-    function restore(button) {
-      if (!button.isConnected || seen.has(button) || button.disabled) return
-      seen.add(button)
-      const wanted = choices.get(identity(button))
-      // Use the native control once on mount. Never toggle existing controls
-      // on a timer or override subsequent interactions on the same element.
-      if (wanted != null && button.getAttribute('aria-expanded') !== wanted) button.click()
+    const resize = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : null
+    function observe() {
+      if (owner.follow !== follow) return
+      if (content === viewport.firstElementChild) return
+      if (content) resize?.unobserve(content)
+      content = viewport.firstElementChild
+      if (content) resize?.observe(content)
+      schedule()
     }
-    const observer = new MutationObserver(records => {
-      if (!choices.size || !current()) return
-      for (const record of records) for (const node of record.addedNodes) {
-        if (node.nodeType !== 1 || !node.isConnected) continue
-        if (node.matches(selector)) restore(node)
-        for (const button of node.querySelectorAll(selector)) restore(button)
-      }
-    })
-    observer.observe(view, { childList: true, subtree: true })
-    view.addEventListener('click', remember, true)
-    view.addEventListener('keydown', remember, true)
-    return () => {
-      observer.disconnect()
-      view.removeEventListener('click', remember, true)
-      view.removeEventListener('keydown', remember, true)
-      choices.clear()
+    const children = typeof MutationObserver === 'function' ? new MutationObserver(observe) : null
+    function dispose() {
+      if (owner.follow !== follow) return
+      owner.follow = null
+      host.removeAttribute(marker)
+      if (frame !== null) cancelAnimationFrame(frame)
+      resize?.disconnect()
+      children?.disconnect()
+      listeners.abort()
     }
+    const follow = owner.follow = { request, viewport, host, schedule, resume, dispose, get following() { return following } }
+    const listeners = new AbortController()
+    const options = { passive: true, capture: true, signal: listeners.signal }
+    for (const [type, fn] of Object.entries({ scroll, wheel, click, keydown: key, pointerdown: down })) {
+      viewport.addEventListener(type, fn, options)
+    }
+    host.addEventListener('click', returnToBottom, options)
+    updateArrow()
+    window.addEventListener('pointerup', up, options)
+    window.addEventListener('pointercancel', up, options)
+    resize?.observe(viewport)
+    children?.observe(viewport, { childList: true })
+    observe()
+    schedule()
   }
 
   function release() {
     if (!binding) return
     const { pair, owned, subscription } = binding
-    binding.stopDisclosures?.()
     binding.follow?.dispose()
     binding = undefined
     subscription?.dispose?.()
@@ -464,7 +418,7 @@ export function createNativeConversation({ composer, service, conversationId, hi
     const start = slice?.stepsSlice.startIndex
     const current = pair.optimisticState.getState()
     if (current && current !== binding?.owned) { release(); return false }
-    if (!slice || slice.totalStepsLength >= displayBase || !base.fullyIdle) {
+    if (!slice || !base.fullyIdle) {
       release()
       return false
     }
@@ -473,27 +427,36 @@ export function createNativeConversation({ composer, service, conversationId, hi
       binding = { pair, id: conversationId(), cache: new Map(), subscription: pair.trueState.onDidChange(() => queueMicrotask(() => {
         if (binding?.pair === pair) refresh()
       })) }
-      binding.stopDisclosures = trackDisclosures(binding)
     }
     prepareIndex(binding, slice, turns)
-    if (!force && binding.base === base && current === binding.owned && binding.owned) return true
+    // Empty page notifications can replace the outer state without changing
+    // the effective native tail. Preserve the view and its subscriptions.
+    const priorBase = binding.base
+    const sameBase = priorBase === base || (priorBase && binding.renderedSlice === slice &&
+      Object.keys(priorBase).length === Object.keys(base).length &&
+      Object.keys(base).every(k => k === 'trajectorySlice' || Object.is(base[k], priorBase[k])))
+    if (!force && sameBase && current === binding.owned && binding.owned) {
+      if (!binding.follow?.viewport.isConnected) followTail(binding, binding.request, false)
+      return true
+    }
     const buckets = new Map()
     const native = slice.stepsInSlice
     const seen = new Set()
-    let nextIndex = displayBase, request
+    let nextIndex = slice.totalStepsLength, request
     for (const { turn, at } of positions(turns, slice, binding.index)) {
       seen.add(turn.id)
-      const firstIndex = nextIndex
-      nextIndex += 2 + (turn.steps?.length || 0) + (turn.tools?.length || 0)
       if (at < start) continue
       if (turn.pending) request = turn.id
       if (!buckets.has(at)) buckets.set(at, [])
-      buckets.get(at).push(...stepsFor(turn, bindings(), firstIndex))
+      const steps = stepsFor(turn, bindings(), nextIndex)
+      nextIndex += steps.length
+      buckets.get(at).push(...steps)
     }
     for (const id of binding.cache.keys()) if (!seen.has(id)) binding.cache.delete(id)
     if (!buckets.size) {
       // Keep the subscription and in-flight index alive even if all old turns
       // precede this page. Never move an earlier turn to the visible tail.
+      binding.follow?.dispose()
       const prior = binding.owned
       binding.owned = undefined
       if (prior && current === prior) pair.optimisticState.setState(undefined)
@@ -504,17 +467,22 @@ export function createNativeConversation({ composer, service, conversationId, hi
       if (buckets.has(start + i)) stepsInSlice.push(...buckets.get(start + i))
       if (i < native.length) stepsInSlice.push(native[i])
     }
+    binding.request = request
     followTail(binding, request, sent)
     const previous = binding.owned?.agentState.trajectorySlice.stepsInSlice
-    if (binding.base === base && current && previous?.length === stepsInSlice.length &&
+    if (sameBase && current && previous?.length === stepsInSlice.length &&
         previous.every((step, i) => step === stepsInSlice[i])) return true
-    // totalStepsLength is a backend pagination cursor, not the rendered row
-    // count. Including local steps here makes the host request a nonexistent
-    // page on every tool event, unmounting the active disclosure control.
-    const trajectorySlice = { ...slice, stepsInSlice, lastStepType: stepsInSlice.at(-1).type }
+    // The renderer truncates its key registry at the view length. Give local
+    // steps dense, disjoint indices after the native range. Never use this
+    // view as a cursor: effectiveSlice, dialog and anchor read trueState only.
+    const stepsSlice = slice.stepsSlice.endIndexExclusive == null || slice.stepsSlice.endIndexExclusive < 0
+      ? slice.stepsSlice : { ...slice.stepsSlice, endIndexExclusive: nextIndex }
+    const trajectorySlice = { ...slice, stepsSlice, totalStepsLength: nextIndex, stepsInSlice, lastStepType: stepsInSlice.at(-1).type }
     binding.base = base
+    binding.renderedSlice = slice
     binding.owned = { agentState: { ...base, trajectorySlice } }
     pair.optimisticState.setState(binding.owned)
+    binding.follow?.schedule()
     return true
   }
 
@@ -617,12 +585,14 @@ export function createNativeConversation({ composer, service, conversationId, hi
     if (!binding?.owned || !button) return false
     const user = button.closest?.('[data-testid="user-input-step"]')
     const meta = user && globalThis.__agyNativeAdapter?.userMessage?.(user)?.metadata
-    if (meta) return meta.sourceTrajectoryStepInfo?.stepIndex >= displayBase
+    const local = m => !!m?.executionId && binding.cache.has(m.executionId) &&
+      m.sourceTrajectoryStepInfo?.trajectoryId === `supplier-${m.executionId}`
+    if (meta) return local(meta)
     const key = Object.keys(button).find(k => k.startsWith('__reactFiber$'))
     for (let node = button[key]; node; node = node.return) {
       const props = node.memoizedProps
-      if (props?.metadata) return props.metadata.sourceTrajectoryStepInfo?.stepIndex >= displayBase
-      if (Array.isArray(props?.steps)) return props.steps.some(x => x.metadata?.sourceTrajectoryStepInfo?.stepIndex >= displayBase)
+      if (props?.metadata) return local(props.metadata)
+      if (Array.isArray(props?.steps)) return props.steps.some(x => local(x.metadata))
     }
     return false
   }

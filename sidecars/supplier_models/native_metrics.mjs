@@ -26,25 +26,36 @@ export function createNativeMetrics({ state, conversationId, history, modelByRef
 
   function composerMetrics(cid) {
     if (!cid || cid !== conversationId() || !state.selected?.ref) return null
+    // ref contains the exact provider ID and requested model, not the display label.
     const ref = state.selected.ref
-    const turns = history()
-    const rows = turns.map(t => state.liveTurns.get(t.id)?.turn || t)
-    const modelRows = rows.filter(t => t.ref === ref)
-    const last = modelRows.at(-1)
-    if (!rows.length) return { conversationId: cid, modelName: ref.split('::').at(-1), telemetry: {} }
+    const modelName = ref.includes('::') ? ref.slice(ref.indexOf('::') + 2) : ref
+    const rows = history().map(t => state.liveTurns.get(t.id)?.turn || t).filter(t => t.ref === ref)
+    const last = rows.at(-1)
+    if (!last) return { conversationId: cid, modelName, telemetry: {} }
     const limit = modelByRef(ref)?.contextWindow || null
-    const samples = rows.flatMap(t => t.metrics || []).filter(Boolean)
+    const samples = [], details = []
+    for (const turn of rows) {
+      for (const m of turn.metrics || []) {
+        if (!m) continue
+        samples.push(m)
+        const cached = Number.isSafeInteger(m.cached) && m.cached >= 0 && m.cached <= m.input ? m.cached : undefined
+        details.push({ model: modelName, responseModel: m.responseModel,
+          timestampMs: m.timestampMs ?? turn.at, durationMs: m.elapsed, streamingMs: m.streamingMs,
+          tpsDurationMs: m.generation, tps: m.tps, ttftMs: m.ttft, costUsd: m.costUsd,
+          inputTokens: m.input - (cached ?? 0), cacheReadTokens: cached, outputTokens: m.output,
+          thinkingTokens: m.thinking })
+      }
+    }
     const tools = rows.flatMap(t => t.tools || [])
     // Keep context tied to one request. A provisional estimate must not
     // replace measured input, including when a new user turn has just begun.
     const measured = m => m?.input > 0 && (!m.estimated || m.inputConfirmed === true)
-    const requests = modelRows.flatMap(t => t.metrics || []).filter(Boolean)
-    const recent = requests.findLast(measured) ?? requests.at(-1)
+    const recent = samples.findLast(measured) ?? samples.at(-1)
     const latest = samples.at(-1)
     // Legacy histories lack provider counts. Only approximate visible text;
     // never infer generation rate from wall time that includes tool runs.
     const estimate = text => Math.ceil((String(text || '').length + (String(text || '').match(/[^\x00-\x7f]/g)?.length || 0)) / 3)
-    const used = recent ? recent.input : !last ? 0 : turns.slice(0, turns.findIndex(t => t.id === last.id) + 1)
+    const used = recent ? recent.input : rows
       .reduce((n, t) => n + estimate(t.prompt) + estimate(t.answer), 0)
     const legacySpeed = last && !recent && !last.pending && !last.tools?.length && last.durationMs > 0 && last.answer
       ? Math.round(estimate(last.answer) * 10000 / last.durationMs) / 10 : null
@@ -56,9 +67,11 @@ export function createNativeMetrics({ state, conversationId, history, modelByRef
     const known = samples.filter(m => Number.isSafeInteger(m.cached) && m.cached >= 0 && m.cached <= m.input)
     const cached = known.length ? known.reduce((n, m) => n + m.cached, 0) : null
     const knownInput = known.reduce((n, m) => n + m.input, 0)
-    return { conversationId: cid, modelName: ref.split('::').at(-1),
-      contextWindow: last ? { ...contextDetails(recent, used), usedTokens: used, maxTokens: limit, estimated: !measured(recent) } : undefined,
-      telemetry: { partialCoverage: known.length !== samples.length || rows.some(t => !t.metrics?.length),
+    return { conversationId: cid, modelName, requests: details,
+      contextWindow: { ...contextDetails(recent, used), usedTokens: used, maxTokens: limit, estimated: !measured(recent) },
+      telemetry: { partialCoverage: rows.some(t => !t.pending && !t.metrics?.length),
+        cachePartialCoverage: known.length !== samples.length,
+        thinkingTokens: samples.some(m => m.thinking != null) ? sum('thinking') : null,
         latestTps: latest?.tps ?? legacySpeed, speedEstimated: !latest || latest.speedEstimated,
         estimated: !latest || samples.some(m => m.estimated),
         cacheReadTokens: cached, cacheSampleInputTokens: known.length ? knownInput : null,
