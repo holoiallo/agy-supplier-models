@@ -24,6 +24,7 @@ import {
   saveMixConfig,
 } from './mix_settings.mjs'
 import { cleanImages, formatProtocolMessages, loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
+import { defaultAdapterSessionStore, STDIO_ADAPTER_PROTOCOL, streamStdioAdapterChat } from './stdio_adapter.mjs'
 import { parseSshRemoteUri, resolveSshRemoteContext, tryValidateSshHost } from './ssh_sync.mjs'
 
 import { createLocale, defaultLocalConfigPath, normalizePreferredLocale, renderSupplierRuntime, runtimeSourceHash } from './i18n.mjs'
@@ -416,6 +417,7 @@ export function createSupplierInjector({
   healthStore = defaultHealthStore(),
   historyDir = defaultHistoryDir(),
   uiStatePath = defaultUiStatePath(),
+  adapterSessionStore = defaultAdapterSessionStore(),
   auditLog,
 } = {}) {
   const sockets = new Map()
@@ -488,7 +490,7 @@ export function createSupplierInjector({
 
   async function pushMixConfig(entry, force = false) {
     const cfg = loadMixConfig(mixStore)
-    const signature = JSON.stringify([cfg.blindReviewMix, cfg.swarmMix, cfg.chatToolsMode, cfg.maxChatToolTurns || 0, cfg.defaultWorkspace || ''])
+    const signature = JSON.stringify([cfg.blindReviewMix, cfg.swarmMix, Boolean(cfg.hideUpgradeBanner), cfg.chatToolsMode, cfg.maxChatToolTurns || 0, cfg.defaultWorkspace || '', cfg.orchestratorExecutor || '', cfg.orchestratorExecutorReasoning || ''])
     if (!force && mixSignature.get(entry.id) === signature) return
     await evaluate(entry, `globalThis.__agySupplier?.setMixConfig?.(${JSON.stringify(cfg)}) ?? null`)
     mixSignature.set(entry.id, signature)
@@ -646,8 +648,9 @@ export function createSupplierInjector({
     let connected = false
     let keepaliveSeen = false
     let hasToolStream = false
+    let hasCustomHeartbeat = false
     const sendWaitStatus = () => {
-      if (finished || controller.signal.aborted || answer || reasoningFull || hasToolStream) return
+      if (finished || controller.signal.aborted || answer || reasoningFull || hasToolStream || hasCustomHeartbeat) return
       const elapsed = fmtElapsed(Date.now() - reqState.startedAt)
       const raw = keepaliveSeen
         ? `已连接上游，等待首字（中转站保活中 · 已等待 ${elapsed}）`
@@ -737,14 +740,67 @@ export function createSupplierInjector({
       await flushChain.catch(() => {})
       await evaluate(entry, `globalThis.__agySupplierHost?.toolEvent?.(${JSON.stringify(id)}, ${JSON.stringify(ev)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
     }
+    const enqueueToolEvent = ev => {
+      flushChunks()
+      flushChain = flushChain.then(async () => {
+        if (finished || controller.signal.aborted) return
+        await evaluate(entry, `globalThis.__agySupplierHost?.toolEvent?.(${JSON.stringify(id)}, ${JSON.stringify(ev)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
+      })
+    }
+
+    let resolvedTurnLabel = ''
 
     try {
       const providers = getCatalog()
       const mixCfg = loadMixConfig(mixStore)
       const toolsMode = String(payload.toolsMode || mixCfg.chatToolsMode || 'web_readonly')
       const baseSystem = String(payload.system || '').slice(0, 4000)
+      const resolvedProvider = resolveModelRef(ref, providers)
 
-      if (toolsMode === 'off') {
+      if (resolvedProvider.protocol === STDIO_ADAPTER_PROTOCOL) {
+        const localDefaultWs = (() => {
+          try { return String(JSON.parse(readFileSync(defaultLocalConfigPath(), 'utf8'))?.defaultWorkspace || '') }
+          catch { return '' }
+        })()
+        const fromPayloadCwd = parseWorkspacePath(payload.cwd)
+        if (fromPayloadCwd) {
+          activeWorkspace = fromPayloadCwd
+          saveActiveWorkspace(activeWorkspace, activeWorkspaceStore)
+        }
+        const cwd = fromPayloadCwd
+          || parseWorkspacePath(activeWorkspace)
+          || parseWorkspacePath(mixCfg.defaultWorkspace)
+          || parseWorkspacePath(localDefaultWs)
+          || ''
+        if (toolsMode === 'full' && !cwd) {
+          pushDelta(`> ${noticeText('未检测到已打开的工作目录，本次以只读模式执行；请先打开项目文件夹或在右侧控制台设置工作目录。')}\n\n`)
+        }
+        const adapterRes = await streamStdioAdapterChat({
+          provider: resolvedProvider,
+          model: resolvedProvider.model,
+          messages,
+          system: baseSystem,
+          reasoning: String(payload.reasoning || '').slice(0, 16),
+          toolsMode,
+          cwd,
+          convId,
+          signal: controller.signal,
+          sessionStorePath: adapterSessionStore,
+          onConnected,
+          onHeartbeat: statusText => {
+            if (finished || controller.signal.aborted || answer) return
+            hasCustomHeartbeat = true
+            void evaluate(entry, `globalThis.__agySupplierHost?.heartbeat?.(${JSON.stringify(id)}, ${JSON.stringify(convId)}, ${JSON.stringify(noticeText(statusText))}) ? 1 : 0`).catch(() => {})
+          },
+          onReasoning: pushReasoning,
+          onDelta: pushDelta,
+          onToolEvent: ev => {
+            hasToolStream = true
+            enqueueToolEvent(ev)
+          },
+        })
+        resolvedTurnLabel = adapterRes?.resolvedLabel || ''
+      } else if (toolsMode === 'off') {
         try {
           await streamCompletion({
             sessionId: convId,
@@ -1004,7 +1060,10 @@ export function createSupplierInjector({
       pendingReasoning = ''
       await flushChain.catch(() => {})
       recordSuccess(ref, Date.now() - reqState.startedAt, healthStore)
-      await evaluate(entry, `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}) ? 1 : 0`).catch(() => {})
+      const completeExpr = resolvedTurnLabel
+        ? `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}, ${JSON.stringify({ label: resolvedTurnLabel })}) ? 1 : 0`
+        : `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}) ? 1 : 0`
+      await evaluate(entry, completeExpr).catch(() => {})
       lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'ok', chars: answer.length }
     } catch (error) {
       finished = true

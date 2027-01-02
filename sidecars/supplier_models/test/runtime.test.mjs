@@ -1658,4 +1658,118 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       env.cleanup()
     }
   })
+
+  it('renders universal variant-selector adapter capsules with live quotas, default-collapsed settings drawer, hideUpgradeBanner switch, and View Usage guard', () => {
+    const env = createHarness({ preferredLocale: 'zh-CN' })
+    try {
+      env.sandbox.__ptmodDemoPoolState = {
+        bundle: {
+          sidebarAccounts: [
+            { id: 'acc1', label: 'Plus-1 (主号)', fiveHour: { remainingPercent: 8 }, weekly: { remainingPercent: 60 } },
+            { id: 'acc2', label: 'Plus-2', fiveHour: { remainingPercent: 18 }, weekly: { remainingPercent: 75 } },
+            { id: 'acc3', label: 'Plus-3', fiveHour: { remainingPercent: 54 }, weekly: { remainingPercent: 81 } },
+          ],
+        },
+      }
+      env.sandbox.__agySupplier.setCatalog([
+        {
+          id: 'prov_og', name: 'MockRelay', protocol: 'openai',
+          models: [
+            { ref: 'prov_og::deepseek-v4.1-flash', label: 'MockRelay / deepseek-v4.1-flash', provider: 'MockRelay', model: 'deepseek-v4.1-flash', reasoningEfforts: ['low', 'medium', 'high'] },
+            { ref: 'prov_og::kimi-k3.2-flash', label: 'MockRelay / kimi-k3.2-flash', provider: 'MockRelay', model: 'kimi-k3.2-flash', reasoningEfforts: ['low', 'medium', 'high'] },
+          ],
+        },
+        {
+          id: 'demo-pool', name: 'Demo Pool (3 accounts)', protocol: 'stdio-adapter', excludeFromAutoMix: true,
+          ui: {
+            shortTitle: 'Demo',
+            icon: 'openai',
+            variantSelector: {
+              enabled: true,
+              autoId: 'auto',
+              autoLabel: '自动',
+              quotaGlobalKey: '__ptmodDemoPoolState',
+            },
+          },
+          models: [
+            { ref: 'demo-pool::auto/gpt-6.3-astra', label: 'Demo 自动 · gpt-6.3-astra', displayName: 'Auto · gpt-6.3-astra', provider: 'Demo Pool (3 accounts)', model: 'auto/gpt-6.3-astra', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
+            { ref: 'demo-pool::acc1/gpt-6.3-astra', label: 'Demo Plus-1 · gpt-6.3-astra', displayName: 'Plus-1 · gpt-6.3-astra', provider: 'Demo Pool (3 accounts)', model: 'acc1/gpt-6.3-astra', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
+            { ref: 'demo-pool::acc2/gpt-6.3-astra', label: 'Demo Plus-2 · gpt-6.3-astra', displayName: 'Plus-2 · gpt-6.3-astra', provider: 'Demo Pool (3 accounts)', model: 'acc2/gpt-6.3-astra', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
+            { ref: 'demo-pool::acc3/gpt-6.3-astra', label: 'Demo Plus-3 · gpt-6.3-astra', displayName: 'Plus-3 · gpt-6.3-astra', provider: 'Demo Pool (3 accounts)', model: 'acc3/gpt-6.3-astra', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
+            { ref: 'demo-pool::auto/gpt-6.2-sol', label: 'Demo 自动 · gpt-6.2-sol', displayName: 'Auto · gpt-6.2-sol', provider: 'Demo Pool (3 accounts)', model: 'auto/gpt-6.2-sol', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
+            { ref: 'demo-pool::acc1/gpt-6.2-sol', label: 'Demo Plus-1 · gpt-6.2-sol', displayName: 'Plus-1 · gpt-6.2-sol', provider: 'Demo Pool (3 accounts)', model: 'acc1/gpt-6.2-sol', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
+            { ref: 'demo-pool::acc2/gpt-6.2-sol', label: 'Demo Plus-2 · gpt-6.2-sol', displayName: 'Plus-2 · gpt-6.2-sol', provider: 'Demo Pool (3 accounts)', model: 'acc2/gpt-6.2-sol', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
+            { ref: 'demo-pool::acc3/gpt-6.2-sol', label: 'Demo Plus-3 · gpt-6.2-sol', displayName: 'Plus-3 · gpt-6.2-sol', provider: 'Demo Pool (3 accounts)', model: 'acc3/gpt-6.2-sol', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
+          ],
+        },
+      ])
+
+      // 1. Only 2 base model rows instead of 8 flat rows, while standard provider remains compact submenu row
+      const variantItems = env.panel.querySelectorAll('[data-agy-variant-item="demo-pool"]')
+      assert.equal(variantItems.length, 2)
+      assert.deepEqual(variantItems.map(i => i.querySelector('.model').textContent), ['GPT-6.3 Astra', 'GPT-6.2 Sol'])
+      assert.equal(variantItems[0].getAttribute('data-ref'), 'demo-pool::auto/gpt-6.3-astra')
+      assert.equal(variantItems[0].getAttribute('data-icon'), 'openai')
+      assert.ok(env.panel.querySelector('[data-agy-supplier-provider="prov_og"]'))
+
+      // 2. Variant pills display live 5h percentages and semantic tones
+      const accBtns = env.panel.querySelectorAll('[data-agy-variant-pill]')
+      assert.deepEqual(accBtns.map(b => b.getAttribute('data-agy-variant-pill')), ['auto', 'acc1', 'acc2', 'acc3'])
+      assert.equal(accBtns[1].querySelector('.agy-variant-pct').textContent, '8%')
+      assert.equal(accBtns[1].querySelector('.agy-variant-pct').getAttribute('data-tone'), 'critical')
+      assert.equal(accBtns[2].querySelector('.agy-variant-pct').getAttribute('data-tone'), 'warning')
+      assert.equal(accBtns[3].querySelector('.agy-variant-pct').textContent, '54%')
+      assert.equal(accBtns[3].querySelector('.agy-variant-pct').getAttribute('data-tone'), 'ok')
+
+      // 3. Settings drawer defaults collapsed and toggles cleanly
+      const settingsWrap = env.panel.querySelector('[data-agy-supplier-collapsible="settings"]')
+      assert.equal(settingsWrap.getAttribute('data-open'), 'false')
+      env.clickEl(env.panel.querySelector('[data-agy-supplier-toggle-settings]'))
+      assert.equal(env.panel.querySelector('[data-agy-supplier-collapsible="settings"]').getAttribute('data-open'), 'true')
+
+      // 4. hideUpgradeBanner toggle sets & clears :root[data-agy-hide-upgrade] and syncs via setMixConfig
+      assert.equal(env.doc.documentElement.getAttribute('data-agy-hide-upgrade'), null)
+      const hideToggle = env.panel.querySelector('[data-agy-supplier-mix-toggle="hideUpgradeBanner"]')
+      assert.ok(hideToggle)
+      env.clickEl(hideToggle)
+      assert.equal(env.doc.documentElement.getAttribute('data-agy-hide-upgrade'), 'true')
+      assert.equal(env.bridgeCalls.at(-1).hideUpgradeBanner, true)
+      env.sandbox.__agySupplier.setMixConfig({ blindReviewMix: false, swarmMix: false })
+      assert.equal(env.doc.documentElement.getAttribute('data-agy-hide-upgrade'), null)
+
+      // 5. Select GPT-6.3 Astra, set effort via trigger pill, switch variant capsule (preserves effort), and verify View Usage guard
+      env.clickEl(env.panel.querySelector('[data-agy-variant-item="demo-pool"]'))
+      assert.equal(env.sandbox.__agySupplier.state().selected?.ref, 'demo-pool::auto/gpt-6.3-astra')
+      const trigLabel = env.trigger.querySelector('.agy-supplier-selected-label')
+      assert.equal(trigLabel.getAttribute('data-icon'), 'openai')
+      assert.equal(trigLabel.querySelector('span').getAttribute('data-agy-label'), 'GPT-6.3 Astra')
+      assert.equal(trigLabel.querySelector('em').getAttribute('data-agy-effort'), '自动')
+
+      const effortPill = env.trigger.parentElement.querySelector('[data-agy-supplier-trigger-effort]')
+      assert.ok(effortPill)
+      env.clickEl(effortPill)
+      env.clickEl(env.doc.querySelector('[data-agy-supplier-effort-portal] [data-agy-supplier-effort="high"]'))
+      assert.equal(env.sandbox.__agySupplier.state().reasoning, 'high')
+
+      env.clickEl(env.panel.querySelector('[data-agy-variant-pill="acc3"]'))
+      assert.equal(env.sandbox.__agySupplier.state().selected?.ref, 'demo-pool::acc3/gpt-6.3-astra')
+      assert.equal(env.sandbox.__agySupplier.state().reasoning, 'high')
+      assert.equal(env.trigger.querySelector('.agy-supplier-selected-label em').getAttribute('data-agy-effort'), '3号')
+
+      // 6. Clicking native View Usage or Plan Footer must NOT clear supplier selection
+      const viewUsageItem = env.panel.appendChild(env.doc.createElement('div'))
+      viewUsageItem.setAttribute('role', 'menuitem')
+      viewUsageItem.setAttribute('data-testid', 'model-selector-view-usage')
+      env.clickEl(viewUsageItem)
+      assert.equal(env.sandbox.__agySupplier.state().selected?.ref, 'demo-pool::acc3/gpt-6.3-astra')
+
+      // 7. Stdio-adapter provider is excluded from MCP executor submenu
+      env.clickEl(env.panel.querySelector('[data-agy-supplier-exec-trigger]'))
+      const execRefs = [...env.doc.querySelectorAll('[data-agy-supplier-portal] [data-agy-supplier-exec-item]')].map(b => b.getAttribute('data-ref'))
+      assert.equal(execRefs.some(r => r.startsWith('demo-pool::')), false)
+      assert.equal(execRefs.some(r => r.startsWith('prov_og::')), true)
+    } finally {
+      env.cleanup()
+    }
+  })
 })

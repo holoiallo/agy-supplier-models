@@ -156,6 +156,7 @@ export function pickMixConfigPatch(data) {
   return {
     ...(typeof data.blindReviewMix === 'boolean' ? { blindReviewMix: data.blindReviewMix } : {}),
     ...(typeof data.swarmMix === 'boolean' ? { swarmMix: data.swarmMix } : {}),
+    ...(typeof data.hideUpgradeBanner === 'boolean' ? { hideUpgradeBanner: data.hideUpgradeBanner } : {}),
     ...(data.chatToolsMode ? { chatToolsMode: String(data.chatToolsMode) } : {}),
     ...(data.callTimeoutMs !== undefined ? { callTimeoutMs: data.callTimeoutMs } : {}),
     ...(data.maxChatToolTurns !== undefined ? { maxChatToolTurns: data.maxChatToolTurns } : {}),
@@ -200,6 +201,7 @@ export function normalizeMixConfig(raw) {
     swarmMix: Boolean(raw?.swarmMix),
     chatToolsMode: CHAT_TOOLS_MODES.has(mode) ? mode : 'web_readonly',
     updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : '',
+    ...(raw?.hideUpgradeBanner === true ? { hideUpgradeBanner: true } : {}),
     ...(typeof raw?.followHostPermissions === 'boolean' ? { followHostPermissions: raw.followHostPermissions } : {}),
     ...(typeof raw?.allowExternalPaths === 'boolean' ? { allowExternalPaths: raw.allowExternalPaths } : {}),
     ...(typeof raw?.orchestratorWorktree === 'boolean' ? { orchestratorWorktree: raw.orchestratorWorktree } : {}),
@@ -264,7 +266,7 @@ export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), health
   if (!cfg.blindReviewMix && !cfg.swarmMix) return ''
 
   const now = Date.now()
-  const pub = publicCatalog(catalog)
+  const pub = publicCatalog(catalog).filter(p => p.protocol !== 'stdio-adapter' && p.excludeFromAutoMix !== true)
   const allRefs = new Set(pub.flatMap(p => p.models.map(m => m.ref)))
   const excludedSet = new Set((cfg.excludeFromAutoMix || []).filter(r => allRefs.has(r)))
   const autoPub = pub

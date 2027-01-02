@@ -12,7 +12,7 @@ import { localeExpression, readPreferredLocale } from './i18n.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
-const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|history_store\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|worktree\.mjs|ssh_sync\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
+const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|stdio_adapter\.mjs|mix_settings\.mjs|health\.mjs|history_store\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|worktree\.mjs|ssh_sync\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
 
 export function snapshotCoreFiles(dir = here) {
   const out = {}
@@ -369,6 +369,7 @@ function renderHealth(d) {
   for (const p of (d.catalog || [])) {
     nodes.push(el('div', 'prov-title', p.name + ' [' + p.protocol + ']'))
     for (const m of (p.models || [])) {
+      const displayName = p.modelDisplayNames?.[m] || m
       const ref = p.id + '::' + m
       const h = health[ref]
       const cooling = h?.cooldownUntil > now
@@ -378,8 +379,9 @@ function renderHealth(d) {
         : (h?.ewmaMs ? (h.ewmaMs + 'ms') : (h?.status === 'error' ? t("失败") : t("未测")))
       const row = el('div', 'model-row')
       const nameWrap = el('div', 'model-name')
-      nameWrap.append(el('span', 'dot ' + (dotCls || '')), el('span', '', m))
+      nameWrap.append(el('span', 'dot ' + (dotCls || '')), el('span', '', displayName))
       if (h?.lastError) row.title = diagnostic(h.lastError)
+      else if (h?.summary) row.title = h.summary
       const right = el('div', 'btns')
       right.appendChild(el('span', 'badge' + (dotCls ? ' ' + dotCls : ''), statusText))
       const pBtn = el('button', 'btn', t("测速"))
@@ -590,6 +592,7 @@ async function tick(force = false) {
       const mixNodes = [
         makeSwitch('blindReviewMix', t("交叉复核"), t("复杂任务自动找其他模型一起把关"), Boolean(mix.blindReviewMix)),
         makeSwitch('swarmMix', t("蜂群协作"), t("开蜂群时自动让外接模型参与分工"), Boolean(mix.swarmMix)),
+        makeSwitch('hideUpgradeBanner', t("隐藏升级推广栏"), t("隐藏模型选择器与用量面板底部的升级提示"), Boolean(mix.hideUpgradeBanner)),
         makeToolsRow(mix.chatToolsMode || 'web_readonly'),
         makeMaxTurnsRow(mix.maxChatToolTurns === -1 ? -1 : (mix.maxChatToolTurns || 30)),
         makeCallTimeoutRow(mix.callTimeoutMs),
@@ -688,6 +691,7 @@ if (isMain) {
         protocol: p.protocol,
         models: p.models.map(m => m.model),
         modelEfforts: Object.fromEntries(p.models.map(m => [m.model, m.reasoningEfforts])),
+        modelDisplayNames: Object.fromEntries(p.models.filter(m => m.displayName).map(m => [m.model, m.displayName])),
       })),
     }
   }

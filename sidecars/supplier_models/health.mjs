@@ -78,12 +78,13 @@ export function parseCooldownUntil(errorText, now = Date.now()) {
   return 0
 }
 
-export function recordSuccess(ref, latencyMs, storePath = defaultHealthStore()) {
+export function recordSuccess(ref, latencyMs, storePath = defaultHealthStore(), summary = '') {
   if (!ref) return null
   const store = loadHealthStore(storePath)
   const prev = store[ref] || {}
   const ms = Math.max(0, Math.round(Number(latencyMs) || 0))
   const ewmaMs = prev.ewmaMs ? Math.round(prev.ewmaMs * 0.7 + ms * 0.3) : ms
+  const cleanSummary = typeof summary === 'string' ? summary.trim().slice(0, 200) : ''
   store[ref] = {
     status: 'ok',
     latencyMs: ms,
@@ -93,6 +94,7 @@ export function recordSuccess(ref, latencyMs, storePath = defaultHealthStore()) 
     consecutiveErrors: 0,
     cooldownUntil: 0,
     lastError: '',
+    ...(cleanSummary ? { summary: cleanSummary } : {}),
     updatedAt: Date.now(),
   }
   saveHealthStore(store, storePath)
@@ -164,6 +166,7 @@ export function pickFallbackModel(failedRef, providers, { excludeRefs = new Set(
 
   const candidates = []
   for (const p of providers || []) {
+    if (p?.protocol === 'stdio-adapter' || p?.excludeFromAutoMix === true) continue
     for (const model of p.models || []) {
       const ref = `${p.id}::${model}`
       if (ref === failedRef || excludeRefs.has(ref)) continue

@@ -4,9 +4,10 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import { defaultLocalConfigPath } from './i18n.mjs'
+import { discoverStdioAdapters, probeStdioAdapterModel, STDIO_ADAPTER_PROTOCOL } from './stdio_adapter.mjs'
 
 const SHARED_STORE = join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools', 'ai-providers.json')
-const PROTOCOLS = new Set(['openai', 'openai-responses', 'anthropic', 'gemini'])
+const PROTOCOLS = new Set(['openai', 'openai-responses', 'anthropic', 'gemini', STDIO_ADAPTER_PROTOCOL])
 const REASONING_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 const REASONING_EFFORTS = new Set(REASONING_ORDER)
 const REASONING_BUDGETS = { minimal: 1024, low: 2048, medium: 8192, high: 16384, xhigh: 24576, max: 32768 }
@@ -144,10 +145,14 @@ function cleanProvider(raw) {
   }
 }
 
-export function loadCatalog({
-  localStore = defaultLocalConfigPath(),
-  sharedStore = process.env.AGY_SUPPLIER_SHARED_STORE || SHARED_STORE,
-} = {}) {
+export function loadCatalog(options = {}) {
+  const {
+    localStore = defaultLocalConfigPath(),
+    sharedStore = process.env.AGY_SUPPLIER_SHARED_STORE || SHARED_STORE,
+    includeStdioAdapters,
+    adapterPluginDirs = null,
+    adapterManifests = null,
+  } = options
   const shared = readJson(sharedStore)
   const local = readJson(localStore)
   const excludeSharedAll = Boolean(local?.excludeSharedAll)
@@ -167,6 +172,21 @@ export function loadCatalog({
       const provider = cleanProvider(raw)
       if (!provider || excludeSharedIds.has(provider.id)) continue
       merged.set(provider.id, provider)
+    }
+  }
+  const hasCustomStoreArgs = Boolean(options && (Object.hasOwn(options, 'localStore') || Object.hasOwn(options, 'sharedStore')))
+  const envOverridesStores = Boolean(process.env.AGY_SUPPLIER_LOCAL_STORE || process.env.AGY_SUPPLIER_SHARED_STORE)
+  const shouldLoadAdapters = includeStdioAdapters === true
+    || (includeStdioAdapters !== false && !hasCustomStoreArgs && !envOverridesStores)
+  if (shouldLoadAdapters && !excludeSharedAll) {
+    const adapters = discoverStdioAdapters({
+      localConfig: local,
+      pluginDirs: adapterPluginDirs,
+      explicitManifests: adapterManifests,
+    })
+    for (const adapterProvider of adapters) {
+      if (excludeSharedIds.has(adapterProvider.id)) continue
+      merged.set(adapterProvider.id, adapterProvider)
     }
   }
   for (const raw of local?.providers || []) {
@@ -190,13 +210,21 @@ export function publicCatalog(providers = loadCatalog()) {
     id: p.id,
     name: p.name,
     protocol: p.protocol,
-    models: p.models.map(model => ({
-      ref: `${p.id}::${model}`,
-      label: `${p.name} / ${model}`,
-      provider: p.name,
-      model,
-      reasoningEfforts: modelReasoningEfforts(p, model),
-    })),
+    ...(p.excludeFromAutoMix === true ? { excludeFromAutoMix: true } : {}),
+    ...(p.ui ? { ui: p.ui } : {}),
+    models: p.models.map(model => {
+      const meta = p.modelMeta?.[model]
+      const displayName = typeof meta?.displayName === 'string' && meta.displayName.trim() ? meta.displayName.trim() : ''
+      const triggerLabel = typeof meta?.triggerLabel === 'string' && meta.triggerLabel.trim() ? meta.triggerLabel.trim() : ''
+      return {
+        ref: `${p.id}::${model}`,
+        label: triggerLabel || `${p.name} / ${model}`,
+        ...(displayName ? { displayName } : {}),
+        provider: p.name,
+        model,
+        reasoningEfforts: modelReasoningEfforts(p, model),
+      }
+    }),
   }))
 }
 
@@ -638,6 +666,9 @@ export async function streamCompletion({
   providers = loadCatalog(),
 }) {
   const provider = findModel(ref, providers)
+  if (provider.protocol === STDIO_ADAPTER_PROTOCOL) {
+    throw new Error('本地伴生适配器模型请直接在聊天框选择使用。')
+  }
   const { url, headers } = endpointFor(provider, { sessionId })
   const startedAt = Date.now()
   const res = await fetch(url, {
@@ -833,6 +864,9 @@ export async function completeTurn({
   providers = loadCatalog(),
 }) {
   const provider = typeof ref === 'object' && ref?.protocol ? ref : resolveModelRef(ref, providers)
+  if (provider.protocol === STDIO_ADAPTER_PROTOCOL) {
+    throw new Error('本地伴生适配器模型请直接在聊天框选择使用。')
+  }
   const { url, headers } = nonStreamingEndpointFor(provider, { sessionId })
   const body = turnBodyFor(provider, messages, system, reasoning, tools, false)
 
@@ -1022,6 +1056,9 @@ export async function streamTurnWithTools({
   providers = loadCatalog(),
 }) {
   const provider = typeof ref === 'object' && ref?.protocol ? ref : resolveModelRef(ref, providers)
+  if (provider.protocol === STDIO_ADAPTER_PROTOCOL) {
+    throw new Error('本地伴生适配器模型请直接在聊天框选择使用。')
+  }
   const { url, headers } = endpointFor(provider, { sessionId })
   const body = turnBodyFor(provider, messages, system, reasoning, tools, true)
   const startedAt = Date.now()
@@ -1307,6 +1344,16 @@ export async function streamTurnWithTools({
 export async function probeModel(refOrQuery, { providers = loadCatalog(), timeoutMs = 15_000, healthStore = defaultHealthStore() } = {}) {
   const provider = resolveModelRef(refOrQuery, providers)
   const resolvedRef = `${provider.id}::${provider.model}`
+  if (provider.protocol === STDIO_ADAPTER_PROTOCOL) {
+    const res = await probeStdioAdapterModel({ provider, model: provider.model, timeoutMs })
+    if (res.ok) {
+      recordSuccess(resolvedRef, res.latencyMs, healthStore, res.summary || '')
+      return { ref: resolvedRef, ok: true, latencyMs: res.latencyMs, ...(res.summary ? { summary: res.summary } : {}) }
+    }
+    const err = redactText(res.error || '本地适配器状态不可用', providers)
+    recordFailure(resolvedRef, err, healthStore)
+    return { ref: resolvedRef, ok: false, latencyMs: res.latencyMs, error: err }
+  }
   const startedAt = Date.now()
   try {
     await completeTurn({

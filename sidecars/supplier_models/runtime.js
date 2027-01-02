@@ -5,6 +5,8 @@
 
   const MIX_KEY = 'agySupplierMixConfig'
   const LAST_SELECTION_KEY = 'agySupplierLastSelection'
+  const VARIANT_KEY = 'agySupplierAdapterVariants'
+  const UI_FOLD_KEY = 'agySupplierUiFold'
   const MAX_ATTACH_IMAGES = 4
   const MAX_ATTACH_IMAGE_BYTES = 4 * 1024 * 1024
   const CHAT_TOOLS = [
@@ -31,6 +33,8 @@
     selected: null,
     reasoning: '',
     pendingReasoning: null,
+    adapterVariants: {},
+    uiFold: { settings: false },
     mixConfig: { blindReviewMix: false, swarmMix: false, chatToolsMode: 'web_readonly' },
     pending: new Set(),
     requestConversations: new Map(),
@@ -97,8 +101,126 @@
     return String(editor.innerText || editor.textContent || '')
   }
   const hasConversationView = () => Boolean(document.querySelector('[data-testid="conversation-view"]'))
-  const allModels = () => state.catalog.flatMap(p => (p.models || []).map(m => ({ ...m, providerId: p.id, providerName: p.name })))
+  const allModels = () => state.catalog.flatMap(p => (p.models || []).map(m => ({ ...m, providerId: p.id, providerName: p.name, protocol: p.protocol, ui: p.ui })))
   const modelByRef = ref => allModels().find(m => m.ref === ref) || null
+  const providerById = id => state.catalog.find(p => p.id === id) || null
+  const hasVariantSelector = p => Boolean(p?.ui?.variantSelector?.enabled)
+  const selectionVariantConfig = sel => {
+    if (!sel) return null
+    const ui = sel.ui || providerById(sel.providerId)?.ui
+    return ui?.variantSelector?.enabled ? ui : null
+  }
+  function parseVariantModelSlug(modelStr, autoId = 'auto') {
+    const raw = String(modelStr || '').trim()
+    const slash = raw.indexOf('/')
+    if (slash > 0) return { variantId: raw.slice(0, slash).toLowerCase(), baseModel: raw.slice(slash + 1) }
+    return { variantId: autoId || 'auto', baseModel: raw }
+  }
+  function formatCompactModelTitle(slug) {
+    const clean = String(slug || '').trim()
+    const m = clean.match(/^gpt-([0-9.]+)-([a-z0-9-]+)$/i)
+    if (m) {
+      const tail = m[2].split('-').map(s => s ? (s[0].toUpperCase() + s.slice(1)) : '').join(' ')
+      return `GPT-${m[1]} ${tail}`
+    }
+    return clean.replace(/^gpt-/i, 'GPT-')
+  }
+  function formatVariantBadge(variantId, vs) {
+    const clean = String(variantId || vs?.autoId || 'auto').toLowerCase()
+    if (vs?.autoId && clean === vs.autoId) return t(vs.autoLabel || "自动")
+    const num = clean.match(/^acc(\d+)$/)
+    if (num) return t("{0}号", num[1])
+    return clean
+  }
+  function formatVariantPillShort(variantId, vs) {
+    const clean = String(variantId || vs?.autoId || 'auto').toLowerCase()
+    if (vs?.autoId && clean === vs.autoId) return t(vs.autoLabel || "自动")
+    const num = clean.match(/^acc(\d+)$/)
+    if (num) return num[1]
+    return clean
+  }
+  function readLiveVariantQuotas(quotaGlobalKey) {
+    const map = {}
+    if (!quotaGlobalKey) return map
+    try {
+      const root = globalThis[quotaGlobalKey]
+      const list = root?.bundle?.sidebarAccounts || root?.accounts || root?.variants
+      if (!Array.isArray(list)) return map
+      for (const acc of list) {
+        if (!acc || !acc.id) continue
+        const h5 = typeof acc.fiveHour?.remainingPercent === 'number' ? Math.round(acc.fiveHour.remainingPercent) : null
+        const w7 = typeof acc.weekly?.remainingPercent === 'number' ? Math.round(acc.weekly.remainingPercent) : null
+        map[String(acc.id).toLowerCase()] = {
+          h5,
+          w7,
+          label: acc.label || acc.shortName || acc.id,
+        }
+      }
+    } catch {}
+    return map
+  }
+  function quotaTone(pct) {
+    if (typeof pct !== 'number' || !Number.isFinite(pct)) return 'none'
+    return pct < 10 ? 'critical' : pct < 25 ? 'warning' : 'ok'
+  }
+  function loadAdapterVariantsLocal() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(VARIANT_KEY) || '{}')
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? { ...parsed } : {}
+    } catch { return {} }
+  }
+  function saveAdapterVariantLocal(providerId, variantId) {
+    const pid = String(providerId || '').trim()
+    const clean = String(variantId || '').trim().toLowerCase()
+    if (!pid || !clean) return clean
+    state.adapterVariants = { ...(state.adapterVariants || {}), [pid]: clean }
+    try { localStorage.setItem(VARIANT_KEY, JSON.stringify(state.adapterVariants)) } catch {}
+    return clean
+  }
+  function loadUiFoldLocal() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(UI_FOLD_KEY) || '{}')
+      return { settings: Boolean(parsed?.settings) }
+    } catch { return { settings: false } }
+  }
+  function saveUiFoldLocal(next) {
+    state.uiFold = { settings: Boolean(next?.settings) }
+    try { localStorage.setItem(UI_FOLD_KEY, JSON.stringify(state.uiFold)) } catch {}
+    return state.uiFold
+  }
+  function toggleSettingsFold() {
+    saveUiFoldLocal({ settings: !state.uiFold?.settings })
+    refreshMenu(true)
+  }
+  function selectAdapterVariant(providerId, variantId) {
+    const pid = String(providerId || '').trim()
+    const clean = saveAdapterVariantLocal(pid, variantId)
+    if (state.selected && state.selected.providerId === pid && selectionVariantConfig(state.selected)) {
+      const vs = selectionVariantConfig(state.selected)?.variantSelector
+      const { baseModel } = parseVariantModelSlug(state.selected.model, vs?.autoId)
+      const nextModel = modelByRef(`${pid}::${clean}/${baseModel}`)
+      if (nextModel && nextModel.ref !== state.selected.ref) {
+        if (state.reasoning) state.pendingReasoning = state.reasoning
+        saveSelection(nextModel)
+        return
+      }
+    }
+    refreshMenu(true)
+  }
+  function summarizeSettings() {
+    const parts = []
+    const mode = state.mixConfig?.chatToolsMode || 'web_readonly'
+    if (mode === 'off') parts.push(t("仅聊"))
+    else if (mode === 'full') parts.push(t("读写"))
+    else parts.push(t("只读"))
+    const b = Boolean(state.mixConfig?.blindReviewMix)
+    const s = Boolean(state.mixConfig?.swarmMix)
+    if (b && s) parts.push(t("双混"))
+    else if (b) parts.push(t("复核"))
+    else if (s) parts.push(t("蜂群"))
+    if (state.mixConfig?.hideUpgradeBanner) parts.push(t("隐藏升级"))
+    return parts.join(' · ')
+  }
   const effortLabel = value => EFFORT_CATALOG[value || '']?.label || t("默认")
   const effortsForModel = model => {
     if (!model) return [EFFORT_CATALOG[''], ...DEFAULT_EFFORT_KEYS.map(k => EFFORT_CATALOG[k])]
@@ -530,6 +652,11 @@
   }
   function saveSelection(selection) {
     state.selected = selection
+    const varUi = selectionVariantConfig(selection)
+    if (varUi && selection?.providerId) {
+      const { variantId } = parseVariantModelSlug(selection.model, varUi.variantSelector?.autoId)
+      if (variantId) saveAdapterVariantLocal(selection.providerId, variantId)
+    }
     if (selection && state.pendingReasoning !== null) {
       const chosen = normalizeEffortForModel(state.pendingReasoning, selection)
       state.reasoning = chosen
@@ -664,6 +791,12 @@
     const v = String(raw || '').trim()
     return EFFORT_ORDER.includes(v) ? v : ''
   }
+  function applyUpgradeBannerVisibility() {
+    const root = document.documentElement
+    if (!root) return
+    if (state.mixConfig?.hideUpgradeBanner) root.setAttribute('data-agy-hide-upgrade', 'true')
+    else root.removeAttribute('data-agy-hide-upgrade')
+  }
   function loadMixConfigLocal() {
     try {
       const parsed = JSON.parse(localStorage.getItem(MIX_KEY) || '{}')
@@ -674,6 +807,7 @@
         blindReviewMix: Boolean(parsed?.blindReviewMix),
         swarmMix: Boolean(parsed?.swarmMix),
         chatToolsMode: mode,
+        ...(parsed?.hideUpgradeBanner === true ? { hideUpgradeBanner: true } : {}),
         ...(exec ? { orchestratorExecutor: exec } : {}),
         ...(execEffort ? { orchestratorExecutorReasoning: execEffort } : {}),
       }
@@ -683,6 +817,9 @@
   }
   function saveMixConfigLocal(cfg) {
     const mode = CHAT_TOOLS.some(t => t.value === cfg?.chatToolsMode) ? cfg.chatToolsMode : (state.mixConfig?.chatToolsMode || 'web_readonly')
+    const hideUpgrade = typeof cfg?.hideUpgradeBanner === 'boolean'
+      ? cfg.hideUpgradeBanner
+      : Boolean(state.mixConfig?.hideUpgradeBanner)
     const exec = typeof cfg?.orchestratorExecutor === 'string'
       ? cfg.orchestratorExecutor.trim()
       : (typeof state.mixConfig?.orchestratorExecutor === 'string' ? state.mixConfig.orchestratorExecutor.trim() : '')
@@ -693,11 +830,13 @@
       blindReviewMix: Boolean(cfg?.blindReviewMix),
       swarmMix: Boolean(cfg?.swarmMix),
       chatToolsMode: mode,
+      ...(hideUpgrade ? { hideUpgradeBanner: true } : {}),
       ...(exec ? { orchestratorExecutor: exec } : {}),
       ...(execEffort ? { orchestratorExecutorReasoning: execEffort } : {}),
     }
     state.mixConfig = next
     try { localStorage.setItem(MIX_KEY, JSON.stringify(next)) } catch {}
+    applyUpgradeBannerVisibility()
     return next
   }
   function setOrchestratorExecutor(ref) {
@@ -744,9 +883,13 @@
     refreshMenu(true)
   }
   function toggleMixConfig(key) {
-    if (key !== 'blindReviewMix' && key !== 'swarmMix') return
-    const next = saveMixConfigLocal({ ...state.mixConfig, [key]: !state.mixConfig[key] })
-    try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'setMixConfig', ...next })) } catch {}
+    if (key !== 'blindReviewMix' && key !== 'swarmMix' && key !== 'hideUpgradeBanner') return
+    const nextVal = !state.mixConfig[key]
+    const next = saveMixConfigLocal({ ...state.mixConfig, [key]: nextVal })
+    const bridgePatch = key === 'hideUpgradeBanner'
+      ? { ...next, hideUpgradeBanner: nextVal }
+      : next
+    try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'setMixConfig', ...bridgePatch })) } catch {}
     applyTrigger()
     refreshMenu(true)
     syncComposerGenerating()
@@ -759,25 +902,64 @@
   }
   const uid = () => `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
 
+  const ICON_CODEX = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='black'%3E%3Cpath d='M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .51 4.911 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073zM13.26 22.43a4.476 4.476 0 0 1-2.876-1.04l.141-.081 4.779-2.758a.795.795 0 0 0 .392-.681v-6.737l2.02 1.168a.071.071 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494zM3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085 4.783 2.759a.771.771 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646zM2.34 7.896a4.485 4.485 0 0 1 2.366-1.973V11.6a.766.766 0 0 0 .388.676l5.815 3.355-2.02 1.168a.076.076 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667zm2.01-3.023l-.141-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.795.795 0 0 0-.393.681zm1.097-2.365l2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5z'/%3E%3C/svg%3E")`
+  const ICON_SPARK = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3l1.9 5.6L19.5 10.5l-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9L12 3Z'/%3E%3C/svg%3E")`
+  const ICON_CHECK = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.15' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12.5l4.5 4.5L19 7.5'/%3E%3C/svg%3E")`
+  const ICON_CHEVRON_RIGHT = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 6l6 6-6 6'/%3E%3C/svg%3E")`
+  const ICON_SLIDERS = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round'%3E%3Cpath d='M4 7h9M17 7h3M4 17h3M11 17h9'/%3E%3Ccircle cx='15' cy='7' r='2'/%3E%3Ccircle cx='9' cy='17' r='2'/%3E%3C/svg%3E")`
+
   function css() {
     if (document.getElementById('agy-supplier-style')) return
     const style = document.createElement('style')
     style.id = 'agy-supplier-style'
     style.textContent = `
+      :root[data-agy-hide-upgrade="true"] [data-testid="model-selector-plan-footer"],:root[data-agy-hide-upgrade="true"] [data-testid="model-quota-plan-footer"],:root[data-agy-hide-upgrade="true"] [role="separator"]:has(+ [data-testid="model-selector-plan-footer"]),:root[data-agy-hide-upgrade="true"] [role="separator"]:has(+ [data-testid="model-quota-plan-footer"]){display:none!important}
       [data-agy-supplier-active="true"]{font-size:0!important;gap:0!important}
       [data-agy-supplier-active="true"] > *:not(.agy-supplier-selected-label){display:none!important}
       [data-agy-supplier-mix-on="true"]:not([data-agy-supplier-active="true"]){position:relative}
       [data-agy-supplier-mix-on="true"]:not([data-agy-supplier-active="true"])::after{content:'';position:absolute;top:2px;right:2px;width:6px;height:6px;border-radius:50%;background:#16a34a;border:1px solid var(--card,var(--background,#fff));pointer-events:none}
       .agy-supplier-selected-label{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:260px;font-size:13px!important;line-height:18px!important;font-weight:500}
       .agy-supplier-selected-label b{width:6px;height:6px;border-radius:50%;background:#16a34a;flex:none}
+      .agy-supplier-selected-label[data-icon="openai"] b{width:14px;height:14px;border-radius:0;background-color:currentColor;opacity:.92;-webkit-mask-image:${ICON_CODEX};mask-image:${ICON_CODEX};-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;-webkit-mask-position:center;mask-position:center;-webkit-mask-size:contain;mask-size:contain}
+      .agy-supplier-selected-label[data-icon="spark"] b{width:14px;height:14px;border-radius:0;background-color:currentColor;opacity:.85;-webkit-mask-image:${ICON_SPARK};mask-image:${ICON_SPARK};-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;-webkit-mask-position:center;mask-position:center;-webkit-mask-size:contain;mask-size:contain}
       .agy-supplier-selected-label span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
       .agy-supplier-selected-label span::after{content:attr(data-agy-label)}
       .agy-supplier-selected-label em{font-style:normal;font-weight:400;font-size:12px;color:var(--muted-foreground,#71717a);white-space:nowrap;flex:none}
       .agy-supplier-selected-label em:not([data-agy-effort]){display:none}
       .agy-supplier-selected-label em::after{content:attr(data-agy-effort)}
       .agy-supplier-chevron{display:inline-block;width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(45deg) translateY(-1.5px);opacity:.65;flex:none;margin-left:1px}
-      [data-agy-supplier-menu]{border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));margin-top:4px;padding:6px 4px 8px;display:flex;flex-direction:column;gap:2px;min-height:0}
-      [data-agy-supplier-menu][data-agy-supplier-scroll="self"]{overflow-y:auto;max-height:min(44vh,340px);overscroll-behavior:contain;flex:0 1 auto}
+      [data-agy-supplier-menu]{border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));margin-top:4px;padding:6px 4px 4px;display:flex;flex-direction:column;gap:2px;min-height:0}
+      [data-agy-supplier-menu][data-agy-supplier-scroll="self"]{overflow-y:auto;max-height:min(48vh,360px);overscroll-behavior:contain;flex:0 1 auto}
+      [data-agy-variant-section]{display:flex;flex-direction:column;gap:1px;padding-bottom:3px;border-bottom:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 9%,transparent));margin-bottom:2px}
+      [data-agy-variant-head]{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:1px 8px 4px;min-height:24px}
+      [data-agy-variant-title]{font-size:11.5px;line-height:15px;font-weight:500;color:var(--muted-foreground,#71717a);white-space:nowrap;letter-spacing:.01em}
+      [data-agy-variant-pills]{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:999px;background:var(--muted,color-mix(in srgb,var(--foreground,#888) 7%,transparent));border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 10%,transparent));min-width:0}
+      [data-agy-variant-pill]{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);border-radius:999px;padding:2px 6px;font-size:10.5px;line-height:14px;font-weight:450;cursor:pointer;display:inline-flex;align-items:center;gap:3px;white-space:nowrap;font-variant-numeric:tabular-nums;transition:background-color .14s ease,color .14s ease,box-shadow .14s ease}
+      [data-agy-variant-pill]:hover{color:var(--foreground,inherit)}
+      [data-agy-variant-pill][data-active="true"]{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 14%,transparent));color:var(--foreground,inherit);font-weight:500;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--foreground,#18181b) 12%,transparent)}
+      .agy-variant-pct{font-size:10px;opacity:.85;font-weight:400}
+      .agy-variant-pct[data-tone="warning"]{color:#f59e0b;opacity:1}
+      .agy-variant-pct[data-tone="critical"]{color:#ef4444;opacity:1;font-weight:500}
+      @media (prefers-color-scheme: light){
+        .agy-variant-pct[data-tone="warning"]{color:#b45309}
+        .agy-variant-pct[data-tone="critical"]{color:#dc2626}
+      }
+      [data-agy-supplier-collapsible="settings"]{border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 9%,transparent));margin-top:3px;padding-top:3px;display:flex;flex-direction:column;gap:1px}
+      [data-agy-supplier-collapsible][data-open="false"] > [data-agy-supplier-collapsible-body]{display:none!important}
+      [data-agy-supplier-collapsible-body]{display:flex;flex-direction:column;gap:2px;padding-top:2px}
+      .agy-sup-fold-btn{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;height:30px;padding:0 8px;border-radius:7px;cursor:pointer;font-size:12.5px;line-height:17px;text-align:left;transition:background-color .12s ease,color .12s ease}
+      .agy-sup-fold-btn:hover{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent));color:var(--foreground,inherit)}
+      .agy-sup-fold-left{display:inline-flex;align-items:center;gap:8px;min-width:0;overflow:hidden}
+      .agy-sup-fold-left span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .agy-sup-fold-right{display:inline-flex;align-items:center;gap:6px;flex:none;font-size:11px;color:var(--muted-foreground,#71717a);font-variant-numeric:tabular-nums}
+      .agy-sup-fold-chev{width:12px;height:12px;flex:none;background-color:currentColor;opacity:.62;-webkit-mask-image:${ICON_CHEVRON_RIGHT};mask-image:${ICON_CHEVRON_RIGHT};-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;-webkit-mask-position:center;mask-position:center;-webkit-mask-size:contain;mask-size:contain;transition:transform .14s ease}
+      [data-agy-supplier-collapsible][data-open="true"] > .agy-sup-fold-btn .agy-sup-fold-chev{transform:rotate(90deg)}
+      .agy-sup-sliders-ico{width:14px;height:14px;flex:none;background-color:currentColor;opacity:.75;-webkit-mask-image:${ICON_SLIDERS};mask-image:${ICON_SLIDERS};-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;-webkit-mask-position:center;mask-position:center;-webkit-mask-size:contain;mask-size:contain}
+      [data-agy-supplier-item][data-icon="openai"] .model::before{content:'';width:15px;height:15px;flex:none;background-color:currentColor;opacity:.88;-webkit-mask-image:${ICON_CODEX};mask-image:${ICON_CODEX};-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;-webkit-mask-position:center;mask-position:center;-webkit-mask-size:contain;mask-size:contain}
+      [data-agy-supplier-item][data-icon="spark"] .model::before{content:'';width:14px;height:14px;flex:none;background-color:currentColor;opacity:.78;-webkit-mask-image:${ICON_SPARK};mask-image:${ICON_SPARK};-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;-webkit-mask-position:center;mask-position:center;-webkit-mask-size:contain;mask-size:contain}
+      [data-agy-supplier-item][data-icon] .model{display:inline-flex;align-items:center;gap:8px}
+      [data-agy-supplier-item] .tick[data-checked="true"]{display:inline-flex;align-items:center;justify-content:center}
+      [data-agy-supplier-item] .tick[data-checked="true"]::before{content:'';width:13px;height:13px;background-color:currentColor;opacity:.9;-webkit-mask-image:${ICON_CHECK};mask-image:${ICON_CHECK};-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;-webkit-mask-position:center;mask-position:center;-webkit-mask-size:contain;mask-size:contain}
       [data-agy-supplier-generating="true"] [data-testid="send-button"],[data-agy-supplier-generating="true"] button[aria-label="Send message"],[data-agy-supplier-generating="true"] button[aria-label="发送消息"],[data-agy-supplier-generating="true"] button[aria-label="傳送訊息"],[data-agy-supplier-generating="true"] button[data-agy-original-aria-label="Send message"],[data-agy-supplier-override-send="true"] [data-testid="send-button"],[data-agy-supplier-override-send="true"] button[aria-label="Send message"],[data-agy-supplier-override-send="true"] button[aria-label="发送消息"],[data-agy-supplier-override-send="true"] button[aria-label="傳送訊息"],[data-agy-supplier-override-send="true"] button[data-agy-original-aria-label="Send message"],[data-agy-supplier-hidden-anchor="true"]{display:none!important;visibility:hidden!important;opacity:0!important;pointer-events:none!important}
       [data-agy-supplier-has-floating="true"]{position:relative}
       .agy-supplier-composer-stop[data-agy-supplier-floating="true"],.agy-supplier-composer-send[data-agy-supplier-floating="true"]{position:absolute;right:10px;bottom:10px;z-index:20}
@@ -1004,16 +1186,30 @@
       label.append(dot, nameSpan, effortEl, chevron)
       trigger.appendChild(label)
     }
-    const conciseLabel = (selected.providerName && selected.model && selected.providerName.toLowerCase() === selected.model.toLowerCase())
-      ? selected.model
-      : selected.label
+    const varUi = selectionVariantConfig(selected)
+    const selIcon = varUi?.icon || selected.ui?.icon || ''
+    if (selIcon) label.setAttribute('data-icon', selIcon)
+    else label.removeAttribute('data-icon')
+    let conciseLabel = ''
+    let variantTag = ''
+    if (varUi) {
+      const vs = varUi.variantSelector
+      const { variantId, baseModel } = parseVariantModelSlug(selected.model, vs?.autoId)
+      conciseLabel = formatCompactModelTitle(baseModel)
+      variantTag = formatVariantBadge(variantId, vs)
+    } else {
+      conciseLabel = (selected.providerName && selected.model && selected.providerName.toLowerCase() === selected.model.toLowerCase())
+        ? selected.model
+        : selected.label
+    }
     const labelSpan = label.querySelector('span')
     labelSpan.textContent = ''
     labelSpan.setAttribute('data-agy-label', conciseLabel)
     const effortEl = label.querySelector('em')
     if (effortEl) {
       effortEl.textContent = ''
-      effortEl.removeAttribute('data-agy-effort')
+      if (variantTag) effortEl.setAttribute('data-agy-effort', variantTag)
+      else effortEl.removeAttribute('data-agy-effort')
     }
     const effortOptions = effortsForModel(selected)
     if (!effortOptions.length) {
@@ -1225,7 +1421,7 @@
       }
       addExecItem('', t("关闭（手动调用）"))
       for (const p of state.catalog) {
-        if (!p.models?.length) continue
+        if (!p.models?.length || p.protocol === 'stdio-adapter' || p.excludeFromAutoMix === true) continue
         const grp = document.createElement('div')
         grp.setAttribute('data-agy-supplier-group', '')
         grp.textContent = p.name
@@ -1263,7 +1459,16 @@
     let section = panel.querySelector('[data-agy-supplier-menu]')
     const activeEffort = state.selected ? (state.reasoning || '') : (state.pendingReasoning ?? '')
     const openKey = state.openSubmenu ? `${state.openSubmenu.kind}:${state.openSubmenu.id || ''}` : ''
-    const signature = JSON.stringify([state.catalog, state.selected?.ref || '', activeEffort, state.pendingReasoning, state.mixConfig, openKey])
+    const variantProviders = state.catalog.filter(p => hasVariantSelector(p) && p.models?.length)
+    const submenuProviders = state.catalog.filter(p => !hasVariantSelector(p) && p.models?.length)
+    const quotasByProvider = new Map()
+    const quotaSigParts = []
+    for (const vp of variantProviders) {
+      const q = readLiveVariantQuotas(vp.ui?.variantSelector?.quotaGlobalKey)
+      quotasByProvider.set(vp.id, q)
+      quotaSigParts.push(`${vp.id}:${Object.entries(q).map(([k, v]) => `${k}=${v.h5 ?? '-'}/${v.w7 ?? '-'}`).join(',')}`)
+    }
+    const signature = JSON.stringify([state.catalog, state.selected?.ref || '', activeEffort, state.pendingReasoning, state.mixConfig, openKey, state.adapterVariants, state.uiFold, quotaSigParts.join('|')])
     if (section && section.parentElement !== scroll) {
       scroll.appendChild(section)
     }
@@ -1290,13 +1495,108 @@
     heading.append(title, count)
     section.appendChild(heading)
 
-    if (!state.catalog.length) {
+    if (!variantProviders.length && !submenuProviders.length) {
       const empty = document.createElement('div')
       empty.setAttribute('data-agy-supplier-empty', '')
       empty.textContent = t("暂无外接模型，请先在 Powertools → 高级功能中添加，或编辑 ~/.gemini/antigravity/plugin_data/agy-supplier-models/config.json。")
       section.appendChild(empty)
     } else {
-      for (const provider of state.catalog) {
+      for (const provider of variantProviders) {
+        const vs = provider.ui.variantSelector
+        const autoId = String(vs.autoId || 'auto').toLowerCase()
+        const quotas = quotasByProvider.get(provider.id) || {}
+        const varOrder = []
+        const varSet = new Set()
+        const baseOrder = []
+        const baseSet = new Set()
+        const byPair = new Map()
+        for (const m of provider.models) {
+          const { variantId, baseModel } = parseVariantModelSlug(m.model, autoId)
+          if (!varSet.has(variantId)) { varSet.add(variantId); varOrder.push(variantId) }
+          if (!baseSet.has(baseModel)) { baseSet.add(baseModel); baseOrder.push(baseModel) }
+          byPair.set(`${variantId}/${baseModel}`, m)
+        }
+        const savedVar = state.adapterVariants?.[provider.id]
+        const activeVar = varSet.has(savedVar) ? savedVar : (varOrder[0] || autoId)
+        if (activeVar && activeVar !== savedVar) {
+          state.adapterVariants = { ...(state.adapterVariants || {}), [provider.id]: activeVar }
+        }
+        const secWrap = document.createElement('div')
+        secWrap.setAttribute('data-agy-variant-section', provider.id)
+        const head = document.createElement('div')
+        head.setAttribute('data-agy-variant-head', '')
+        const titleEl = document.createElement('span')
+        titleEl.setAttribute('data-agy-variant-title', '')
+        titleEl.textContent = provider.ui?.shortTitle || provider.name
+        titleEl.title = provider.name
+        const pills = document.createElement('div')
+        pills.setAttribute('data-agy-variant-pills', '')
+        for (const vid of varOrder) {
+          const btn = document.createElement('button')
+          btn.type = 'button'
+          btn.setAttribute('data-agy-variant-pill', vid)
+          btn.setAttribute('data-provider-id', provider.id)
+          if (vid === activeVar) btn.setAttribute('data-active', 'true')
+          const q = quotas[vid]
+          const shortTxt = document.createElement('span')
+          shortTxt.textContent = formatVariantPillShort(vid, vs)
+          btn.appendChild(shortTxt)
+          if (vid !== autoId && q && typeof q.h5 === 'number') {
+            const pctEl = document.createElement('span')
+            pctEl.className = 'agy-variant-pct'
+            pctEl.setAttribute('data-tone', quotaTone(q.h5))
+            pctEl.textContent = `${q.h5}%`
+            btn.appendChild(pctEl)
+          }
+          if (vid === autoId) {
+            btn.title = t(vs.autoTooltip || "自动均衡选号：优先空闲且 5h/周余量最高账号，遇限流自动切换")
+          } else if (q) {
+            const parts = [q.label]
+            if (typeof q.h5 === 'number') parts.push(`5h ${q.h5}%`)
+            if (typeof q.w7 === 'number') parts.push(`7d ${q.w7}%`)
+            btn.title = parts.join(' · ')
+          } else {
+            btn.title = formatVariantBadge(vid, vs)
+          }
+          pills.appendChild(btn)
+        }
+        head.append(titleEl, pills)
+        secWrap.appendChild(head)
+        for (const baseModel of baseOrder) {
+          const entry = byPair.get(`${activeVar}/${baseModel}`) || byPair.get(`${varOrder[0]}/${baseModel}`)
+          if (!entry) continue
+          const isActive = state.selected?.ref === entry.ref
+          const button = document.createElement('button')
+          button.type = 'button'
+          button.setAttribute('role', 'menuitem')
+          button.setAttribute('data-agy-supplier-item', '')
+          button.setAttribute('data-agy-variant-item', provider.id)
+          button.setAttribute('data-icon', provider.ui?.icon || 'spark')
+          button.setAttribute('data-ref', entry.ref)
+          if (isActive) button.setAttribute('data-active', 'true')
+          const text = document.createElement('span')
+          text.className = 'model'
+          text.textContent = formatCompactModelTitle(baseModel)
+          text.title = `${entry.label}${quotas[activeVar]?.h5 != null ? ` · 5h ${quotas[activeVar].h5}%` : ''}`
+          button.appendChild(text)
+          const modelEffortOpts = effortsForModel(entry)
+          if (isActive && modelEffortOpts.length && state.reasoning) {
+            const badge = document.createElement('span')
+            badge.setAttribute('data-agy-supplier-effort-badge', '')
+            badge.textContent = effortLabel(normalizeEffortForModel(state.reasoning, entry))
+            button.appendChild(badge)
+          }
+          const tick = document.createElement('span')
+          tick.className = 'tick'
+          tick.setAttribute('aria-hidden', 'true')
+          if (isActive) tick.setAttribute('data-checked', 'true')
+          button.appendChild(tick)
+          secWrap.appendChild(button)
+        }
+        section.appendChild(secWrap)
+      }
+
+      for (const provider of submenuProviders) {
         if (!provider.models?.length) continue
         const isProvSelected = state.selected?.providerId === provider.id
         const isOpen = state.openSubmenu?.kind === 'provider' && state.openSubmenu.id === provider.id
@@ -1369,6 +1669,36 @@
     execBtn.append(execLeft, execRight)
     section.appendChild(execBtn)
 
+    const settingsOpen = Boolean(state.uiFold?.settings)
+    const settingsWrap = document.createElement('div')
+    settingsWrap.setAttribute('data-agy-supplier-collapsible', 'settings')
+    settingsWrap.setAttribute('data-open', settingsOpen ? 'true' : 'false')
+    const settingsBtn = document.createElement('button')
+    settingsBtn.type = 'button'
+    settingsBtn.className = 'agy-sup-fold-btn'
+    settingsBtn.setAttribute('data-agy-supplier-toggle-settings', '')
+    settingsBtn.setAttribute('aria-expanded', settingsOpen ? 'true' : 'false')
+    const sLeft = document.createElement('span')
+    sLeft.className = 'agy-sup-fold-left'
+    const sIco = document.createElement('i')
+    sIco.className = 'agy-sup-sliders-ico'
+    sIco.setAttribute('aria-hidden', 'true')
+    const sLabel = document.createElement('span')
+    sLabel.textContent = t("协作与权限")
+    sLeft.append(sIco, sLabel)
+    const sRight = document.createElement('span')
+    sRight.className = 'agy-sup-fold-right'
+    const sSum = document.createElement('span')
+    sSum.textContent = summarizeSettings()
+    const sChev = document.createElement('i')
+    sChev.className = 'agy-sup-fold-chev'
+    sChev.setAttribute('aria-hidden', 'true')
+    sRight.append(sSum, sChev)
+    settingsBtn.append(sLeft, sRight)
+    settingsWrap.appendChild(settingsBtn)
+
+    const settingsBody = document.createElement('div')
+    settingsBody.setAttribute('data-agy-supplier-collapsible-body', '')
     const mixBox = document.createElement('div')
     mixBox.setAttribute('data-agy-supplier-mix-box', '')
     const toolsRow = document.createElement('div')
@@ -1393,6 +1723,7 @@
     const mixItems = [
       { key: 'blindReviewMix', title: t("交叉复核"), note: t("复杂任务自动找其他模型一起把关") },
       { key: 'swarmMix', title: t("蜂群协作"), note: t("开蜂群时自动让外接模型参与分工") },
+      { key: 'hideUpgradeBanner', title: t("隐藏升级推广栏"), note: t("隐藏模型选择器与用量面板底部的升级提示") },
     ]
     for (const item of mixItems) {
       const checked = Boolean(state.mixConfig?.[item.key])
@@ -1431,7 +1762,9 @@
       sshNote.textContent = t("SSH 远端 ({0})：设置保存在本机，请在右侧控制台一键同步", remoteCtx.remoteHost)
       mixBox.appendChild(sshNote)
     }
-    section.appendChild(mixBox)
+    settingsBody.appendChild(mixBox)
+    settingsWrap.appendChild(settingsBody)
+    section.appendChild(settingsWrap)
   }
 
   function closeMenu() {
@@ -3336,7 +3669,7 @@
       }
       return true
     },
-    complete(requestId, text, convId, trace) {
+    complete(requestId, text, convId, trace, meta = null) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       const live = state.liveTurns.get(requestId)
       if (!state.pending.has(requestId) && !live) return false
@@ -3346,6 +3679,7 @@
       const now = Date.now()
       const storedAt = live?.startedAt || live?.turn?.at || readHistory(historyKeyFor(targetConvId)).find(t => t.id === requestId)?.at || now
       const patch = { answer: text || '', pending: false, error: null, stopped: false, durationMs: Math.max(0, now - storedAt) }
+      if (meta && typeof meta.label === 'string' && meta.label.trim()) patch.label = meta.label.trim()
       if (trace) patch.trace = trace
       else if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
@@ -3395,6 +3729,7 @@
     setMixConfig(cfg) {
       saveMixConfigLocal({
         ...(cfg || {}),
+        hideUpgradeBanner: Boolean(cfg?.hideUpgradeBanner),
         orchestratorExecutor: typeof cfg?.orchestratorExecutor === 'string' ? cfg.orchestratorExecutor : '',
         orchestratorExecutorReasoning: typeof cfg?.orchestratorExecutorReasoning === 'string' ? cfg.orchestratorExecutorReasoning : '',
       })
@@ -3463,6 +3798,7 @@
       document.querySelectorAll('[data-agy-supplier-effort-host]').forEach(el => {
         el.removeAttribute('data-agy-supplier-effort-host')
       })
+      document.documentElement?.removeAttribute?.('data-agy-hide-upgrade')
       document.querySelectorAll('[data-agy-supplier-menu],[data-agy-supplier-portal],[data-agy-supplier-effort-portal],[data-agy-supplier-trigger-effort],[data-agy-supplier-thread],[data-agy-supplier-turn],[data-agy-supplier-status],[data-agy-supplier-composer-stop],[data-agy-supplier-send],#agy-supplier-style').forEach(el => el.remove())
       delete globalThis.__agySupplier
       delete globalThis.__agySupplierHost
@@ -3471,6 +3807,7 @@
 
   function isNativeModelPanelSelection(target) {
     if (!target || target.closest?.('[data-agy-supplier-menu], [data-agy-supplier-portal], [data-agy-supplier-effort-portal], [data-agy-supplier-trigger-effort]')) return false
+    if (target.closest?.('[data-testid="model-selector-view-usage"], [data-testid="model-selector-plan-footer"], [data-testid="model-quota-plan-footer"], [data-testid="model-quota-panel"]')) return false
     if (target.closest?.('[data-testid="model-selector-effort-option"]')) return true
     const panel = target.closest?.('[data-testid="model-selector-panel"]')
     const radio = target.closest?.('[role="menuitemradio"]')
@@ -3751,6 +4088,20 @@
       syncTurns()
       return
     }
+    const variantPillBtn = event.target.closest?.('[data-agy-variant-pill]')
+    if (variantPillBtn) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      selectAdapterVariant(variantPillBtn.getAttribute('data-provider-id'), variantPillBtn.getAttribute('data-agy-variant-pill'))
+      return
+    }
+    const toggleSettingsBtn = event.target.closest?.('[data-agy-supplier-toggle-settings]')
+    if (toggleSettingsBtn) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      toggleSettingsFold()
+      return
+    }
     const mixToggle = event.target.closest?.('[data-agy-supplier-mix-toggle]') || event.target.closest?.('[data-agy-supplier-mix-row]')
     if (mixToggle) {
       event.preventDefault()
@@ -3829,6 +4180,7 @@
 
   function tick() {
     css()
+    applyUpgradeBannerVisibility()
     ensureBindings()
     if (syncConversationChange()) return
     syncWorkspaceToSidecar()
@@ -3954,14 +4306,22 @@
     toolEvent: (id, ev, convId) => hostApi.toolEvent(id, ev, convId),
     heartbeat: (id, convId, statusText) => hostApi.heartbeat(id, convId, statusText),
     stopped: (id, convId) => hostApi.stopped(id, convId),
-    complete: (id, text, convId, trace) => hostApi.complete(id, text, convId, trace),
+    complete: (id, text, convId, trace, meta) => hostApi.complete(id, text, convId, trace, meta),
     error: (id, message, convId) => hostApi.error(id, message, convId),
     hydrateHistory: (convId, turns, selectedRef) => hostApi.hydrateHistory(convId, turns, selectedRef),
   }
   state.lastConversationId = conversationId()
   state.mixConfig = loadMixConfigLocal()
+  state.adapterVariants = loadAdapterVariantsLocal()
+  state.uiFold = loadUiFoldLocal()
   state.selected = loadSelection()
+  const initVarUi = selectionVariantConfig(state.selected)
+  if (initVarUi && state.selected?.providerId) {
+    const { variantId } = parseVariantModelSlug(state.selected.model, initVarUi.variantSelector?.autoId)
+    if (variantId) state.adapterVariants[state.selected.providerId] = variantId
+  }
   state.reasoning = loadReasoning(state.selected?.ref)
+  applyUpgradeBannerVisibility()
   reconcileStalePending(state.lastConversationId)
   tick()
   return { ok: true, version: VERSION, models: allModels().length }
