@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { compactTurns } from '../history_store.mjs'
 import util from 'node:util'
 import vm from 'node:vm'
 
 import { renderSupplierRuntime } from '../i18n.mjs'
+
+it('ships no legacy message controls or tool styles alongside the native renderer', () => {
+  const runtime = renderSupplierRuntime()
+  assert.doesNotMatch(runtime, /data-agy-supplier-(?:thread|turn|stop|hide-empty)\b|\.agy-supplier-tool(?:s|-)\b|openLocalLink/)
+})
 
 class FakeElement {
   constructor(tag, doc) {
@@ -40,6 +46,7 @@ class FakeElement {
     this._textContent = str
     if (str) this.appendChild(new FakeTextNode(str))
   }
+  get firstChild() { return this.children[0] ?? null }
   get innerText() { return this.textContent }
   set innerText(v) { this.textContent = v }
   get innerHTML() { return this._innerHTML }
@@ -120,6 +127,8 @@ class FakeElement {
 
 class FakeTextNode {
   constructor(text) { this._text = String(text ?? ''); this.parentElement = null; this.children = [] }
+  get length() { return this._text.length }
+  appendData(text) { this._text += text }
   get textContent() { return this._text }
   matches() { return false }
   closest() { return null }
@@ -194,7 +203,7 @@ function matchSelector(el, sel, scope) {
   })
 }
 
-function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA', preferredLocale, browserLocale } = {}) {
+function createHarness({ metrics, activity, seedLocalStorage = {}, initialPath = '/c/convA', preferredLocale, browserLocale } = {}) {
   const store = new Map(Object.entries(seedLocalStorage))
   let setItemCount = 0
   const localStorage = {
@@ -250,7 +259,23 @@ function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA', prefer
   const timers = []
   const location = { pathname: initialPath }
   let fakeSteps = []
+  let projected
+  const pair = {
+    trueState: {
+      getState: () => ({ agentState: { conversationId: location.pathname.split('/').at(-1), fullyIdle: true,
+        trajectorySlice: { stepsSlice: { startIndex: 0 }, stepsInSlice: fakeSteps, totalStepsLength: fakeSteps.length } } }),
+      onDidChange: () => ({ dispose() {} }),
+    },
+    optimisticState: { getState: () => projected, setState: value => { projected = value } },
+  }
   const sandbox = {
+    __agyPowertools: metrics || activity ? {metrics, activity} : undefined,
+    __agyNativeBindings: {
+      Wb: (_, value) => value,
+      I: { CascadeConfigSchema: {}, CascadePlannerConfigSchema: {}, PromptSectionCustomizationConfigSchema: {},
+        CortexStepType: { USER_INPUT: 14, PLANNER_RESPONSE: 15, MCP_TOOL: 38 }, CortexStepStatus: { DONE: 3, GENERATING: 8, RUNNING: 2, ERROR: 7, CANCELED: 6 },
+        CortexStepMetadataSchema: {}, CortexStepUserInputSchema: {}, CortexStepPlannerResponseSchema: {}, CortexStepMcpToolSchema: {} },
+    },
     window: null,
     document: doc,
     location,
@@ -265,7 +290,7 @@ function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA', prefer
     crypto: { randomUUID: () => 'uuid-test-1' },
     setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); timers.push(t); return t },
     clearTimeout,
-    setInterval: (fn, ms) => { const t = setInterval(fn, ms); timers.push(t); return t },
+    setInterval: (fn, ms) => { if (ms === 1200) sandbox.runHealthTick = fn; const t = setInterval(fn, ms); timers.push(t); return t },
     clearInterval,
     __agySupplierBridge: payload => {
       const parsed = JSON.parse(payload)
@@ -276,6 +301,7 @@ function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA', prefer
   }
   // Attach fake React fiber so nativeDialogMessages reads structured trajectory steps
   composer.__reactFiber$test = {
+    memoizedState: { memoizedState: pair },
     tag: 10,
     memoizedProps: {
       value: {
@@ -317,6 +343,8 @@ function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA', prefer
 
   return {
     sandbox, doc, trigger, panel, composer, editor, thread, view, location, localStorage, listeners, bridgeCalls, allBridgeCalls,
+    pair,
+    projected: () => projected?.agentState.trajectorySlice.stepsInSlice || [],
     setFakeSteps: steps => { fakeSteps = steps },
     clickEl,
     sendText,
@@ -468,7 +496,51 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     env.cleanup()
   })
 
-  it('throttles localStorage writes during streaming, shows 正在思考…, and preserves <details open> on complete', async () => {
+  it('batches deltas and ignores a stale paint after completion', async () => {
+    const env = createHarness()
+    try {
+      const frames = []
+      env.sandbox.requestAnimationFrame = fn => frames.push(fn)
+      pickFirstSupplierModel(env)
+      await env.sendText('stream batching')
+      const id = env.bridgeCalls[0].requestId
+      const host = env.sandbox.__agySupplierHost
+      const reply = () => env.projected().at(-1).step.value.response
+      for (let i = 0; i < 100; i++) host.delta(id, 'x')
+      assert.equal(frames.length, 1)
+      frames.shift()()
+      assert.equal(reply(), 'x'.repeat(100))
+      host.delta(id, '\n**ok**')
+      frames.shift()()
+      assert.equal(reply(), 'x'.repeat(100) + '\n**ok**')
+      host.delta(id, ' end')
+      host.complete(id, 'x'.repeat(100) + '\n**ok** end', 'convA')
+      frames.shift()()
+      assert.match(reply(), /\*\*ok\*\* end$/)
+    } finally { env.cleanup() }
+  })
+
+  it('keeps unpainted text on stop and ignores stale frames after navigation', async () => {
+    const env = createHarness()
+    try {
+      const frames = []
+      env.sandbox.requestAnimationFrame = fn => frames.push(fn)
+      pickFirstSupplierModel(env)
+      await env.sendText('stream stop')
+      const id = env.bridgeCalls[0].requestId
+      const host = env.sandbox.__agySupplierHost
+      host.delta(id, 'saved')
+      env.location.pathname = '/c/convB'
+      env.listeners.win.find(l => l.type === 'popstate').fn()
+      frames.shift()()
+      assert.equal(env.doc.querySelector('.agy-supplier-stream'), null)
+      host.delta(id, ' tail', 'convA')
+      host.stopped(id, 'convA')
+      assert.equal(JSON.parse(env.localStorage.getItem('agySupplierHistory:convA'))[0].answer, 'saved tail')
+    } finally { env.cleanup() }
+  })
+
+  it('throttles writes and excludes private reasoning from projected steps', async () => {
     const env = createHarness()
     pickFirstSupplierModel(env)
     await env.sendText('stream perf')
@@ -476,48 +548,24 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
 
     env.localStorage.resetSetItemCount()
     for (let i = 0; i < 20; i++) env.sandbox.__agySupplierHost.reasoning(reqId, 'r')
-    const bodyWhileThinking = env.doc.querySelector('.agy-supplier-body')
-    assert.match(bodyWhileThinking.textContent, /正在思考…/)
-
-    const detailsBefore = env.doc.querySelector('.agy-supplier-thinking')
-    detailsBefore.setAttribute('open', '')
+    assert.equal(env.projected().at(-1).step.value.response, '…')
     for (let i = 0; i < 40; i++) env.sandbox.__agySupplierHost.delta(reqId, 'x')
     // Throttled: far fewer than 60 synchronous writes
     assert.ok(env.localStorage.getSetItemCount() <= 4, `Expected throttled writes <= 4, got ${env.localStorage.getSetItemCount()}`)
 
     env.sandbox.__agySupplierHost.complete(reqId, 'x'.repeat(40), 'convA', 'r'.repeat(20))
-    const detailsAfter = env.doc.querySelector('.agy-supplier-thinking')
-    assert.equal(detailsAfter.open, true)
+    assert.doesNotMatch(JSON.stringify(env.projected().map(x => x.step)), /rrrr/)
     env.cleanup()
   })
 
-  it('renders CRLF code fences, inline code/URL with *, H5, HR, tables, and code copy buttons', async () => {
+  it('delegates Markdown intact to the native renderer without mounting custom DOM', async () => {
     const env = createHarness()
     pickFirstSupplierModel(env)
-    await env.sendText('md test')
-    const reqId = env.bridgeCalls[0].requestId
-    const md = [
-      'Code: `a * b * c`',
-      'Link: [doc](https://ex.com/a*b*c)',
-      '##### Heading5',
-      '---',
-      '| K | V |',
-      '|---|---|',
-      '| 1 | ~~old~~ |',
-      '```js',
-      'const x = 1',
-      '```',
-    ].join('\r\n')
-    env.sandbox.__agySupplierHost.complete(reqId, md, 'convA')
-    const html = env.doc.querySelector('.agy-supplier-body').innerHTML
-    assert.ok(html.includes('<code>a * b * c</code>'))
-    assert.ok(html.includes('href="https://ex.com/a*b*c"'))
-    assert.ok(html.includes('<h5>Heading5</h5>'))
-    assert.ok(html.includes('<hr>'))
-    assert.ok(html.includes('<table>'))
-    assert.ok(html.includes('<del>old</del>'))
-    assert.ok(html.includes('data-agy-supplier-copy-code'))
-    assert.ok(html.includes('<pre data-lang="js"><code>const x = 1</code></pre>'))
+    await env.sendText('markdown')
+    const text = '##### H5\r\n```js\r\n**code**\r\n```\r\n|a|b|\r\n|---|---|'
+    env.sandbox.__agySupplierHost.complete(env.bridgeCalls[0].requestId, text, 'convA')
+    assert.equal(env.projected().at(-1).step.value.response, text)
+    assert.equal(env.doc.querySelector('.agy-supplier-body'), null)
     env.cleanup()
   })
 
@@ -551,27 +599,14 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     env.cleanup()
   })
 
-  it('supports retry, delete, and stop fallback when sidecar does not respond', async () => {
+  it('rejects late deltas and forwards stop through the composer', async () => {
     const env = createHarness()
     pickFirstSupplierModel(env)
     await env.sendText('first try')
     const req1 = env.bridgeCalls[0].requestId
     env.sandbox.__agySupplierHost.complete(req1, 'done1', 'convA')
 
-    // Retry
-    const retryBtn = env.doc.querySelector('[data-agy-supplier-retry]')
-    assert.ok(retryBtn)
-    env.clickEl(retryBtn)
-    await new Promise(resolve => setTimeout(resolve, 20))
-    assert.equal(env.bridgeCalls.length, 2)
-    assert.equal(env.bridgeCalls[1].messages.at(-1).content, 'first try')
-
-    // Delete first turn
-    const delBtn = env.doc.querySelector(`[data-agy-supplier-delete="${req1}"]`)
-    env.clickEl(delBtn)
-    const histAfterDel = JSON.parse(env.localStorage.getItem('agySupplierHistory:convA'))
-    assert.equal(histAfterDel.some(t => t.id === req1), false)
-
+    assert.equal(env.sandbox.__agySupplierHost.delta(req1, 'late', 'convA'), false)
     // Stop button disables and switches label + attachment warning + status close button
     const att = env.composer.appendChild(env.doc.createElement('img'))
     att.setAttribute('src', 'x.png')
@@ -582,11 +617,11 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     env.clickEl(statusBox.querySelector('[data-agy-supplier-close-status]'))
     assert.equal(env.doc.querySelector('[data-agy-supplier-status]'), null)
 
-    const stopBtn = env.doc.querySelector('[data-agy-supplier-stop]')
+    const stopBtn = env.doc.querySelector('[data-agy-supplier-composer-stop]')
     assert.ok(stopBtn)
     env.clickEl(stopBtn)
     assert.equal(stopBtn.disabled, true)
-    assert.equal(stopBtn.textContent, '正在停止…')
+    assert.equal(env.bridgeCalls.at(-1).type, 'abort')
     env.cleanup()
   })
 
@@ -639,6 +674,75 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     env.cleanup()
   })
 
+  it('uses the same activity UI for different catalog protocols and final-only snapshots', async () => {
+    for (const protocol of ['openai', 'openai-responses', 'anthropic', 'gemini']) {
+      const env = createHarness({ preferredLocale: 'en-US' })
+      const provider = `fixture-${protocol}`
+      env.sandbox.__agySupplier.setCatalog([{ id: provider, name: provider, protocol,
+        models: [{ ref: `${provider}::demo`, label: provider, provider, model: 'demo' }] }])
+      pickFirstSupplierModel(env)
+      await env.sendText('inspect')
+      const id = env.bridgeCalls.at(-1).requestId
+      const host = env.sandbox.__agySupplierHost
+      host.delta(id, 'plan', 'convA')
+      host.toolEvent(id, { id: 't', name: 'read_file', round: 1, status: 'running' }, 'convA')
+      host.toolEvent(id, { id: 't', name: 'read_file', round: 1, status: 'ok' }, 'convA')
+      host.complete(id, 'done', 'convA')
+      assert.deepEqual(Array.from(env.projected(), x => x.step.value.response || x.step.value.toolCall?.name || x.step.value.userResponse), ['inspect', 'plan', 'read_file', 'done'])
+      env.cleanup()
+    }
+  })
+
+  it('replays interleaved rounds without repeating notes in the final answer', async () => {
+    const env = createHarness()
+    pickFirstSupplierModel(env)
+    await env.sendText('two rounds')
+    const id = env.bridgeCalls[0].requestId
+    const host = env.sandbox.__agySupplierHost
+    const emit = (round, key, status) => host.toolEvent(id, { id: key, round, name: 'read_file', args: { path: '/tmp/' + key + '.txt' }, status }, 'convA')
+    host.reasoning(id, 'summary one', 'convA')
+    host.delta(id, 'note one', 'convA')
+    emit(1, 'a', 'running')
+    assert.equal(env.projected().at(-2).step.value.result.value, 'running')
+    const first = env.projected()[0]
+    const running = env.projected().at(-2)
+    assert.equal(running.status, 2)
+    assert.equal(env.projected().at(-1).status, 8)
+    emit(1, 'b', 'running')
+    assert.equal(env.projected()[0], first)
+    assert.equal(env.projected().at(-3), running)
+    assert.equal(env.pair.optimisticState.getState().agentState.trajectorySlice.totalStepsLength, env.projected().length)
+    assert.equal(env.pair.trueState.getState().agentState.trajectorySlice.totalStepsLength, 0)
+    emit(1, 'b', 'ok')
+    emit(1, 'a', 'ok')
+    host.reasoning(id, 'summary two', 'convA')
+    host.delta(id, 'note two', 'convA')
+    emit(2, 'c', 'running')
+    emit(2, 'c', 'error')
+    host.complete(id, 'note onenote twofinal', 'convA', 'summary onesummary two')
+    const saved = compactTurns(JSON.parse(env.localStorage.getItem('agySupplierHistory:convA')))
+    assert.deepEqual(saved.at(-1).steps.map(s => s.end), [2, 3])
+    const replay = createHarness({ seedLocalStorage: { 'agySupplierHistory:convA': JSON.stringify(saved) } })
+    for (const view of [env, replay]) {
+      assert.deepEqual(Array.from(view.projected(), x => x.step.value.response || x.step.value.toolCall?.id || x.step.value.userResponse),
+        ['two rounds', 'note one', 'a', 'b', 'note two', 'c', 'final'])
+      view.cleanup()
+    }
+  })
+
+  it('keeps stopped tool activity visible without inventing a reasoning summary', async () => {
+    const env = createHarness()
+    pickFirstSupplierModel(env)
+    await env.sendText('stop')
+    const id = env.bridgeCalls[0].requestId
+    const host = env.sandbox.__agySupplierHost
+    host.toolEvent(id, { id: 'r', round: 1, name: 'read_file', status: 'running' }, 'convA')
+    host.stopped(id, 'convA')
+    assert.equal(env.projected().at(-2).step.value.result.value, 'stopped')
+    assert.match(env.projected().at(-1).step.value.response, /已停止/)
+    env.cleanup()
+  })
+
   it('renders live toolEvent progress and collapsible tool trace in chat turns', async () => {
     const env = createHarness()
     pickFirstSupplierModel(env)
@@ -646,60 +750,21 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     const reqId = env.bridgeCalls[0].requestId
 
     assert.equal(env.sandbox.__agySupplierHost.toolEvent(reqId, { id: 't1', name: 'web_search', args: { query: 'Node 24' }, status: 'running' }, 'convA'), true)
-    assert.match(env.doc.querySelector('.agy-supplier-body').textContent, /正在执行 web_search/)
-    assert.match(env.doc.querySelector('.agy-supplier-tools summary').textContent, /正在调用 web_search/)
-
-    env.sandbox.__agySupplierHost.toolEvent(reqId, { id: 't1', name: 'web_search', args: { query: 'Node 24' }, status: 'ok', summary: '6 条结果' }, 'convA')
-    env.sandbox.__agySupplierHost.complete(reqId, 'Found Node 24 info', 'convA')
-    const toolsSummary = env.doc.querySelector('.agy-supplier-tools summary')
-    assert.match(toolsSummary.textContent, /工具调用 · 1 次/)
-    assert.match(env.doc.querySelector('.agy-supplier-tools-list').textContent, /6 条结果/)
+    assert.equal(env.projected().at(-2).step.value.result.value, 'running')
+    env.sandbox.__agySupplierHost.toolEvent(reqId, { id: 't1', name: 'web_search', status: 'ok', summary: 'found' }, 'convA')
+    assert.equal(env.projected().at(-2).step.value.result.value, 'ok: found')
+    assert.equal(env.projected().length, 3)
     env.cleanup()
   })
 
-  it('keeps supplier turns visible in autoscroll-viewport across async mount, empty placeholder, and conversation switching', async () => {
-    const env = createHarness({
-      seedLocalStorage: {
-        'agySupplierHistory:convA': JSON.stringify([
-          { id: 'tA', prompt: 'Q in A', answer: 'Visible answer A', pending: false },
-        ]),
-      },
-    })
-    // Simulate real Antigravity DOM: empty-state inside autoscroll-viewport, no .gap-y-3 yet
-    env.view.replaceChildren()
-    const viewport = env.view.appendChild(env.doc.createElement('div'))
-    viewport.setAttribute('data-testid', 'autoscroll-viewport')
-    const col = viewport.appendChild(env.doc.createElement('div'))
-    col.className = 'mx-auto w-full'
-    const emptyState = col.appendChild(env.doc.createElement('div'))
-    emptyState.className = 'h-full flex items-center justify-center'
-    emptyState.textContent = 'Empty welcome'
-
-    // Switch away to convB (no history), then back to convA
-    env.location.pathname = '/c/convB'
-    env.listeners.win.find(l => l.type === 'popstate').fn()
-    assert.equal(env.doc.querySelectorAll('[data-agy-supplier-turn]').length, 0)
-
-    env.location.pathname = '/c/convA'
-    env.listeners.win.find(l => l.type === 'popstate').fn()
-    const supThread = env.doc.querySelector('[data-agy-supplier-thread]')
-    assert.ok(supThread)
-    assert.equal(supThread.parentElement, col)
-    assert.equal(emptyState.getAttribute('data-agy-supplier-hide-empty'), 'true')
-    assert.ok(supThread.querySelector('[data-agy-supplier-turn="tA"]'))
-    assert.equal(viewport.scrollTop, viewport.scrollHeight)
-
-    // Now simulate React asynchronously mounting native .gap-y-3 thread later:
-    // syncTurns must reparent tA into real native .gap-y-3 and restore emptyState attribute
-    const nativeThread = col.appendChild(env.doc.createElement('div'))
-    nativeThread.className = 'relative flex flex-col gap-y-3'
-    env.sandbox.__agySupplier.setCatalog([{ id: 'p1', name: 'workbuddy', protocol: 'openai', models: [{ ref: 'p1::glm-5.3', label: 'workbuddy / glm-5.3', provider: 'workbuddy', model: 'glm-5.3' }] }])
-    const movedTurn = nativeThread.querySelector('[data-agy-supplier-turn="tA"]')
-    assert.ok(movedTurn, 'tA must be reparented into native .gap-y-3 thread when it appears')
-    assert.equal(emptyState.getAttribute('data-agy-supplier-hide-empty'), null)
-
-    env.sandbox.__agySupplier.dispose()
-    assert.equal(env.doc.querySelector('[data-agy-supplier-thread]'), null)
+  it('fails closed without a native adapter and preserves unsent text', async () => {
+    const env = createHarness()
+    delete env.sandbox.__agyNativeBindings
+    pickFirstSupplierModel(env)
+    await env.sendText('keep draft')
+    assert.equal(env.bridgeCalls.length, 0)
+    assert.equal(env.editor.textContent, 'keep draft')
+    assert.ok(env.doc.querySelector('[data-agy-supplier-status][data-error]'))
     env.cleanup()
   })
 
@@ -755,9 +820,8 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.equal(prevented, true, 'Ctrl+Enter should submit when sendWithModEnter is enabled')
 
     await new Promise(resolve => setTimeout(resolve, 20))
-    const turnEl = env.doc.querySelector('[data-agy-supplier-turn]')
-    assert.equal(turnEl.getAttribute('data-agy-ext-root'), 'true')
-    assert.equal(turnEl.getAttribute('translate'), 'no')
+    assert.equal(env.doc.querySelector('[data-agy-supplier-turn]'), null)
+    assert.equal(env.projected()[0].step.value.userResponse, 'hello')
 
     env.cleanup()
   })
@@ -827,6 +891,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     let nativeSentCount = 0
     let lexicalStateSet = null
     env.composer.__reactFiber$test = {
+      memoizedState: { memoizedState: env.pair },
       tag: 10,
       memoizedProps: {
         value: {
@@ -890,6 +955,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       }
       const rootChild = env.composer
       rootChild.__reactFiber$test = {
+        memoizedState: { memoizedState: env.pair },
         tag: 10,
         memoizedProps: {
           value: {
@@ -953,6 +1019,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     }])
     const origFiber = env.composer.__reactFiber$test
     env.composer.__reactFiber$test = {
+      memoizedState: { memoizedState: env.pair },
       tag: 10,
       memoizedProps: {
         value: {
@@ -1024,6 +1091,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     env.doc.body.prepend(hiddenComposer)
     env.doc.body.appendChild(env.view)
     env.view.appendChild(env.composer)
+    env.composer.__reactFiber$test = { memoizedState: { memoizedState: env.pair } }
     env.location.pathname = '/c/conv-multi'
     env.listeners.win.find(l => l.type === 'popstate').fn()
     pickFirstSupplierModel(env)
@@ -1063,13 +1131,14 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     env.cleanup()
   })
 
-  it('shows native composer Stop button while streaming, stops on Escape, forwards data:image attachments, and renders task checkboxes + durations', async () => {
+  it('shows native composer Stop button while streaming, stops on Escape, forwards data:image attachments, and forwards task Markdown', async () => {
     const env = createHarness()
     const sendBtn = env.composer.appendChild(env.doc.createElement('button'))
     sendBtn.setAttribute('data-testid', 'send-button')
     let clearedMedia = null
     const origBoxFiber = env.composer.__reactFiber$test
     env.composer.__reactFiber$test = {
+      memoizedState: { memoizedState: env.pair },
       tag: 10,
       memoizedProps: {
         value: {
@@ -1111,9 +1180,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     assert.equal(env.sandbox.__agySupplierHost.error(reqId, 'late timeout should be ignored', 'convA'), false)
     assert.equal(env.composer.getAttribute('data-agy-supplier-generating'), null)
     assert.equal(env.composer.querySelector('[data-agy-supplier-composer-stop]'), null)
-    const html = env.doc.querySelector('.agy-supplier-body').innerHTML
-    assert.ok(html.includes('type="checkbox" disabled checked'))
-    assert.ok(html.includes('<strong><em>Both</em></strong>'))
+    assert.equal(env.projected().at(-1).step.value.response, '- [x] Done\n- [ ] Todo\n***Both***')
     env.cleanup()
   })
 
@@ -1138,7 +1205,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
 
     const reqId = env.bridgeCalls[0].requestId
     env.sandbox.__agySupplierHost.heartbeat(reqId, 'convA', '已连接上游，等待首字（中转站保活中 · 已等待 30s）')
-    assert.match(env.doc.querySelector('.agy-supplier-body').textContent, /中转站保活中 · 已等待 30s/)
+    assert.match(env.projected().at(-1).step.value.response, /中转站保活中 · 已等待 30s/)
     env.cleanup()
   })
 
@@ -1271,8 +1338,8 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     env2.sandbox.__agySupplierHost.hydrateHistory('convA', savedCall.turns, 'p1::glm-5.3')
 
     assert.equal(env2.sandbox.__agySupplier.state().selected?.ref, 'p1::glm-5.3')
-    assert.match(env2.view.textContent, /persisted prompt/)
-    assert.match(env2.doc.querySelector('.agy-supplier-body')?.innerHTML || '', /persisted answer/)
+    assert.match(env2.projected()[0].step.value.userResponse, /persisted prompt/)
+    assert.match(env2.projected()[1].step.value.response, /persisted answer/)
     env2.cleanup()
   })
 
@@ -1303,6 +1370,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     const env = createHarness()
     const prevFiber = env.composer.__reactFiber$test
     env.composer.__reactFiber$test = {
+      memoizedState: { memoizedState: env.pair },
       tag: 10,
       memoizedProps: {
         value: {
@@ -1322,7 +1390,59 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     await env.sendText('edit local file')
     const req = env.bridgeCalls.find(c => c.type === 'complete')
     assert.equal(req.cwd, 'file:///D:/my-app')
+    assert.equal(req.sessionPermissions, undefined)
     env.cleanup()
+  })
+
+  it('forwards the conversation-level Turbo permission preset as payload.sessionPermissions', async () => {
+    const env = createHarness()
+    const prevFiber = env.composer.__reactFiber$test
+    env.composer.__reactFiber$test = {
+      memoizedState: { memoizedState: env.pair },
+      tag: 10,
+      memoizedProps: {
+        value: {
+          ...prevFiber.memoizedProps.value,
+          store: {
+            getState: () => ({
+              conversation: { settings: { nested: { permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO', nonWorkspaceFileAccessPolicy: 'AGENT_SETTING_POLICY_ALLOW' } } },
+            }),
+          },
+        },
+      },
+      return: null,
+    }
+    pickFirstSupplierModel(env)
+    await env.sendText('read other repo')
+    const req = env.bridgeCalls.find(c => c.type === 'complete')
+    assert.deepEqual(req.sessionPermissions, {
+      permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO',
+      nonWorkspaceFileAccessPolicy: 'AGENT_SETTING_POLICY_ALLOW',
+    })
+    env.cleanup()
+  })
+
+  it('idle polling preserves the model and effort DOM but repairs changed controls', () => {
+    const env = createHarness({ preferredLocale: 'zh-CN' })
+    try {
+      pickFirstSupplierModel(env)
+      const pill = env.trigger.parentElement.querySelector('[data-agy-supplier-trigger-effort]')
+      const text = pill.firstChild
+      const writes = []
+      for (const el of [env.trigger, pill, env.trigger.parentElement, env.trigger.querySelector('[data-agy-label]')]) {
+        const set = el.setAttribute.bind(el)
+        el.setAttribute = (key, value) => { writes.push(key); set(key, value) }
+      }
+      env.sandbox.runHealthTick()
+      env.sandbox.runHealthTick()
+      assert.deepEqual(writes, [])
+      assert.equal(pill.firstChild, text)
+      env.trigger.removeAttribute('data-agy-supplier-active')
+      pill.textContent = 'stale'
+      env.sandbox.runHealthTick()
+      assert.equal(env.trigger.getAttribute('data-agy-supplier-active'), 'true')
+      assert.match(pill.textContent, /默认/)
+    } finally { env.cleanup() }
   })
 
   it('attaches reasoning effort pill directly after selected model trigger and supports unified external executor submenu', () => {
@@ -1361,55 +1481,14 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     env.cleanup()
   })
 
-  it('anchors historical supplier turns chronologically before later native turns and respects user scroll-up', async () => {
-    const env = createHarness({
-      seedLocalStorage: {
-        'agySupplierHistory:convA': JSON.stringify([
-          { id: 'sup_mid', prompt: 'mid supplier Q', answer: 'mid supplier A', at: 1000, nativeCountAtSend: 1 },
-        ]),
-      },
-    })
-    env.setFakeSteps([
-      { step: { case: 'userInput', value: { userResponse: 'native 1' } } },
-      { step: { case: 'plannerResponse', value: { response: 'ans 1' } } },
-      { step: { case: 'userInput', value: { userResponse: 'native 2' } } },
-      { step: { case: 'plannerResponse', value: { response: 'ans 2' } } },
-    ])
-    const makeNativeNode = txt => {
-      const wrap = env.doc.createElement('div')
-      const u = env.doc.createElement('div')
-      u.setAttribute('data-testid', 'user-input-step')
-      u.textContent = txt
-      wrap.appendChild(u)
-      return wrap
-    }
-    const n1 = makeNativeNode('native 1')
-    const n2 = makeNativeNode('native 2')
-    const viewport = env.doc.createElement('div')
-    viewport.setAttribute('data-testid', 'autoscroll-viewport')
-    env.view.replaceChildren(viewport)
-    viewport.appendChild(env.thread)
-    env.thread.replaceChildren(n1, n2)
-
-    // Scroll test: outer view is non-scrollable (scrollHeight === clientHeight), inner viewport is scrolled UP
-    env.view.clientHeight = 800
-    env.view.scrollHeight = 800
-    env.view.scrollTop = 0
-    viewport.clientHeight = 800
-    viewport.scrollHeight = 3000
-    viewport.scrollTop = 400
-
-    env.sandbox.__agySupplier.setCatalog([{ id: 'p1', name: 'workbuddy', models: [{ ref: 'p1::glm-5.3', label: 'workbuddy / glm-5.3', provider: 'workbuddy', model: 'glm-5.3' }] }])
-    await new Promise(resolve => setTimeout(resolve, 20))
-
-    const supNode = env.thread.querySelector('[data-agy-supplier-turn="sup_mid"]')
-    assert.ok(supNode)
-    const kids = [...env.thread.children]
-    // Must sit between native 1 and native 2, NOT locked at the bottom after native 2!
-    assert.equal(kids.indexOf(n1) < kids.indexOf(supNode), true)
-    assert.equal(kids.indexOf(supNode) < kids.indexOf(n2), true)
-    // Must NOT force viewport scrollTop back to bottom when user scrolled up
-    assert.equal(viewport.scrollTop, 400)
+  it('anchors supplier history before later native turns without changing source indices', () => {
+    const env = createHarness()
+    const steps = ['userInput', 'plannerResponse', 'userInput'].map(k => ({ step: { case: k } }))
+    env.setFakeSteps(steps)
+    env.sandbox.__agySupplierHost.hydrateHistory('convA', [{ id: 's', nativeStep: 2, prompt: 'question', answer: 'answer' }])
+    assert.equal(env.projected()[2].step.value.userResponse, 'question')
+    assert.equal(env.projected()[4], steps[2])
+    assert.equal(steps.length, 3)
     env.cleanup()
   })
 
@@ -1515,56 +1594,15 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     }
   })
 
-  it('renders file://, Windows path, and bare URL links and dispatches openLocalLink on click', async () => {
+  it('keeps links unchanged for native rendering and does not invoke a custom link handler', async () => {
     const env = createHarness()
-    try {
-      pickFirstSupplierModel(env)
-      await env.sendText('show links')
-      const reqId = env.bridgeCalls[0].requestId
-      const md = [
-        '视频：[output.mp4](file:///C:/Users/Administrator/output.mp4)',
-        '目录：[视频目录](C:\\Users\\Administrator\\My Videos\\demo (1).mp4)',
-        '维基：[Foo](https://en.wikipedia.org/wiki/Foo_(bar))',
-        '裸网址：https://example.com/a*b. 以及本地 file:///C:/Users/Administrator/preview.png。',
-      ].join('\n')
-      env.sandbox.__agySupplierHost.complete(reqId, md, 'convA')
-
-      const body = env.doc.querySelector('.agy-supplier-body')
-      const html = body.innerHTML
-      assert.ok(html.includes('<button type="button" class="agy-supplier-file-link" data-agy-supplier-file-link="file:///C:/Users/Administrator/output.mp4" title="file:///C:/Users/Administrator/output.mp4">output.mp4</button>'))
-      assert.ok(html.includes('<button type="button" class="agy-supplier-file-link" data-agy-supplier-file-link="file:///C:/Users/Administrator/My Videos/demo (1).mp4" title="file:///C:/Users/Administrator/My Videos/demo (1).mp4">视频目录</button>'))
-      assert.ok(html.includes('<a href="https://en.wikipedia.org/wiki/Foo_(bar)" target="_blank" rel="noopener noreferrer" data-agy-supplier-ext-link="true">Foo</a>'))
-      assert.ok(html.includes('<a href="https://example.com/a*b" target="_blank" rel="noopener noreferrer" data-agy-supplier-ext-link="true">https://example.com/a*b</a>.'))
-      assert.ok(html.includes('<button type="button" class="agy-supplier-file-link" data-agy-supplier-file-link="file:///C:/Users/Administrator/preview.png" title="file:///C:/Users/Administrator/preview.png">file:///C:/Users/Administrator/preview.png</button>。'))
-
-      const fileBtn = env.doc.createElement('button')
-      fileBtn.setAttribute('data-agy-supplier-file-link', 'file:///C:/Users/Administrator/output.mp4')
-      body.appendChild(fileBtn)
-      env.clickEl(fileBtn)
-      const openCall = env.bridgeCalls.at(-1)
-      assert.equal(openCall.type, 'openLocalLink')
-      assert.equal(openCall.url, 'file:///C:/Users/Administrator/output.mp4')
-
-      const webAnchor = env.doc.createElement('a')
-      webAnchor.setAttribute('href', 'https://example.com/a*b')
-      webAnchor.setAttribute('data-agy-supplier-ext-link', 'true')
-      body.appendChild(webAnchor)
-      env.clickEl(webAnchor)
-      const webCall = env.bridgeCalls.at(-1)
-      assert.equal(webCall.type, 'openLocalLink')
-      assert.equal(webCall.url, 'https://example.com/a*b')
-
-      // Partial unclosed markdown link mid-stream must not create a premature broken button
-      await env.sendText('stream partial')
-      const reqId2 = env.bridgeCalls.at(-1).requestId
-      env.sandbox.__agySupplierHost.delta(reqId2, '目录：[demo](file:///C:/project/' + 'x'.repeat(10000) + '(1)', 'convA')
-      const streamBodies = env.doc.querySelectorAll('.agy-supplier-body')
-      assert.equal(streamBodies.at(-1).innerHTML.includes('data-agy-supplier-file-link'), false)
-      env.sandbox.__agySupplierHost.delta(reqId2, ')', 'convA')
-      assert.match(streamBodies.at(-1).innerHTML, /data-agy-supplier-file-link/)
-    } finally {
-      env.cleanup()
-    }
+    pickFirstSupplierModel(env)
+    await env.sendText('links')
+    const text = '[local](file:///tmp/demo) https://example.org'
+    env.sandbox.__agySupplierHost.complete(env.bridgeCalls[0].requestId, text, 'convA')
+    assert.equal(env.projected().at(-1).step.value.response, text)
+    assert.equal(env.bridgeCalls.length, 1)
+    env.cleanup()
   })
 
   it('retains prior prompt, tool trace summary, and error status in context after interrupted or failed turns', async () => {
@@ -1609,8 +1647,9 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       const sent = env.bridgeCalls.at(-1).messages
       assert.deepEqual(sent.map(m => m.role), ['user', 'assistant', 'user', 'assistant', 'user'])
       assert.equal(sent[0].content, '创建一个三维微缩场景')
-      assert.match(sent[1].content, /write_file\(src\/scene\.js\)/)
-      assert.match(sent[1].content, /run_command\(npm run build\)/)
+      assert.match(sent[1].content, /write_file \[ok\] -> 写入 src\/scene\.js/)
+      assert.match(sent[1].content, /run_command \[ok\] -> exit=0/)
+      assert.doesNotMatch(sent[1].content, /npm run build/)
       assert.match(sent[1].content, /连接已中断或页面已刷新/)
       assert.equal(sent[2].content, '继续完善材质')
       assert.match(sent[3].content, /响应已达到长度限制/)
@@ -1658,4 +1697,477 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       env.cleanup()
     }
   })
+})
+
+describe('native history boundaries', () => {
+  it('keeps provider counts through reload and separates latest context from cumulative usage', async () => {
+    let provider
+    const metrics = { apiVersion:1, registerProvider(p) { provider = p; return { invalidate() {}, dispose() {} } } }
+    const env = createHarness({metrics})
+    try {
+      pickFirstSupplierModel(env)
+      await env.sendText('measure')
+      const id = env.bridgeCalls[0].requestId
+      const host = env.sandbox.__agySupplierHost
+      const snapshot = conversationId => provider.getSnapshot({conversationId})
+      assert.equal(host.metrics(id, 'convB', 0, {input: 10, output: 10}), false)
+      host.metrics(id, 'convA', 0, {input: 100, output: 10, generation: 500, tps: 20, estimated: true})
+      assert.equal(snapshot('convA').contextWindow.estimated, true)
+      host.metrics(id, 'convA', 0, {input: 120, output: 10, generation: 500, tps: 20})
+      host.metrics(id, 'convA', 1, {input: 250, output: 40, generation: 1000, tps: 40, cached: 200, responseModel: 'actual-v1',
+        breakdown: [{key:'tools',label:'read_file',tokens:100},{key:'messages',label:'用户输入',tokens:150},
+          {key:'messages',label:'本次输出',tokens:40},{key:'messages',label:'invalid',tokens:99}]})
+      host.complete(id, 'answer', 'convA')
+      const rows = compactTurns(JSON.parse(env.localStorage.getItem('agySupplierHistory:convA')))
+      assert.equal(rows[0].metrics.length, 2)
+      assert.equal(snapshot('convB'), null)
+      const other = createHarness({metrics,seedLocalStorage:{'agySupplierHistory:convA':JSON.stringify(rows)}})
+      try {
+        pickFirstSupplierModel(other)
+        const data = snapshot('convA')
+        assert.equal(data.contextWindow.usedTokens, 250)
+        assert.equal(data.contextWindow.cacheReadTokens, 200)
+        assert.equal(data.contextWindow.inputTokens, 50)
+        assert.equal(data.contextWindow.categories.every(c => c.estimated), true)
+        assert.equal(data.contextWindow.categories.find(c=>c.key==='messages').children.length, 1)
+        assert.equal(data.requests.length, 2)
+        assert.equal(data.requests[0].cacheReadTokens, undefined)
+        assert.equal(data.requests[1].inputTokens, 50)
+        assert.equal(data.requests[1].responseModel, 'actual-v1')
+        assert.equal(data.telemetry.partialCoverage, false)
+        assert.equal(data.telemetry.cachePartialCoverage, true)
+        assert.equal(data.telemetry.totalTokens, 420)
+        assert.equal(data.telemetry.latestTps, 40)
+        assert.equal(data.telemetry.tps, 33.3)
+      } finally { other.cleanup() }
+    } finally { env.cleanup() }
+  })
+
+  it('follows native resize, respects reading intent and ignores frames after navigation', async () => {
+    const env = createHarness()
+    const { sandbox, thread, view, composer } = env
+    const frames = new Map(), events = {}
+    let seq = 0, resize, signal
+    const paint = () => {
+      while (frames.size) {
+        const [id, cb] = frames.entries().next().value
+        frames.delete(id)
+        cb()
+      }
+    }
+    try {
+      view.appendChild(composer)
+      thread.setAttribute('data-testid', 'autoscroll-viewport')
+      const following = () => view.hasAttribute('data-agy-supplier-following')
+      let arrowClick
+      view.addEventListener = (name, fn) => { if (name === 'click') arrowClick = fn }
+      thread.isConnected = true
+      thread.scrollHeight = 800
+      thread.addEventListener = (name, fn, opts) => { events[name] = fn; signal = opts.signal }
+      sandbox.AbortController = AbortController
+      sandbox.ResizeObserver = class { constructor(fn) { resize = fn } observe() {} disconnect() {} }
+      sandbox.requestAnimationFrame = fn => { frames.set(++seq, fn); return seq }
+      sandbox.cancelAnimationFrame = id => frames.delete(id)
+      pickFirstSupplierModel(env)
+      await env.sendText('follow')
+      paint()
+      assert.equal(thread.scrollTop, 700)
+      assert.equal(following(), true)
+      thread.scrollHeight = 950
+      thread.scrollTop = 666
+      events.scroll()
+      resize(); resize()
+      assert.equal(frames.size, 1)
+      paint()
+      assert.equal(thread.scrollTop, 850)
+      events.wheel({ deltaY: -200 })
+      thread.scrollTop = 650
+      events.scroll()
+      thread.scrollHeight = 1200
+      resize(); paint()
+      assert.equal(thread.scrollTop, 650)
+      assert.equal(following(), false)
+      events.wheel({ deltaY: 420 })
+      thread.scrollTop = 1070
+      events.scroll(); paint()
+      assert.equal(thread.scrollTop, 1100)
+      assert.equal(following(), true)
+      thread.getBoundingClientRect = () => ({ top: 10 })
+      let y = 1200
+      const tool = { isConnected: true, matches: () => false, getBoundingClientRect: () => ({ top: y - thread.scrollTop }) }
+      const target = { closest: () => tool }
+      events.click({ target, isTrusted: false })
+      assert.equal(following(), true)
+      events.click({ target, isTrusted: true })
+      thread.scrollHeight = 1300
+      resize(); paint()
+      assert.equal(thread.scrollTop, 1100)
+      assert.equal(following(), false)
+      y += 45
+      resize(); paint()
+      assert.equal(thread.scrollTop, 1145)
+      const clickArrow = (parentElement, side = 'bottom-4') => arrowClick({ target: { closest: selector =>
+        selector === 'button.agy-scroll-bottom' ? { parentElement, classList: { contains: c => c === side } } : null } })
+      clickArrow(thread)
+      assert.equal(following(), false)
+      clickArrow(view)
+      paint()
+      assert.equal(following(), true)
+      assert.equal(thread.scrollTop, 1200)
+      clickArrow(view, 'top-4'); paint()
+      assert.equal(following(), false)
+      thread.scrollTop = 10
+      events.scroll(); paint()
+      assert.equal(thread.scrollTop, 10)
+      sandbox.__agySupplierHost.complete(env.bridgeCalls[0].requestId, 'done', 'convA')
+      paint()
+      assert.equal(thread.scrollTop, 10)
+      clickArrow(view); paint()
+      for (const height of [1550, 1700, 1670]) {
+        thread.scrollHeight = height
+        resize(); paint()
+        assert.ok(Math.abs(height - thread.clientHeight - thread.scrollTop) <= 2)
+      }
+      events.wheel({ deltaY: 100 })
+      thread.scrollTop = 1190
+      events.scroll()
+      env.location.pathname = '/conversation/convB'
+      paint()
+      assert.equal(thread.scrollTop, 1190)
+      sandbox.__agySupplier.dispose()
+      assert.equal(signal.aborted, true)
+      assert.equal(following(), false)
+    } finally { env.cleanup() }
+  })
+
+  it('recovers a projected cursor past an empty native tail without editing the source', () => {
+    const env = createHarness()
+    try {
+      const raw = { stepsSlice: { startIndex: 43 }, totalStepsLength: 0, stepsInSlice: [] }
+      const base = { conversationId: 'convA', fullyIdle: true, trajectorySlice: raw }
+      env.pair.trueState.getState = () => ({ agentState: base })
+      const turns = [5, 5, 2, 23].map((n, i) => ({ id: 'q' + i, prompt: 'q', answer: 'a',
+        nativeStep: i < 2 ? undefined : 0, tools: Array.from({ length: n }, (_, j) => ({ name: 'read', id: `${i}-${j}`, status: 'ok' })) }))
+      env.sandbox.__agySupplierHost.hydrateHistory('convA', turns)
+      const slice = env.pair.optimisticState.getState().agentState.trajectorySlice
+      assert.equal(slice.stepsSlice.startIndex, 0)
+      assert.equal(slice.totalStepsLength, 43)
+      assert.equal(slice.stepsInSlice.length, 43)
+      assert.equal(raw.stepsSlice.startIndex, 43)
+      assert.equal(raw.totalStepsLength, 0)
+      assert.equal(env.projected().filter(x => x.step.case === 'userInput').length, 4)
+    } finally { env.cleanup() }
+  })
+
+  it('keeps distinct keys across 120 persisted turns, pagination, duplicate hydration and quota pressure', () => {
+    const env = createHarness()
+    try {
+      const turns = compactTurns(Array.from({ length: 120 }, (_, i) => ({
+        id: `turn-${i}`, prompt: 'q', answer: `answer-${i}`, at: i, nativeStep: i, trajectoryId: 'branch',
+      })))
+      assert.equal(turns.length, 120)
+      const base = { conversationId: 'convA', fullyIdle: true, trajectorySlice: {
+        trajectoryId: 'branch', totalStepsLength: 119, stepsSlice: { startIndex: 100 },
+        stepsInSlice: Array.from({ length: 19 }, () => ({ type: 15 })),
+      } }
+      env.pair.trueState.getState = () => ({ agentState: base })
+      const set = env.localStorage.setItem
+      env.localStorage.setItem = (k, v) => {
+        if (k.startsWith('agySupplierHistory:') && JSON.parse(v).length > 20) throw Error('quota exceeded')
+        set(k, v)
+      }
+      env.sandbox.__agySupplierHost.hydrateHistory('convA', [...turns, turns[119]])
+      assert.equal(env.projected().length, 59)
+      const projectedPage = env.pair.optimisticState.getState().agentState.trajectorySlice
+      assert.equal(projectedPage.totalStepsLength, 159)
+      assert.equal(base.trajectorySlice.totalStepsLength, 119)
+      assert.equal(projectedPage.stepsSlice.startIndex, 100)
+      base.trajectorySlice.stepsSlice.startIndex = 0
+      base.trajectorySlice.stepsInSlice = Array.from({ length: 119 }, () => ({ type: 15 }))
+      env.sandbox.__agySupplierHost.hydrateHistory('convA', [])
+      const projected = env.projected().filter(x => x.metadata)
+      assert.equal(projected.length, 240)
+      assert.equal(new Set(projected.map(x => x.metadata.sourceTrajectoryStepInfo.stepIndex)).size, 240)
+      assert.equal(projected[1].step.value.response, 'answer-0')
+      assert.equal(projected.at(-1).step.value.response, 'answer-119')
+    } finally { env.cleanup() }
+  })
+
+  it('preserves official settings and excludes other branches, private reasoning, raw arguments and pending work', async () => {
+    const env = createHarness()
+    try {
+      const svc = env.composer.__reactFiber$test.memoizedProps.value
+      const original = svc.sendUserCascadeMessage = async payload => payload
+      env.sandbox.__agySupplierHost.hydrateHistory('convA', [
+        { id: 'ok', answer: 'known', trace: 'hidden', tools: [{ name: 'read_file', args: { path: 'private' }, status: 'ok' }] },
+        { id: 'other', trajectoryId: 'foreign', answer: 'other branch' },
+        { id: 'gone', nativeStep: 10, answer: 'future' },
+      ])
+      pickFirstSupplierModel(env)
+      await env.sendText('pending work')
+      const payload = { cascadeId: 'convA', items: [{ chunk: { case: 'text', value: 'next' } }],
+        cascadeConfig: { plannerConfig: { planModel: 12, promptSectionCustomizationConfig: { appendPromptSections: [{ title: 'original' }] } } } }
+      const other = { ...payload, cascadeId: 'convB' }
+      assert.equal(await svc.sendUserCascadeMessage(other), other)
+      const previous = svc.sendUserCascadeMessage
+      const replacement = svc.sendUserCascadeMessage = async request => previous(request)
+      const sent = await svc.sendUserCascadeMessage(payload)
+      assert.equal(env.sandbox.__agySupplier.state().handoff.attached, 1)
+      const planner = sent.cascadeConfig.plannerConfig
+      assert.equal(planner.planModel, 12)
+      const sections = planner.promptSectionCustomizationConfig.appendPromptSections
+      assert.equal(sections[0].title, 'original')
+      assert.equal(sections.length, 2)
+      assert.match(sections[1].content, /known/)
+      assert.doesNotMatch(sections[1].content, /private|hidden|foreign|other branch|future|pending work/)
+      assert.equal(payload.cascadeConfig.plannerConfig.promptSectionCustomizationConfig.appendPromptSections.length, 1)
+      assert.equal((await svc.sendUserCascadeMessage(sent)).cascadeConfig.plannerConfig.promptSectionCustomizationConfig.appendPromptSections.length, 2)
+      env.cleanup()
+      assert.equal(svc.sendUserCascadeMessage, replacement)
+      assert.equal(await svc.sendUserCascadeMessage(payload), payload)
+    } finally { env.cleanup() }
+  })
+
+  it('leaves a host-owned optimistic update intact on disconnect', () => {
+    const env = createHarness()
+    env.sandbox.__agySupplierHost.hydrateHistory('convA', [{ id: 'x', answer: 'a' }])
+    const host = { agentState: { trajectorySlice: { stepsInSlice: [{ type: 14 }] } } }
+    env.pair.optimisticState.setState(host)
+    env.cleanup()
+    assert.equal(env.pair.optimisticState.getState(), host)
+  })
+})
+
+it('reports only live turn IDs and terminal outcomes through optional activity v1', async () => {
+  const events = []
+  const env = createHarness({ activity: { apiVersion: 1, registerProvider({ apiVersion }) {
+    assert.equal(apiVersion, 1)
+    return {
+      start: (...args) => events.push(['start', ...args]),
+      finish: (...args) => events.push(['finish', ...args]),
+      dispose: () => events.push(['dispose']),
+    }
+  } } })
+  try {
+    pickFirstSupplierModel(env)
+    const host = env.sandbox.__agySupplierHost
+    for (const outcome of ['completed', 'error', 'canceled']) {
+      await env.sendText('test prompt')
+      const id = env.bridgeCalls.filter(c => c.type === 'complete').at(-1).requestId
+      if (outcome === 'completed') host.complete(id, 'answer', 'convA')
+      else if (outcome === 'error') host.error(id, 'error', 'convA')
+      else host.stopped(id, 'convA')
+      assert.equal(host.complete(id, 'duplicate', 'convA'), false)
+      assert.deepEqual(events.splice(0), [['start', 'convA', id], ['finish', 'convA', id, outcome]])
+    }
+  } finally { env.cleanup() }
+  assert.deepEqual(events, [['dispose']])
+})
+
+it('keeps native turn keys inside the render range without replaying disclosure clicks', async () => {
+  const env = createHarness()
+  try {
+    const raw = { trajectoryId: 'branch', stepsSlice: { startIndex: 3677, endIndexExclusive: 3722 },
+      totalStepsLength: 3722, stepsInSlice: Array.from({ length: 45 }, () => ({ type: 15 })) }
+    const base = { conversationId: 'convA', fullyIdle: true, trajectorySlice: raw }
+    env.pair.trueState.getState = () => ({ agentState: base })
+    const host = env.sandbox.__agySupplierHost
+    const turns = Array.from({ length: 4 }, (_, i) => ({ id: `t${i}`, nativeStep: 3722, prompt: 'q', answer: 'a',
+      steps: [{ answerEnd: 0, end: 3 }], tools: Array.from({ length: 81 }, (_, j) => ({ name: 'read', id: `${j}` })) }))
+    host.hydrateHistory('convA', turns)
+    const first = env.projected().slice(45)
+    assert.equal(first.length, 332)
+    base.trajectorySlice = { ...raw, stepsSlice: { startIndex: 3722 }, stepsInSlice: [] }
+    for (let i = 0; i < 12; i++) {
+      host.hydrateHistory('convA', [])
+      const view = env.pair.optimisticState.getState().agentState.trajectorySlice
+      assert.equal(view.totalStepsLength, 4054)
+      assert.equal(view.stepsSlice.endIndexExclusive, 4054)
+      assert.equal(raw.stepsSlice.endIndexExclusive, 3722)
+      assert.equal(base.trajectorySlice.totalStepsLength, 3722)
+      assert.equal(view.stepsInSlice.length, 377)
+      first.forEach((step, j) => {
+        assert.equal(view.stepsInSlice[45 + j], step)
+        assert.equal(step.metadata.sourceTrajectoryStepInfo.stepIndex, 3722 + j)
+      })
+    }
+  } finally { env.cleanup() }
+})
+
+describe('legacy supplier history on a paged native conversation', () => {
+  function fixture() {
+    const env = createHarness()
+    const svc = env.composer.__reactFiber$test.memoizedProps.value
+    const steps = ['userInput', 'mcpTool', 'plannerResponse', 'userInput', 'userInput', 'plannerResponse'].map((kind, i) => ({
+      metadata: { createdAt: { seconds: 10 + i }, executionId: `native-${i}` },
+      step: { case: kind, value: { userResponse: `Q${i}`, response: `A${i}` } },
+    }))
+    const page = { trajectoryId: 'branch', stepsSlice: { startIndex: 4 }, totalStepsLength: 6, stepsInSlice: steps.slice(4) }
+    const base = { conversationId: 'convA', fullyIdle: true, trajectorySlice: page }
+    env.pair.trueState.getState = () => ({ agentState: base })
+    const turns = [
+      { id:'previous', prompt:'old', answer:'old answer', nativeCountAtSend:2, at:12500 },
+      { id:'odd', prompt:'odd count', answer:'middle answer', nativeCountAtSend:3, at:13500 },
+      { id:'recent', prompt:'latest', answer:'latest answer', nativeCountAtSend:5, at:16000, trace:'private trace',
+        tools:[{id:'read', name:'read_file', status:'ok', args:{path:'private path'}}] },
+      { id:'wrong', prompt:'wrong', answer:'wrong branch', trajectoryId:'foreign', nativeCountAtSend:5 },
+      { id:'future', prompt:'future', answer:'future', nativeCountAtSend:99, at:20000 },
+    ]
+    const hydrate = () => env.sandbox.__agySupplierHost.hydrateHistory('convA', [...turns, turns[1]])
+    const users = () => Array.from(env.projected().filter(s => s.step.case === 'userInput'), s => s.step.value.userResponse)
+    return { env, svc, steps, base, turns, hydrate, users, full:{trajectory:{trajectoryId:'branch',steps}} }
+  }
+
+  it('restores the visible tail once, loads earlier turns in order and reuses positions on send', async () => {
+    const { env, svc, steps, base, hydrate, users, full } = fixture()
+    try {
+      let reads = 0
+      svc.getCascadeTrajectory = async () => { reads++; return full }
+      hydrate(); hydrate()
+      await new Promise(r => setImmediate(r))
+      assert.deepEqual(users(), ['odd count','Q4','latest'])
+      assert.equal(reads, 1)
+      assert.equal(env.projected().filter(s => s.step.case === 'mcpTool').length, 1)
+      assert.equal(env.pair.optimisticState.getState().agentState.trajectorySlice.totalStepsLength, 4 + env.projected().length)
+      assert.equal(base.trajectorySlice.totalStepsLength, 6)
+      assert.ok(!env.allBridgeCalls.some(c => c.type === 'saveHistory'))
+      assert.ok(JSON.parse(env.localStorage.getItem('agySupplierHistory:convA')).every(t => t.nativeStep === undefined))
+      pickFirstSupplierModel(env)
+      await env.sendText('next')
+      const call = env.bridgeCalls.find(c => c.type === 'complete')
+      assert.deepEqual(call.messages.filter(m => m.role === 'user').map(m => m.content), ['Q0','old','Q3\n\nodd count','Q4','latest','next'])
+      assert.doesNotMatch(JSON.stringify(call.messages), /private trace|private path|wrong branch|future/)
+      env.sandbox.__agySupplierHost.complete(call.requestId, 'ok', 'convA')
+      base.trajectorySlice = { ...base.trajectorySlice, stepsSlice:{startIndex:0}, stepsInSlice:steps }
+      hydrate()
+      assert.deepEqual(users(), ['Q0','old','Q3','odd count','Q4','latest','next'])
+    } finally { env.cleanup() }
+  })
+
+  it('uses the same recovered tail for consecutive sends, anchors and official handoff', async () => {
+    const { env, svc, base, hydrate, full } = fixture()
+    try {
+      svc.getCascadeTrajectory = async () => full
+      svc.sendUserCascadeMessage = async payload => payload
+      hydrate()
+      await new Promise(r => setImmediate(r))
+      pickFirstSupplierModel(env)
+      const empty = { ...base.trajectorySlice, stepsSlice: { startIndex: 6 }, stepsInSlice: [] }
+      base.trajectorySlice = empty
+      for (const text of ['first', 'second']) {
+        await env.sendText(text)
+        const call = env.bridgeCalls.filter(c => c.type === 'complete').at(-1)
+        assert.equal(call?.messages.at(-1).content, text)
+        assert.equal(call.messages.filter(m => m.content.includes('latest answer')).length, 1)
+        if (text === 'second') assert.ok(call.messages.some(m => m.content === 'reply first'))
+        env.sandbox.__agySupplierHost.complete(call.requestId, 'reply ' + text, 'convA')
+        const turn = JSON.parse(env.localStorage.getItem('agySupplierHistory:convA')).at(-1)
+        assert.equal(turn.nativeStep, 6)
+        assert.equal(turn.predecessor, 'native-5')
+        assert.equal(turn.trajectoryId, 'branch')
+      }
+      const request = await svc.sendUserCascadeMessage({ cascadeId:'convA', items:[{chunk:{case:'text',value:'continue'}}] })
+      const sections = request.cascadeConfig.plannerConfig.promptSectionCustomizationConfig.appendPromptSections
+      assert.equal(sections.length, 1)
+      assert.match(sections[0].content, /old answer[\s\S]*latest answer[\s\S]*reply second/)
+      assert.equal(empty.stepsInSlice.length, 0)
+      assert.equal(empty.stepsSlice.startIndex, 6)
+    } finally { env.cleanup() }
+  })
+
+  it('accepts an empty cursor during fetch but rejects real branch, predecessor or range changes', async () => {
+    for (const mode of ['empty', 'branch', 'rollback', 'predecessor', 'older', 'failed', 'timeout']) {
+      const { env, svc, base, hydrate, full } = fixture()
+      try {
+        svc.getCascadeTrajectory = async () => full
+        hydrate()
+        await new Promise(r => setImmediate(r))
+        pickFirstSupplierModel(env)
+        if (mode === 'timeout') {
+          const schedule = env.sandbox.setTimeout
+          env.sandbox.setTimeout = (fn, ms) => {
+            if (ms !== 8000) return schedule(fn, ms)
+            env.sandbox.setTimeout = schedule
+            return schedule(fn, 1)
+          }
+        }
+        svc.getCascadeTrajectory = async () => {
+          if (mode === 'timeout') return new Promise(() => {})
+          const page = base.trajectorySlice
+          if (mode === 'failed') throw Error('unavailable')
+          if (mode === 'branch') base.trajectorySlice = { ...page, trajectoryId:'other' }
+          if (mode === 'rollback') base.trajectorySlice = { ...page, totalStepsLength:5, stepsInSlice:page.stepsInSlice.slice(0,1) }
+          if (mode === 'predecessor') base.trajectorySlice = { ...page, stepsInSlice:[page.stepsInSlice[0], {metadata:{executionId:'changed'}}] }
+          if (mode === 'older') base.trajectorySlice = { ...page, stepsSlice:{startIndex:0} }
+          if (mode === 'empty') base.trajectorySlice = { ...page, stepsSlice:{startIndex:7}, stepsInSlice:[] }
+          return full
+        }
+        await env.sendText('kept draft')
+        assert.equal(env.bridgeCalls.filter(c => c.type === 'complete').length, mode === 'empty' ? 1 : 0, mode)
+        if (mode !== 'empty') {
+          assert.equal(env.editor.textContent, 'kept draft')
+          const text = env.doc.querySelector('[data-agy-supplier-status]').textContent
+          const reason = { timeout: /超时|timed out/, failed: /无法读取|history unavailable/, older: /分页|page unavailable/ }
+          assert.match(text, reason[mode] || /轨迹已变化|Conversation changed/)
+        }
+      } finally { env.cleanup() }
+    }
+  })
+
+  it('waits for pending positions on official handoff and does not duplicate the prompt section', async () => {
+    const { env, svc, hydrate, full } = fixture()
+    try {
+      let finish
+      svc.getCascadeTrajectory = () => new Promise(resolve => { finish = resolve })
+      svc.sendUserCascadeMessage = async payload => payload
+      hydrate()
+      const sending = svc.sendUserCascadeMessage({ cascadeId:'convA', items:[{chunk:{case:'text', value:'continue'}}] })
+      finish(full)
+      const response = await sending
+      const sections = response.cascadeConfig.plannerConfig.promptSectionCustomizationConfig.appendPromptSections
+      assert.equal(sections.length, 1)
+      assert.match(sections[0].content, /old answer[\s\S]*middle answer[\s\S]*latest answer/)
+      assert.doesNotMatch(sections[0].content, /private path|private trace|wrong branch|future/)
+    } finally { env.cleanup() }
+  })
+
+  it('ignores late responses after navigation and never guesses from a partial or foreign trajectory', async () => {
+    for (const mode of ['navigate','partial','foreign','failed']) {
+      const { env, svc, full, hydrate } = fixture()
+      try {
+        svc.getCascadeTrajectory = async () => {
+          if (mode === 'failed') throw Error('unavailable')
+          if (mode === 'partial') full.trajectory.steps = full.trajectory.steps.slice(-2)
+          if (mode === 'foreign') full.trajectory.trajectoryId = 'foreign'
+          return full
+        }
+        hydrate()
+        if (mode === 'navigate') env.location.pathname = '/c/convB'
+        await new Promise(r => setImmediate(r))
+        assert.equal(env.projected().length, 0)
+      } finally { env.cleanup() }
+    }
+  })
+})
+
+it('uses timestamp brackets for an odd legacy offset and validates off-page predecessors', async () => {
+  const env = createHarness()
+  try {
+    const steps = ['userInput', 'plannerResponse', 'userInput', 'plannerResponse'].map((kind, i) => ({
+      metadata: { createdAt: { seconds: 10 + i }, executionId: `e${i}` },
+      step: { case: kind, value: { userResponse: `Q${i}`, response: `A${i}` } },
+    }))
+    const base = { conversationId:'convA', fullyIdle:true, trajectorySlice:{ trajectoryId:'t', stepsSlice:{startIndex:2},
+      totalStepsLength:4, stepsInSlice:steps.slice(2) } }
+    env.pair.trueState.getState = () => ({agentState:base})
+    env.composer.__reactFiber$test.memoizedProps.value.getCascadeTrajectory = async () => ({trajectory:{trajectoryId:'t',steps}})
+    env.sandbox.__agySupplierHost.hydrateHistory('convA', [
+      {id:'old', prompt:'legacy', answer:'answer', at:11500, nativeCountAtSend:3},
+      {id:'new', prompt:'anchored', answer:'answer', at:11600, nativeStep:2, predecessor:'e1'},
+      {id:'stale', prompt:'invalid', at:11700, nativeStep:2, predecessor:'reverted'},
+      {id:'unknown', prompt:'ambiguous', nativeCountAtSend:3},
+    ])
+    await new Promise(r => setImmediate(r))
+    assert.deepEqual(Array.from(env.projected().filter(s => s.step.case === 'userInput'), s => s.step.value.userResponse), ['legacy','anchored','Q2'])
+  } finally { env.cleanup() }
 })

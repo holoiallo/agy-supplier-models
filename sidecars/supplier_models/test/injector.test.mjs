@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
 import { after, before, describe, it } from 'node:test'
-import { compactProtocolToolOutputs, createSupplierInjector, openLocalLink, parseWorkspacePath, readLocalImageDataUrl, resolveLocalLinkTarget, resolveMaxChatToolTurns, targetPage } from '../injector.mjs'
+import { compactProtocolToolOutputs, createSupplierInjector, parseWorkspacePath, readLocalImageDataUrl, resolveMaxChatToolTurns, targetPage } from '../injector.mjs'
 import { loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from '../history_store.mjs'
 import { SIDE_PANEL_HTML, snapshotCoreFiles } from '../main.mjs'
 
@@ -604,16 +604,16 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
-  it('resolves configurable maxChatToolTurns (default 30, ceiling 100) and synthesizes a wrap-up answer on limit (Issue #13)', async () => {
+  it('resolves configurable maxChatToolTurns (default 500, ceiling 500) and synthesizes a wrap-up answer on limit (Issue #13)', async () => {
     const tmpCfg = path.join(tmpAppData, 'custom-config.json')
     fs.writeFileSync(tmpCfg, JSON.stringify({ maxChatToolTurns: 45 }))
-    assert.equal(resolveMaxChatToolTurns({ localConfigPath: path.join(tmpAppData, 'missing.json'), env: {} }), 30)
+    assert.equal(resolveMaxChatToolTurns({ localConfigPath: path.join(tmpAppData, 'missing.json'), env: {} }), 500)
     assert.equal(resolveMaxChatToolTurns({ localConfigPath: path.join(tmpAppData, 'missing.json'), env: { AGY_SUPPLIER_MAX_CHAT_TOOL_TURNS: '55' } }), 55)
     assert.equal(resolveMaxChatToolTurns({ localConfigPath: tmpCfg, env: { AGY_SUPPLIER_MAX_CHAT_TOOL_TURNS: '55' } }), 45)
     assert.equal(resolveMaxChatToolTurns({ mixCfg: { maxChatToolTurns: 60 }, localConfigPath: tmpCfg, env: {} }), 60)
     assert.equal(resolveMaxChatToolTurns({ mixCfg: { maxChatToolTurns: -1 }, localConfigPath: tmpCfg, env: {} }), -1)
     assert.equal(resolveMaxChatToolTurns({ payloadMax: 'unlimited', mixCfg: { maxChatToolTurns: 60 }, localConfigPath: tmpCfg, env: {} }), -1)
-    assert.equal(resolveMaxChatToolTurns({ payloadMax: 999, mixCfg: { maxChatToolTurns: 60 }, localConfigPath: tmpCfg, env: {} }), 100)
+    assert.equal(resolveMaxChatToolTurns({ payloadMax: 999, mixCfg: { maxChatToolTurns: 60 }, localConfigPath: tmpCfg, env: {} }), 500)
 
     const wsDir = path.join(tmpAppData, 'ws-wrap')
     fs.mkdirSync(wsDir, { recursive: true })
@@ -718,66 +718,6 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     }
     const noWsEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r_no_ws"'))
     assert.ok(noWsEv && noWsEv.expr.includes('未检测到已打开的工作目录'))
-  })
-
-  it('validates and safely opens file:// local links without executing scripts/binaries', () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-local-link-'))
-    const mp4 = path.join(tmp, 'demo video (1).mp4')
-    const bat = path.join(tmp, 'run.bat')
-    fs.writeFileSync(mp4, 'fake')
-    fs.writeFileSync(bat, '@echo off')
-    try {
-      assert.equal(resolveLocalLinkTarget('javascript:alert(1)'), null)
-      assert.equal(resolveLocalLinkTarget('https://example.com')?.kind, 'web')
-
-      const mp4Url = `file:///${mp4.replace(/\\/g, '/')}#L10`
-      const resolved = resolveLocalLinkTarget(mp4Url)
-      assert.equal(resolved.exists, true)
-      assert.equal(resolved.revealOnly, false)
-      assert.equal(path.resolve(resolved.path), path.resolve(mp4))
-
-      const calls = []
-      const fakeSpawn = (cmd, args, opts) => {
-        calls.push({ cmd, args, opts })
-        return { unref() {}, on() {} }
-      }
-      const prevRunAsNode = process.env.ELECTRON_RUN_AS_NODE
-      process.env.ELECTRON_RUN_AS_NODE = '1'
-      let openMedia, openWeb
-      try {
-        openMedia = openLocalLink(mp4Url, { platform: 'win32', spawnImpl: fakeSpawn })
-        openWeb = openLocalLink('https://example.com/a', { platform: 'win32', spawnImpl: fakeSpawn })
-      } finally {
-        if (prevRunAsNode === undefined) delete process.env.ELECTRON_RUN_AS_NODE
-        else process.env.ELECTRON_RUN_AS_NODE = prevRunAsNode
-      }
-      assert.equal(openMedia.ok, true)
-      assert.equal(calls[0].cmd, 'powershell.exe')
-      assert.equal(calls[0].args[2], '-EncodedCommand')
-      assert.ok(Buffer.from(calls[0].args[3], 'base64').toString('utf16le').includes('Shell.Application'))
-      assert.equal(path.resolve(calls[0].opts.env.AGY_OPEN_TARGET), path.resolve(mp4))
-      assert.equal(calls[0].opts.env.AGY_OPEN_BROWSER, '0')
-      assert.equal(calls[0].opts.env.ELECTRON_RUN_AS_NODE, undefined)
-
-      assert.equal(openWeb.ok, true)
-      assert.equal(calls[1].cmd, 'powershell.exe')
-      assert.equal(calls[1].args[2], '-EncodedCommand')
-      assert.equal(calls[1].opts.env.AGY_OPEN_TARGET, 'https://example.com/a')
-      assert.equal(calls[1].opts.env.AGY_OPEN_BROWSER, '1')
-      assert.equal(calls[1].opts.env.ELECTRON_RUN_AS_NODE, undefined)
-
-      const batUrl = `file:///${bat.replace(/\\/g, '/')}`
-      const openExe = openLocalLink(batUrl, { platform: 'win32', spawnImpl: fakeSpawn })
-      assert.equal(openExe.ok, true)
-      assert.equal(openExe.revealOnly, true)
-      assert.equal(calls[2].cmd, 'explorer.exe')
-      assert.ok(calls[2].args[0].startsWith('/select,'))
-
-      const missing = openLocalLink(`file:///${path.join(tmp, 'missing.mp4').replace(/\\/g, '/')}`, { platform: 'win32', spawnImpl: fakeSpawn })
-      assert.equal(missing.ok, false)
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true })
-    }
   })
 
   it('recovers from thinking-only max_tokens truncation by lowering reasoning effort', async () => {

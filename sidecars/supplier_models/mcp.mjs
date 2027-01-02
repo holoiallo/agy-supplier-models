@@ -35,7 +35,7 @@ const TOOLS = [
         system: { type: 'string', description: '可选系统提示词。' },
         reasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选推理强度。' },
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流正文（默认 false，仅返回 reasoningChars 以节省主上下文）。' },
-        timeoutMs: { type: 'integer', description: '单请求超时毫秒数（5000-300000，默认 150000，可在 mix-settings.json 通过 callTimeoutMs 配置）。' },
+        timeoutMs: { type: 'integer', description: '单请求超时毫秒数（5000-3600000，默认 150000，可在 mix-settings.json 通过 callTimeoutMs 配置）。' },
         autoFallback: { type: 'boolean', description: '遇冷却或 429/503/超时 时是否自动降级到同族或健康备选模型（默认 true）。' },
       },
       required: ['ref', 'prompt'],
@@ -52,7 +52,7 @@ const TOOLS = [
         system: { type: 'string', description: '可选系统提示词。' },
         reasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选推理强度。' },
         includeReasoning: { type: 'boolean', description: '是否返回每个模型的完整思考流（默认 false）。' },
-        timeoutMs: { type: 'integer', description: '单模型超时毫秒数（5000-300000，默认 150000，可在 mix-settings.json 通过 callTimeoutMs 配置）。' },
+        timeoutMs: { type: 'integer', description: '单模型超时毫秒数（5000-3600000，默认 150000，可在 mix-settings.json 通过 callTimeoutMs 配置）。' },
         quorum: { type: 'integer', description: '可选达标早停数量（如 3 个里成功 2 个即返回，取消慢尾请求）。' },
         autoFallback: { type: 'boolean', description: '冷却/故障时是否自动替换或降级到健康备选模型（默认 true）。' },
       },
@@ -74,8 +74,8 @@ const TOOLS = [
         allowExternalPaths: { type: 'boolean', description: '是否允许跨工作区读写全盘文件（省略时自动跟随主会话 Turbo/跨目录权限）。' },
         reasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选推理强度。' },
         system: { type: 'string', description: '可选覆盖默认系统提示词。' },
-        maxTurns: { type: 'integer', description: '最大工具调用轮次（1-100，默认 30）。' },
-        timeoutMs: { type: 'integer', description: '总超时毫秒数（5000-1200000，默认 150000）。' },
+        maxTurns: { type: 'integer', description: '最大工具调用轮次（1-500，默认 30）。' },
+        timeoutMs: { type: 'integer', description: '总超时毫秒数（5000-3600000，默认 1800000）。' },
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流（默认 false）。' },
       },
       required: ['ref', 'task'],
@@ -89,8 +89,8 @@ const TOOLS = [
       properties: {
         sessionId: { type: 'string', description: 'supplier_agent_run 返回的 sessionId。' },
         prompt: { type: 'string', description: '追加指令或返工要求。' },
-        maxTurns: { type: 'integer', description: '本轮最大工具轮次（1-100，默认 30）。' },
-        timeoutMs: { type: 'integer', description: '本轮超时毫秒数（5000-1200000，默认 150000）。' },
+        maxTurns: { type: 'integer', description: '本轮最大工具轮次（1-500，默认 30）。' },
+        timeoutMs: { type: 'integer', description: '本轮超时毫秒数（5000-3600000，默认 1800000）。' },
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流（默认 false）。' },
       },
       required: ['sessionId', 'prompt'],
@@ -124,8 +124,8 @@ const TOOLS = [
         autoFallback: { type: 'boolean', description: '所选模型处于冷却期时是否自动降级到健康备选模型（默认 true）。' },
         reasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选推理强度。' },
         system: { type: 'string', description: '可选覆盖默认系统提示词。' },
-        maxTurns: { type: 'integer', description: '最大工具调用轮次（1-100，默认 30）。' },
-        timeoutMs: { type: 'integer', description: '总超时毫秒数（5000-1200000，默认 300000）。' },
+        maxTurns: { type: 'integer', description: '最大工具调用轮次（1-500，默认 30）。' },
+        timeoutMs: { type: 'integer', description: '总超时毫秒数（5000-3600000，默认 1800000）。' },
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流（默认 false）。' },
       },
       required: ['ref', 'task'],
@@ -139,7 +139,7 @@ const TOOLS = [
       properties: {
         sessionIds: { type: 'array', items: { type: 'string' }, description: '要等待的 sessionId 列表（1-12 个）。' },
         waitAll: { type: 'boolean', description: 'true 等待全部完成（默认），false 任一完成即返回。' },
-        timeoutMs: { type: 'integer', description: '最长等待毫秒数（1000-1200000，默认 150000，未完成时对 stillRunningIds 继续等待）。' },
+        timeoutMs: { type: 'integer', description: '最长等待毫秒数（1000-3600000，默认 1800000，未完成时对 stillRunningIds 继续等待）。' },
       },
       required: ['sessionIds'],
     },
@@ -287,7 +287,7 @@ async function callTool(name, args = {}, { onProgress } = {}) {
     }
   }
   const callTimeoutMs = name === 'supplier_ask' || name === 'supplier_parallel'
-    ? resolveCallTimeout(args.timeoutMs, loadMixConfig().callTimeoutMs)
+    ? resolveCallTimeout(args.timeoutMs, loadMixConfig().callTimeoutMs, 3_600_000)
     : undefined
   if (name === 'supplier_ask') {
     const prompt = String(args.prompt || '').trim()

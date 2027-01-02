@@ -132,6 +132,7 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
           properties: {
             query: { type: 'string', description: 'Search query keywords.' },
             maxResults: { type: 'integer', description: 'Number of results (1-10, default 6).' },
+            timeoutMs: { type: 'integer', description: '该次搜索独立超时毫秒数（3000-120000，默认 12000）。' },
           },
           required: ['query'],
         },
@@ -144,6 +145,7 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
           properties: {
             url: { type: 'string', description: 'Public http:// or https:// URL to fetch.' },
             maxChars: { type: 'integer', description: 'Max characters to return (500-40000, default 16000).' },
+            timeoutMs: { type: 'integer', description: '该次抓取独立超时毫秒数（3000-180000，默认 15000）。' },
           },
           required: ['url'],
         },
@@ -257,7 +259,7 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
             type: 'object',
             properties: {
               command: { type: 'string', description: 'Shell command to execute.' },
-              timeoutMs: { type: 'integer', description: 'Timeout in ms (5000-120000, default 30000).' },
+              timeoutMs: { type: 'integer', description: 'Timeout in ms (5000-600000, default 30000).' },
             },
             required: ['command'],
           },
@@ -372,7 +374,7 @@ export function createToolExecutor({
     try {
       if (name === 'web_search') {
         if (!canWeb) return { ok: false, output: 'Permission denied: 联网工具已禁用。', summary: '权限拒绝' }
-        const res = await webSearch({ query: args.query, maxResults: args.maxResults, fetchFn, locale })
+        const res = await webSearch({ query: args.query, maxResults: args.maxResults, timeoutMs: clamp(args.timeoutMs, 3_000, 120_000, 12_000), fetchFn, locale })
         const lines = res.results.map((r, i) => `${i + 1}. ${r.title}\n   URL: ${r.url}${r.snippet ? `\n   ${r.snippet}` : ''}`).join('\n\n')
         return {
           ok: true,
@@ -383,7 +385,7 @@ export function createToolExecutor({
 
       if (name === 'web_fetch') {
         if (!canWeb) return { ok: false, output: 'Permission denied: 联网工具已禁用。', summary: '权限拒绝' }
-        const res = await webFetch({ url: args.url, maxChars: args.maxChars, fetchFn, locale })
+        const res = await webFetch({ url: args.url, maxChars: args.maxChars, timeoutMs: clamp(args.timeoutMs, 3_000, 180_000, 15_000), fetchFn, locale })
         return {
           ok: true,
           output: `Fetched ${res.url} (${res.status}, ${res.contentType || 'unknown'}):\n\n${res.text}`,
@@ -597,7 +599,7 @@ export function createToolExecutor({
           appendCommandAudit({ at: new Date().toISOString(), cwd: rootReal, command: redact(command), allowed: false, reason: policy.reason }, auditLog)
           return { ok: false, output: `Command blocked by safety policy: ${policy.reason}`, summary: '安全策略拦截' }
         }
-        const timeout = clamp(args.timeoutMs, 5000, 120_000, 30_000)
+        const timeout = clamp(args.timeoutMs, 5000, 600_000, 30_000)
         const startedAt = Date.now()
         const res = await execShell(command, rootReal, timeout, buildSafeEnv())
         appendCommandAudit({ at: new Date().toISOString(), cwd: rootReal, command: redact(command), allowed: true, exitCode: res.code, ms: Date.now() - startedAt }, auditLog)

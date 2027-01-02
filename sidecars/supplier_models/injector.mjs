@@ -1,9 +1,9 @@
-import { spawn } from 'node:child_process'
+import { meterRequest } from './telemetry.mjs'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, extname, join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-import { appendToolRoundToProtocol, compactProtocolToolOutputs } from './agent.mjs'
+import { fileURLToPath } from 'node:url'
+import { appendToolRoundToProtocol, compactProtocolToolOutputs, READ_ONLY_TOOLS } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import { defaultHistoryDir, defaultUiStatePath, loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from './history_store.mjs'
@@ -62,7 +62,7 @@ export function resolvePortFile({
 
 const defaultPortFile = () => resolvePortFile()
 const MAX_PROMPT = 200_000
-const MAX_MESSAGES = 50
+const MAX_MESSAGES = 501
 
 export function parseWorkspacePath(uriOrPath) {
   const raw = String(uriOrPath || '').trim()
@@ -88,6 +88,24 @@ const IMAGE_EXT_MIME = {
 }
 const SENSITIVE_IMAGE_PATH_RE = /(?:^|[\\/])\.(?:ssh|aws|gnupg|kube|npmrc|netrc)(?:[\\/]|$)|[\\/]plugin_data[\\/]agy-powertools[\\/]/i
 const MAX_LOCAL_IMAGE_BYTES = 4 * 1024 * 1024
+
+const PROVIDER_RETRYABLE_RE = /(?:连接超时|首 token 超时|单轮请求超时|流式响应空闲超时|仅返回保活|fetch failed|network|socket|ECONNRESET|ETIMEDOUT|502|503|504|429)/i
+
+async function streamTurnWithBoundedRetry(stream, options, { maxAttempts = 2, canRetry = () => true, onRetry } = {}) {
+  let lastError
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await stream(options)
+    } catch (error) {
+      lastError = error
+      const text = String(error?.message || error || '')
+      if (attempt >= maxAttempts || !PROVIDER_RETRYABLE_RE.test(text) || !canRetry(error)) throw error
+      onRetry?.({ attempt, error: text })
+    }
+  }
+  throw lastError
+}
+
 
 export function readLocalImageDataUrl(rawUri) {
   const raw = String(rawUri || '').trim()
@@ -245,141 +263,6 @@ function appendThinkingRecovery(protocol, messages) {
   }
 }
 
-const REVEAL_ONLY_EXTS = new Set([
-  '.exe', '.bat', '.cmd', '.ps1', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh',
-  '.msi', '.msp', '.scr', '.com', '.hta', '.cpl', '.lnk',
-])
-
-const BROWSER_HTML_EXTS = new Set(['.html', '.htm', '.xhtml', '.mhtml'])
-
-export function resolveLocalLinkTarget(rawUrl) {
-  let parsed
-  try {
-    parsed = new URL(String(rawUrl || '').trim())
-  } catch {
-    return null
-  }
-  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-    return { kind: 'web', url: parsed.href, openUrl: parsed.href, exists: true, revealOnly: false, isBrowser: true }
-  }
-  if (parsed.protocol !== 'file:') return null
-  parsed.hash = ''
-  parsed.search = ''
-  let localPath = ''
-  try {
-    localPath = fileURLToPath(parsed)
-  } catch {
-    return null
-  }
-  if (!localPath || !existsSync(localPath)) {
-    return { kind: 'file', path: localPath, exists: false, revealOnly: false, isBrowser: false }
-  }
-  const ext = extname(localPath).toLowerCase()
-  const revealOnly = REVEAL_ONLY_EXTS.has(ext)
-  const isBrowser = BROWSER_HTML_EXTS.has(ext)
-  return { kind: 'file', path: localPath, openUrl: pathToFileURL(localPath).href, exists: true, revealOnly, isBrowser }
-}
-
-function cleanChildEnv(extra = {}) {
-  const env = { ...process.env, ...extra }
-  delete env.ELECTRON_RUN_AS_NODE
-  return env
-}
-
-const WIN_SHELL_OPEN_SCRIPT = [
-  "$ErrorActionPreference='Stop'",
-  "$ProgressPreference='SilentlyContinue'",
-  '$sh = New-Object -ComObject Shell.Application',
-  '$target = $env:AGY_OPEN_TARGET',
-  '$url = $env:AGY_OPEN_URL',
-  "if ($env:AGY_OPEN_BROWSER -eq '1') {",
-  "  $prog = ''",
-  "  try { $prog = (Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.html\\UserChoice' -ErrorAction SilentlyContinue).ProgId } catch {}",
-  "  if (-not $prog -or $prog -eq 'MSEdgeHTM') {",
-  "    $edges = @(Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -notmatch '--type=' })",
-  "    $onlyNoWin = ($edges.Count -gt 0) -and -not ($edges | Where-Object { $_.CommandLine -notmatch '--no-startup-window' })",
-  '    if ($onlyNoWin) {',
-  '      $chrome = @("$env:ProgramFiles\\Google\\Chrome\\Application\\chrome.exe", "${env:ProgramFiles(x86)}\\Google\\Chrome\\Application\\chrome.exe", "$env:LOCALAPPDATA\\Google\\Chrome\\Application\\chrome.exe") | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1',
-  '      if ($chrome) {',
-  "        $sh.ShellExecute($chrome, $url, '', 'open', 1)",
-  '        exit 0',
-  '      }',
-  '    }',
-  '  }',
-  '}',
-  "$sh.ShellExecute($target, '', '', 'open', 1)",
-].join('\n')
-
-const WIN_SHELL_OPEN_ENCODED = Buffer.from(WIN_SHELL_OPEN_SCRIPT, 'utf16le').toString('base64')
-
-export function openLocalLink(rawUrl, { platform = process.platform, spawnImpl = spawn, log = console.error, onError } = {}) {
-  const target = resolveLocalLinkTarget(rawUrl)
-  if (!target) return { ok: false, error: '仅支持打开本地 file:// 或 http(s):// 链接' }
-  if (!target.exists) return { ok: false, error: `本地路径不存在：${target.path}` }
-  const targetValue = target.kind === 'web' ? target.url : target.path
-  const revealOnly = Boolean(target.revealOnly)
-  try {
-    let cmd = ''
-    let args = []
-    let opts = { detached: true, stdio: ['ignore', 'ignore', 'pipe'], env: cleanChildEnv() }
-    if (platform === 'win32') {
-      if (revealOnly) {
-        cmd = 'explorer.exe'
-        args = [`/select,${targetValue}`]
-      } else {
-        cmd = 'powershell.exe'
-        args = ['-NoProfile', '-NonInteractive', '-EncodedCommand', WIN_SHELL_OPEN_ENCODED]
-        opts = {
-          detached: false,
-          stdio: ['ignore', 'ignore', 'pipe'],
-          windowsHide: true,
-          env: cleanChildEnv({
-            AGY_OPEN_TARGET: targetValue,
-            AGY_OPEN_URL: target.openUrl || targetValue,
-            AGY_OPEN_BROWSER: target.isBrowser ? '1' : '0',
-          }),
-        }
-      }
-    } else if (platform === 'darwin') {
-      cmd = 'open'
-      args = revealOnly ? ['-R', targetValue] : [targetValue]
-    } else {
-      cmd = 'xdg-open'
-      args = [revealOnly ? dirname(targetValue) : targetValue]
-    }
-    const child = spawnImpl(cmd, args, opts)
-    let errBuf = ''
-    child?.stderr?.on?.('data', chunk => { if (errBuf.length < 2000) errBuf += String(chunk) })
-    child?.stderr?.unref?.()
-    child?.on?.('error', err => {
-      const msg = err?.message || String(err)
-      log?.('[agy-supplier] openLocalLink error:', msg)
-      onError?.(msg)
-    })
-    child?.on?.('close', code => {
-      const trimmedErr = errBuf.trim()
-      if ((trimmedErr || (typeof code === 'number' && code !== 0)) && !revealOnly) {
-        const msg = trimmedErr || `exit ${code}`
-        log?.('[agy-supplier] openLocalLink exit error:', msg)
-        if (platform === 'win32' && cmd === 'powershell.exe') {
-          try {
-            const fb = spawnImpl('explorer.exe', [targetValue], { detached: true, stdio: 'ignore', env: cleanChildEnv() })
-            fb?.unref?.()
-            return
-          } catch {}
-        }
-        onError?.(msg)
-      }
-    })
-    child?.unref?.()
-    return target.kind === 'web'
-      ? { ok: true, url: target.url, revealOnly: false }
-      : { ok: true, path: target.path, revealOnly }
-  } catch (err) {
-    return { ok: false, error: err?.message || String(err) }
-  }
-}
-
 function buildChatSystem(baseSystem, executor) {
   const parts = [baseSystem || 'You are a helpful assistant answering inside the Antigravity chat box through a custom supplier model.']
   if (executor.allowWeb) {
@@ -398,6 +281,7 @@ function buildChatSystem(baseSystem, executor) {
   }
   if (executor.hasLocalTools) {
     parts.push('When referencing local files, folders, or generated outputs on disk in your reply, provide clickable Markdown links using `file:///` (for example `[output.mp4](file:///C:/path/to/output.mp4)`), and do NOT wrap the Markdown link itself in backticks.')
+    parts.push('Efficiency: batch independent read-only inspections in parallel in a single turn (multiple `read_file`/`search_files`/`list_dir` calls together, or combine related read-only checks into one `run_command`) instead of running dozens of small sequential turns.')
   }
   parts.push('Never claim you cannot access the internet or files when these tools are provided—call the tools directly.')
   return parts.join('\n')
@@ -502,7 +386,7 @@ export function createSupplierInjector({
   const runtime = renderSupplierRuntime(preferredLocale)
   const expectedSetting = JSON.stringify(normalizePreferredLocale(preferredLocale))
   const expectedHash = JSON.stringify(runtimeSourceHash())
-  const runtimeMarker = `globalThis.__agySupplier?.localeSetting === ${expectedSetting} && globalThis.__agySupplier?.runtimeHash === ${expectedHash} ? globalThis.__agySupplier.version : null`
+  const runtimeMarker = `globalThis.__agySupplier?.localeSetting === ${expectedSetting} && globalThis.__agySupplier?.runtimeHash === ${expectedHash} ? (globalThis.__agySupplier.metricsHeartbeat?.(), globalThis.__agySupplier.version) : null`
 
   async function install(entry) {
     await entry.cdp.send('Runtime.enable', {}).catch(() => {})
@@ -578,22 +462,6 @@ export function createSupplierInjector({
       saveUiState(payload, uiStatePath)
       return
     }
-    if (payload.type === 'openLocalLink') {
-      const notifyErr = msg => {
-        void evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify(msg || '打开链接失败')}, true)`).catch(() => {})
-      }
-      const res = openLocalLink(payload.url, {
-        log,
-        onError: msg => notifyErr(`打开链接失败：${msg}`),
-      })
-      if (!res.ok) {
-        log?.('[agy-supplier] openLocalLink failed:', res.error)
-        notifyErr(res.error)
-      } else {
-        log?.('[agy-supplier] openLocalLink:', res.url || res.path)
-      }
-      return
-    }
     const id = String(payload.requestId || '').slice(0, 80)
     if (!id) return
     if (payload.type === 'abort') {
@@ -636,7 +504,8 @@ export function createSupplierInjector({
     if (entry.aborts.has(id)) return
 
     const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(new Error('供应商调用超时（20 分钟）')), 1_200_000)
+    const outerDeadlineMs = Math.max(5_000, Math.min(3_600_000, Math.floor(Number(payload.timeoutMs) || 3_600_000)))
+    const timeout = setTimeout(() => controller.abort(new Error(`供应商调用超时（${Math.round(outerDeadlineMs / 60_000)} 分钟）`)), outerDeadlineMs)
     const reqLocale = createLocale(payload.locale || preferredLocale)
     const noticeText = msg => reqLocale.diagnostic(msg)
     const fmtElapsed = ms => {
@@ -732,6 +601,15 @@ export function createSupplierInjector({
       scheduleFlush()
     }
 
+    let sampleIndex = 0
+    const publish = (sample, final) => {
+      if (finished || controller.signal.aborted) return
+      const index = sampleIndex
+      if (final) sampleIndex++
+      flushChain = flushChain.then(() => evaluate(entry, `globalThis.__agySupplierHost?.metrics?.(${JSON.stringify(id)},${JSON.stringify(convId)},${index},${JSON.stringify(sample)})`)).catch(() => {})
+    }
+    const measuredTurn = meterRequest(streamTurnWithTools, publish)
+    const measuredCompletion = meterRequest(streamCompletion, publish)
     const emitToolEvent = async ev => {
       flushChunks()
       await flushChain.catch(() => {})
@@ -746,7 +624,7 @@ export function createSupplierInjector({
 
       if (toolsMode === 'off') {
         try {
-          await streamCompletion({
+          await measuredCompletion({
             sessionId: convId,
             ref,
             messages,
@@ -762,7 +640,7 @@ export function createSupplierInjector({
         } catch (err) {
           if (hasImages && !answer && isImagesUnsupportedError(err?.message || err)) {
             pushDelta(`> ${noticeText('当前模型不支持图片输入，已自动回退为纯文本回答。')}\n\n`)
-            await streamCompletion({
+            await measuredCompletion({
               sessionId: convId,
               ref,
               messages: textOnlyMessages(),
@@ -774,6 +652,12 @@ export function createSupplierInjector({
               onReasoning: pushReasoning,
               onConnected,
               onKeepalive,
+              connectTimeoutMs: 30_000,
+              firstTokenTimeoutMs: 300_000,
+              requestTimeoutMs: Math.min(900_000, Math.max(120_000, outerDeadlineMs)),
+            }, {
+              canRetry: () => !answer.trim() && !reasoningFull && !hasToolStream,
+              onRetry: () => pushDelta('> 上游请求短暂超时，正在用当前阶段检查点重试…\n\n'),
             })
           } else {
             throw err
@@ -794,7 +678,7 @@ export function createSupplierInjector({
           || parseWorkspacePath(mixCfg.defaultWorkspace)
           || parseWorkspacePath(localDefaultWs)
           || ''
-        const perms = resolveEffectivePermissions(mixCfg, { hostConfigPath })
+        const perms = resolveEffectivePermissions(mixCfg, { hostConfigPath, sessionPermissions: payload.sessionPermissions })
         let executor = null
         try {
           executor = createToolExecutor({
@@ -831,10 +715,13 @@ export function createSupplierInjector({
         let loopStoppedNotice = ''
 
         let lastToolProgressAt = 0
+        const initialProtocolChars = JSON.stringify(protocolMessages).length
+        const toolCompactThreshold = Math.max(140_000, initialProtocolChars + 60_000)
+        const promptCacheKey = convId ? `agy_${convId}` : ''
         const maxChatToolTurns = resolveMaxChatToolTurns({ payloadMax: payload.maxToolTurns, mixCfg })
         const isUnlimited = maxChatToolTurns === UNLIMITED_CHAT_TOOL_TURNS
         for (let turn = 1; isUnlimited || turn <= maxChatToolTurns; turn++) {
-          if (turn > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages)
+          if (turn > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages, { maxTotalChars: toolCompactThreshold })
           let sepAdded = false
           const separateFromPreviousTurn = answer.length > 0 && !continuing
           continuing = false
@@ -857,7 +744,7 @@ export function createSupplierInjector({
 
           let res
           try {
-            res = await streamTurnWithTools({
+            res = await streamTurnWithBoundedRetry(measuredTurn, {
               sessionId: convId,
               ref: provider,
               messages: protocolMessages,
@@ -866,6 +753,7 @@ export function createSupplierInjector({
                 : systemPrompt,
               reasoning: effectiveReasoning,
               tools: executor.definitions,
+              promptCacheKey,
               signal: controller.signal,
               providers,
               onDelta: onTurnDelta,
@@ -873,6 +761,12 @@ export function createSupplierInjector({
               onToolDelta,
               onConnected,
               onKeepalive,
+              connectTimeoutMs: 30_000,
+              firstTokenTimeoutMs: 300_000,
+              requestTimeoutMs: Math.min(900_000, Math.max(120_000, outerDeadlineMs)),
+            }, {
+              canRetry: () => !answer.trim() && !reasoningFull && !hasToolStream,
+              onRetry: () => pushDelta('> 上游请求短暂超时，正在用当前阶段检查点重试…\n\n'),
             })
           } catch (err) {
             if (turn === 1 && !answer && hasImages && !imagesStripped && isImagesUnsupportedError(err?.message || err)) {
@@ -884,7 +778,7 @@ export function createSupplierInjector({
             }
             if (turn === 1 && !answer && isToolsUnsupportedError(err?.message || err)) {
               const fallbackMsgs = imagesStripped ? textOnlyMessages() : messages
-              await streamCompletion({
+              await measuredCompletion({
                 sessionId: convId,
                 ref,
                 messages: fallbackMsgs,
@@ -944,13 +838,21 @@ export function createSupplierInjector({
           retryEmpty = false
           needsAnswer = true
 
-          const toolResults = []
-          for (const tc of res.toolCalls) {
+          const runOneTool = async tc => {
             const evId = `${turn}_${tc.id || tc.name}`
-            await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: 'running' })
+            await emitToolEvent({ id: evId, round: turn, name: tc.name, args: tc.arguments, status: 'running' })
             const result = await executor.execute(tc.name, tc.arguments)
-            await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: result.ok ? 'ok' : 'error', summary: result.summary })
-            toolResults.push({ id: tc.id, name: tc.name, ok: result.ok, output: result.output })
+            await emitToolEvent({ id: evId, round: turn, name: tc.name, args: tc.arguments, status: result.ok ? 'ok' : 'error', summary: result.summary })
+            return { id: tc.id, name: tc.name, ok: result.ok, output: result.output }
+          }
+          const canParallelReadOnly = res.toolCalls.length > 1 && res.toolCalls.every(tc => READ_ONLY_TOOLS.has(tc.name))
+          const toolResults = canParallelReadOnly
+            ? await Promise.all(res.toolCalls.map(runOneTool))
+            : []
+          if (!canParallelReadOnly) {
+            for (const tc of res.toolCalls) {
+              toolResults.push(await runOneTool(tc))
+            }
           }
           const sig = JSON.stringify(toolResults.map((r, i) => [r.name, res.toolCalls[i]?.arguments || {}, r.ok, String(r.output || '').slice(0, 300)]))
           if (sig === lastToolSig) repeatToolCount++
@@ -963,17 +865,18 @@ export function createSupplierInjector({
         }
         if (needsAnswer) {
           controller.signal.throwIfAborted()
-          compactProtocolToolOutputs(provider.protocol, protocolMessages)
+          compactProtocolToolOutputs(provider.protocol, protocolMessages, { maxTotalChars: toolCompactThreshold })
           let wrapSepAdded = false
           const needWrapSep = answer.length > 0
           try {
-            await streamTurnWithTools({
+            await streamTurnWithBoundedRetry(measuredTurn, {
               sessionId: convId,
               ref: provider,
               messages: protocolMessages,
               system: `${systemPrompt}\n\n[Tool call round limit (${isUnlimited ? 'repeat-guard' : maxChatToolTurns}) reached for this turn. Do NOT call any more tools. Summarize your findings and completed work clearly, and briefly list what remains if the user asks to continue.]`,
               reasoning: effectiveReasoning,
               tools: executor.definitions,
+              promptCacheKey,
               signal: controller.signal,
               providers,
               onDelta: d => {
@@ -986,6 +889,12 @@ export function createSupplierInjector({
               onReasoning: pushReasoning,
               onConnected,
               onKeepalive,
+              connectTimeoutMs: 30_000,
+              firstTokenTimeoutMs: 300_000,
+              requestTimeoutMs: Math.min(900_000, Math.max(120_000, outerDeadlineMs)),
+            }, {
+              canRetry: () => !answer.trim() && !reasoningFull && !hasToolStream,
+              onRetry: () => pushDelta('> 上游请求短暂超时，正在用当前阶段检查点重试…\n\n'),
             })
           } catch (wrapErr) {
             if (controller.signal.aborted) throw wrapErr
@@ -1014,7 +923,19 @@ export function createSupplierInjector({
       await flushChain.catch(() => {})
       const reasonMsg = controller.signal.reason?.message || ''
       const userStopped = controller.signal.aborted && reasonMsg === '用户停止生成'
-      if (userStopped) {
+      const timedOut = controller.signal.aborted && /超时|timeout/i.test(reasonMsg || error?.message || '')
+      // Preserve partial work as a resumable checkpoint instead of converting a long
+      // request with useful output into a hard error at the outer deadline.
+      if (timedOut && answer.trim()) {
+        const checkpoint = `\n\n> ${noticeText('已保存当前阶段检查点：供应商请求达到时间预算。可回复「继续」从当前结果继续，不会把本轮已输出内容视为失败。')}`
+        pushDelta(checkpoint)
+        if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
+        pendingDelta = ''
+        pendingReasoning = ''
+        await flushChain.catch(() => {})
+        await evaluate(entry, `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}) ? 1 : 0`).catch(() => {})
+        lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'checkpoint', chars: answer.length }
+      } else if (userStopped) {
         await evaluate(entry, `globalThis.__agySupplierHost?.stopped(${JSON.stringify(id)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
         lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'stopped', chars: answer.length }
       } else {
@@ -1169,6 +1090,9 @@ export function createSupplierInjector({
         }
         entry.aborts.clear()
         entry.requestMeta.clear()
+        if (entry.injected) {
+          void evaluate(entry, `globalThis.__agySupplier?.runtimeHash === ${expectedHash} && globalThis.__agySupplier.dispose()`).catch(() => {})
+        }
         setTimeout(() => { try { entry.cdp.close() } catch {} }, 40).unref?.()
       }
       sockets.clear()
