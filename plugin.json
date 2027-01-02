@@ -1,7 +1,7 @@
 {
   "name": "agy-supplier-models",
   "displayName": "Supplier Models",
-  "version": "1.7.6",
+  "version": "1.8.0",
   "description": "Chat with your configured providers in Antigravity, compare independent reviews and delegate tasks to supplier agents.",
   "logo": "assets/logo.svg",
   "author": { "name": "YG" },

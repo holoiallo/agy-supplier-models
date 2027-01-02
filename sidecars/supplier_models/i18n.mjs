@@ -1,3 +1,4 @@
+import { createNativeConversation } from './native_conversation.mjs'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -11,7 +12,7 @@ let cachedRuntimeHash = null
 function getRuntimeSource() {
   if (cachedRuntime === null) {
     cachedRuntime = readFileSync(new URL('./runtime.js', import.meta.url), 'utf8')
-    cachedRuntimeHash = createHash('sha256').update(cachedRuntime).digest('hex').slice(0, 12)
+    cachedRuntimeHash = createHash('sha256').update(createNativeConversation.toString()).update(cachedRuntime).digest('hex').slice(0, 12)
   }
   return cachedRuntime
 }
@@ -93,5 +94,5 @@ export function localeExpression(preferred) {
 
 export function renderSupplierRuntime(preferred) {
   const hash = scriptJson(runtimeSourceHash())
-  return `${getRuntimeSource().trimEnd()}(Object.assign(${localeExpression(preferred)}, { runtimeHash: ${hash} }))`
+  return `${getRuntimeSource().trimEnd()}(Object.assign(${localeExpression(preferred)}, { createNativeConversation: ${createNativeConversation.toString()}, runtimeHash: ${hash} }))`
 }

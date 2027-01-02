@@ -143,7 +143,7 @@ it('translates display diagnostics cleanly in en and vi without placeholder typo
   assert.equal(en.diagnostic('未检测到已打开的工作目录，本次仅启用联网工具；请先打开项目文件夹或在右侧控制台设置工作目录。'), 'No open workspace detected; running with web tools only. Open a project folder or set a Default Workspace in the side panel console.')
   assert.equal(vi.diagnostic('未检测到已打开的工作目录，本次仅启用联网工具；请先打开项目文件夹或在右侧控制台设置工作目录。'), 'Chưa phát hiện thư mục làm việc đang mở; lần này chỉ bật công cụ web. Hãy mở thư mục dự án hoặc đặt Thư mục làm việc mặc định trong bảng điều khiển.')
   assert.equal(en.diagnostic('Unknown upstream error'), 'Unknown upstream error')
-  assert.equal(en.t('思考过程 · {0} · {1} 字', '3.2s', 120), 'Thought for 3.2s · 120 chars')
+  assert.equal(en.t('外接模型：{0} · 思考深度：{1}', 'GPT', 'high'), 'Supplier model: GPT · Thinking: high')
   assert.equal(vi.t('{0} 个', 5), '5 mô hình')
   assert.equal(vi.t('停止'), 'Dừng')
   assert.equal(vi.t('复制'), 'Sao chép')

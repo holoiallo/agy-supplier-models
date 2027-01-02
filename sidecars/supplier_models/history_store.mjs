@@ -3,7 +3,6 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 const MAX_PERSISTED_CONVS = 200
-const MAX_TURNS_PER_CONV = 80
 const CONV_ID_RE = /^[a-zA-Z0-9_-]{1,120}$/
 
 export function defaultHistoryDir() {
@@ -38,7 +37,7 @@ function atomicWriteJson(filePath, data) {
 
 export function compactTurns(turns) {
   if (!Array.isArray(turns)) return []
-  return turns.slice(-MAX_TURNS_PER_CONV).filter(t => t && typeof t === 'object').map(turn => {
+  return turns.filter(t => t && typeof t === 'object').map(turn => {
     const out = {
       id: String(turn.id || ''),
       prompt: String(turn.prompt || ''),
@@ -49,6 +48,9 @@ export function compactTurns(turns) {
       answer: String(turn.answer || ''),
       at: Number(turn.at || 0),
     }
+    if (Number.isSafeInteger(turn.nativeStep) && turn.nativeStep >= 0) out.nativeStep = turn.nativeStep
+    if (typeof turn.trajectoryId === 'string') out.trajectoryId = turn.trajectoryId
+    if (typeof turn.predecessor === 'string') out.predecessor = turn.predecessor
     if (typeof turn.nativeCountAtSend === 'number') out.nativeCountAtSend = turn.nativeCountAtSend
     if (turn.pending) out.pending = true
     if (turn.stopped) out.stopped = true
