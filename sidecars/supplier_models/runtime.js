@@ -919,6 +919,12 @@
     }
   }
 
+  // Polling also repairs controls replaced by the host. Compare the live DOM,
+  // not just the previous selection, to avoid mutations while nothing changed.
+  function setAttrIfChanged(element, name, value) {
+    if (element.getAttribute(name) !== value) element.setAttribute(name, value)
+  }
+
   function applyTrigger() {
     const trigger = findTrigger()
     if (!trigger) return
@@ -935,7 +941,7 @@
       state.effortPopoverOpen = false
       renderEffortPortal(null)
       restoreTriggerAttributes(trigger)
-      if (mixOn) trigger.setAttribute('data-agy-supplier-mix-on', 'true')
+      if (mixOn) setAttrIfChanged(trigger, 'data-agy-supplier-mix-on', 'true')
       else trigger.removeAttribute('data-agy-supplier-mix-on')
       return
     }
@@ -950,7 +956,7 @@
       const curTitle = trigger.getAttribute('title')
       if (curTitle !== null) trigger.setAttribute('data-agy-orig-title', curTitle)
     }
-    trigger.setAttribute('data-agy-supplier-active', 'true')
+    setAttrIfChanged(trigger, 'data-agy-supplier-active', 'true')
     if (!label) {
       label = document.createElement('span')
       label.className = 'agy-supplier-selected-label'
@@ -969,11 +975,11 @@
       ? selected.model
       : selected.label
     const labelSpan = label.querySelector('span')
-    labelSpan.textContent = ''
-    labelSpan.setAttribute('data-agy-label', conciseLabel)
+    if (labelSpan.textContent) labelSpan.textContent = ''
+    setAttrIfChanged(labelSpan, 'data-agy-label', conciseLabel)
     const effortEl = label.querySelector('em')
     if (effortEl) {
-      effortEl.textContent = ''
+      if (effortEl.textContent) effortEl.textContent = ''
       effortEl.removeAttribute('data-agy-effort')
     }
     const effortOptions = effortsForModel(selected)
@@ -982,12 +988,12 @@
       state.effortPopoverOpen = false
       renderEffortPortal(null)
       parent?.removeAttribute?.('data-agy-supplier-effort-host')
-      trigger.setAttribute('aria-label', t("Select model, current: {0}{1}", selected.label, ''))
-      trigger.setAttribute('title', t("外接模型：{0}", selected.label))
+      setAttrIfChanged(trigger, 'aria-label', t("Select model, current: {0}{1}", selected.label, ''))
+      setAttrIfChanged(trigger, 'title', t("外接模型：{0}", selected.label))
       return
     }
     if (parent) {
-      parent.setAttribute('data-agy-supplier-effort-host', 'true')
+      setAttrIfChanged(parent, 'data-agy-supplier-effort-host', 'true')
       let pill = existingEffortPill
       if (!pill) {
         pill = document.createElement('button')
@@ -999,13 +1005,14 @@
         parent.insertBefore(pill, idx >= 0 ? (parent.children[idx + 1] || null) : null)
       }
       const activeEffort = normalizeEffortForModel(state.reasoning, selected)
-      pill.textContent = `${effortLabel(activeEffort)} ▾`
-      pill.title = `${t("思考深度")} · ${t("点击切换思考深度")}`
-      pill.setAttribute('aria-expanded', state.effortPopoverOpen ? 'true' : 'false')
+      const effortText = `${effortLabel(activeEffort)} ▾`
+      if (pill.textContent !== effortText) pill.textContent = effortText
+      setAttrIfChanged(pill, 'title', `${t("思考深度")} · ${t("点击切换思考深度")}`)
+      setAttrIfChanged(pill, 'aria-expanded', state.effortPopoverOpen ? 'true' : 'false')
     }
     const activeEffort = normalizeEffortForModel(state.reasoning, selected)
-    trigger.setAttribute('aria-label', t("Select model, current: {0}{1}", selected.label, activeEffort ? t(", reasoning {0}", effortLabel(activeEffort)) : ''))
-    trigger.setAttribute('title', t("外接模型：{0} · 思考深度：{1}", selected.label, effortLabel(activeEffort)))
+    setAttrIfChanged(trigger, 'aria-label', t("Select model, current: {0}{1}", selected.label, activeEffort ? t(", reasoning {0}", effortLabel(activeEffort)) : ''))
+    setAttrIfChanged(trigger, 'title', t("外接模型：{0} · 思考深度：{1}", selected.label, effortLabel(activeEffort)))
   }
 
   function syncNativeModelMarks() {
@@ -1015,7 +1022,7 @@
       const check = row.querySelector('svg path[d^="M382-339.38"]')?.closest('span')
         || (row.getAttribute('aria-checked') === 'true' ? row.querySelector('svg')?.closest('span') : null)
       if (!check) continue
-      if (state.selected) check.setAttribute('data-agy-supplier-suppress-native-check', '')
+      if (state.selected) setAttrIfChanged(check, 'data-agy-supplier-suppress-native-check', '')
       else check.removeAttribute('data-agy-supplier-suppress-native-check')
     }
   }
@@ -1229,7 +1236,7 @@
       scroll.appendChild(section)
     }
     if (section) {
-      section.setAttribute('data-agy-supplier-scroll', selfScroll ? 'self' : 'host')
+      setAttrIfChanged(section, 'data-agy-supplier-scroll', selfScroll ? 'self' : 'host')
     }
     if (section && !force && section.getAttribute('data-signature') === signature) return
     if (!section) {
@@ -1600,10 +1607,11 @@
     const keepSet = new Set(targets)
     clearHiddenAnchors(composer, keepSet)
     if (size >= 24 && size <= 40) {
-      btn.style.width = `${size}px`
-      btn.style.height = `${size}px`
+      const px = `${size}px`
+      if (btn.style.width !== px) btn.style.width = px
+      if (btn.style.height !== px) btn.style.height = px
     }
-    for (const target of targets) target.setAttribute('data-agy-supplier-hidden-anchor', 'true')
+    for (const target of targets) setAttrIfChanged(target, 'data-agy-supplier-hidden-anchor', 'true')
     if (anchor?.parentElement) {
       btn.removeAttribute('data-agy-supplier-floating')
       composer.removeAttribute('data-agy-supplier-has-floating')
@@ -1615,8 +1623,8 @@
       composer.removeAttribute('data-agy-supplier-has-floating')
       if (btn.parentElement !== container) container.appendChild(btn)
     } else {
-      btn.setAttribute('data-agy-supplier-floating', 'true')
-      composer.setAttribute('data-agy-supplier-has-floating', 'true')
+      setAttrIfChanged(btn, 'data-agy-supplier-floating', 'true')
+      setAttrIfChanged(composer, 'data-agy-supplier-has-floating', 'true')
       if (btn.parentElement !== composer) composer.appendChild(btn)
     }
 
@@ -1633,7 +1641,7 @@
           if (!r || r.width <= 0 || r.height <= 0) continue
           const ox = Math.min(br.right, r.right) - Math.max(br.left, r.left)
           const oy = Math.min(br.bottom, r.bottom) - Math.max(br.top, r.top)
-          if (ox > 4 && oy > 4) other.setAttribute('data-agy-supplier-hidden-anchor', 'true')
+          if (ox > 4 && oy > 4) setAttrIfChanged(other, 'data-agy-supplier-hidden-anchor', 'true')
         }
       }
     }
@@ -1651,7 +1659,7 @@
       if (activeId && isPrimary) {
         composer.removeAttribute('data-agy-supplier-override-send')
         existingSend?.remove()
-        composer.setAttribute('data-agy-supplier-generating', 'true')
+        setAttrIfChanged(composer, 'data-agy-supplier-generating', 'true')
         let stopBtn = existingStop
         if (!stopBtn) {
           stopBtn = document.createElement('button')
@@ -1665,7 +1673,7 @@
           sq.setAttribute('aria-hidden', 'true')
           stopBtn.appendChild(sq)
         }
-        stopBtn.setAttribute('data-agy-supplier-composer-stop', activeId)
+        setAttrIfChanged(stopBtn, 'data-agy-supplier-composer-stop', activeId)
         mountComposerAction(composer, stopBtn, findComposerActionAnchor(composer))
         continue
       }
@@ -1674,7 +1682,7 @@
       const nativeSend = findSendButton(composer)
       const nativeDisabled = Boolean(nativeSend && (nativeSend.disabled || nativeSend.getAttribute('aria-disabled') === 'true'))
       if (state.selected && isPrimary && nativeDisabled && hasComposerInput(composer)) {
-        composer.setAttribute('data-agy-supplier-override-send', 'true')
+        setAttrIfChanged(composer, 'data-agy-supplier-override-send', 'true')
         let supSend = existingSend
         if (!supSend) {
           supSend = document.createElement('button')

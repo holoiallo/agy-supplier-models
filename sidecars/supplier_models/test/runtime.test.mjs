@@ -290,7 +290,7 @@ function createHarness({ metrics, seedLocalStorage = {}, initialPath = '/c/convA
     crypto: { randomUUID: () => 'uuid-test-1' },
     setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); timers.push(t); return t },
     clearTimeout,
-    setInterval: (fn, ms) => { const t = setInterval(fn, ms); timers.push(t); return t },
+    setInterval: (fn, ms) => { if (ms === 1200) sandbox.runHealthTick = fn; const t = setInterval(fn, ms); timers.push(t); return t },
     clearInterval,
     __agySupplierBridge: payload => {
       const parsed = JSON.parse(payload)
@@ -1419,6 +1419,29 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       nonWorkspaceFileAccessPolicy: 'AGENT_SETTING_POLICY_ALLOW',
     })
     env.cleanup()
+  })
+
+  it('idle polling preserves the model and effort DOM but repairs changed controls', () => {
+    const env = createHarness({ preferredLocale: 'zh-CN' })
+    try {
+      pickFirstSupplierModel(env)
+      const pill = env.trigger.parentElement.querySelector('[data-agy-supplier-trigger-effort]')
+      const text = pill.firstChild
+      const writes = []
+      for (const el of [env.trigger, pill, env.trigger.parentElement, env.trigger.querySelector('[data-agy-label]')]) {
+        const set = el.setAttribute.bind(el)
+        el.setAttribute = (key, value) => { writes.push(key); set(key, value) }
+      }
+      env.sandbox.runHealthTick()
+      env.sandbox.runHealthTick()
+      assert.deepEqual(writes, [])
+      assert.equal(pill.firstChild, text)
+      env.trigger.removeAttribute('data-agy-supplier-active')
+      pill.textContent = 'stale'
+      env.sandbox.runHealthTick()
+      assert.equal(env.trigger.getAttribute('data-agy-supplier-active'), 'true')
+      assert.match(pill.textContent, /默认/)
+    } finally { env.cleanup() }
   })
 
   it('attaches reasoning effort pill directly after selected model trigger and supports unified external executor submenu', () => {
