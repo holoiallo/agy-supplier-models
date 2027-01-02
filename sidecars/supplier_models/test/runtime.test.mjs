@@ -203,7 +203,7 @@ function matchSelector(el, sel, scope) {
   })
 }
 
-function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA', preferredLocale, browserLocale } = {}) {
+function createHarness({ metrics, seedLocalStorage = {}, initialPath = '/c/convA', preferredLocale, browserLocale } = {}) {
   const store = new Map(Object.entries(seedLocalStorage))
   let setItemCount = 0
   const localStorage = {
@@ -269,6 +269,7 @@ function createHarness({ seedLocalStorage = {}, initialPath = '/c/convA', prefer
     optimisticState: { getState: () => projected, setState: value => { projected = value } },
   }
   const sandbox = {
+    __agyPowertools: metrics ? {metrics} : undefined,
     __agyNativeBindings: {
       Wb: (_, value) => value,
       I: { CascadeConfigSchema: {}, CascadePlannerConfigSchema: {}, PromptSectionCustomizationConfigSchema: {},
@@ -1674,6 +1675,43 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
 })
 
 describe('native history boundaries', () => {
+  it('keeps provider counts through reload and separates latest context from cumulative usage', async () => {
+    let provider
+    const metrics = { apiVersion:1, registerProvider(p) { provider = p; return { invalidate() {}, dispose() {} } } }
+    const env = createHarness({metrics})
+    try {
+      pickFirstSupplierModel(env)
+      await env.sendText('measure')
+      const id = env.bridgeCalls[0].requestId
+      const host = env.sandbox.__agySupplierHost
+      const snapshot = conversationId => provider.getSnapshot({conversationId})
+      assert.equal(host.metrics(id, 'convB', 0, {input: 10, output: 10}), false)
+      host.metrics(id, 'convA', 0, {input: 100, output: 10, generation: 500, tps: 20, estimated: true})
+      assert.equal(snapshot('convA').contextWindow.estimated, true)
+      host.metrics(id, 'convA', 0, {input: 120, output: 10, generation: 500, tps: 20})
+      host.metrics(id, 'convA', 1, {input: 250, output: 40, generation: 1000, tps: 40, cached: 200,
+        breakdown: [{key:'tools',label:'read_file',tokens:100},{key:'messages',label:'用户输入',tokens:150},
+          {key:'messages',label:'本次输出',tokens:40},{key:'messages',label:'invalid',tokens:99}]})
+      host.complete(id, 'answer', 'convA')
+      const rows = compactTurns(JSON.parse(env.localStorage.getItem('agySupplierHistory:convA')))
+      assert.equal(rows[0].metrics.length, 2)
+      assert.equal(snapshot('convB'), null)
+      const other = createHarness({metrics,seedLocalStorage:{'agySupplierHistory:convA':JSON.stringify(rows)}})
+      try {
+        pickFirstSupplierModel(other)
+        const data = snapshot('convA')
+        assert.equal(data.contextWindow.usedTokens, 290)
+        assert.equal(data.contextWindow.cacheReadTokens, 200)
+        assert.equal(data.contextWindow.inputTokens, 50)
+        assert.equal(data.contextWindow.categories.every(c => c.estimated), true)
+        assert.equal(data.contextWindow.categories.find(c=>c.key==='messages').children.length, 2)
+        assert.equal(data.telemetry.totalTokens, 420)
+        assert.equal(data.telemetry.latestTps, 40)
+        assert.equal(data.telemetry.tps, 33.3)
+      } finally { other.cleanup() }
+    } finally { env.cleanup() }
+  })
+
   it('follows native resize, respects reading intent and ignores frames after navigation', async () => {
     const env = createHarness()
     const { sandbox, thread, view, composer } = env
@@ -1689,6 +1727,9 @@ describe('native history boundaries', () => {
     try {
       view.appendChild(composer)
       thread.setAttribute('data-testid', 'autoscroll-viewport')
+      const following = () => view.hasAttribute('data-agy-supplier-following')
+      let arrowClick
+      view.addEventListener = (name, fn) => { if (name === 'click') arrowClick = fn }
       thread.isConnected = true
       thread.scrollHeight = 800
       thread.addEventListener = (name, fn, opts) => { events[name] = fn; signal = opts.signal }
@@ -1700,6 +1741,7 @@ describe('native history boundaries', () => {
       await env.sendText('follow')
       paint()
       assert.equal(thread.scrollTop, 700)
+      assert.equal(following(), true)
       thread.scrollHeight = 950
       thread.scrollTop = 666
       events.scroll()
@@ -1713,14 +1755,25 @@ describe('native history boundaries', () => {
       thread.scrollHeight = 1200
       resize(); paint()
       assert.equal(thread.scrollTop, 650)
+      assert.equal(following(), false)
       events.wheel({ deltaY: 420 })
       thread.scrollTop = 1070
       events.scroll(); paint()
       assert.equal(thread.scrollTop, 1100)
+      assert.equal(following(), true)
       events.click({ target: { closest: () => true } })
       thread.scrollHeight = 1300
       resize(); paint()
       assert.equal(thread.scrollTop, 1100)
+      assert.equal(following(), false)
+      const clickArrow = parentElement => arrowClick({ target: { closest: selector =>
+        selector === 'button.agy-scroll-bottom' ? { parentElement } : null } })
+      clickArrow(thread)
+      assert.equal(following(), false)
+      clickArrow(view)
+      paint()
+      assert.equal(following(), true)
+      assert.equal(thread.scrollTop, 1200)
       events.wheel({ deltaY: 100 })
       thread.scrollTop = 1190
       events.scroll()
@@ -1729,6 +1782,7 @@ describe('native history boundaries', () => {
       assert.equal(thread.scrollTop, 1190)
       sandbox.__agySupplier.dispose()
       assert.equal(signal.aborted, true)
+      assert.equal(following(), false)
     } finally { env.cleanup() }
   })
 

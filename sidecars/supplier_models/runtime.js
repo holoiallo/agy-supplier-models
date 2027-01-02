@@ -1,4 +1,4 @@
-(({ createNativeConversation, locale, setting, t, diagnostic, runtimeHash = '' }) => {
+(({ createNativeConversation, createNativeMetrics, locale, setting, t, diagnostic, runtimeHash = '' }) => {
   const VERSION = '1.8.0'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting && (!runtimeHash || globalThis.__agySupplier.runtimeHash === runtimeHash)) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
@@ -530,6 +530,7 @@
       localStorage.setItem(selectionKeyFor(id), model.ref)
       syncUiStateToSidecar({ conversationId: id, selectedRef: model.ref })
       state.selected = model
+      nativeMetrics.refresh()
       state.reasoning = loadReasoning(model.ref)
       applyTrigger()
       refreshMenu(true)
@@ -546,6 +547,7 @@
   }
   function saveSelection(selection) {
     state.selected = selection
+    nativeMetrics.refresh()
     if (selection && state.pendingReasoning !== null) {
       const chosen = normalizeEffortForModel(state.pendingReasoning, selection)
       state.reasoning = chosen
@@ -597,6 +599,7 @@
   }
   function clearSupplierSelection() {
     state.selected = null
+    nativeMetrics.refresh()
     state.reasoning = ''
     state.pendingReasoning = null
     try {
@@ -772,6 +775,7 @@
     const style = document.createElement('style')
     style.id = 'agy-supplier-style'
     style.textContent = `
+      [data-agy-supplier-following] > button.agy-scroll-bottom{visibility:hidden!important;opacity:0!important;pointer-events:none!important;transition:none!important}
       [data-agy-supplier-active="true"]{font-size:0!important;gap:0!important}
       [data-agy-supplier-active="true"] > *:not(.agy-supplier-selected-label){display:none!important}
       [data-agy-supplier-mix-on="true"]:not([data-agy-supplier-active="true"]){position:relative}
@@ -1720,6 +1724,7 @@
     state.pendingReasoning = null
     clearLandingStatus()
     state.selected = loadSelection(current)
+    nativeMetrics.refresh()
     state.reasoning = loadReasoning(state.selected?.ref)
     reconcileStalePending(current)
     requestHistoryFromSidecar(current)
@@ -1732,6 +1737,9 @@
     syncComposerGenerating()
     return true
   }
+
+  const nativeMetrics = createNativeMetrics({ state, conversationId, modelByRef,
+    history: () => activeHistory?.key === historyKey() ? activeHistory.turns : readHistory() })
 
   const nativeConversation = createNativeConversation({
     composer: findComposer, service: nativeService, conversationId, history: readHistory,
@@ -1943,6 +1951,7 @@
     if (!turn) return
     const live = state.liveTurns.get(id)
     if (live && live.convId === targetConvId) {
+      if (live?.turn?.metrics) turn.metrics = live.turn.metrics
       if (live?.turn?.trace && !('trace' in patch)) turn.trace = live.turn.trace
       if (live?.turn?.answer && !('answer' in patch)) turn.answer = live.turn.answer
       if (live.turn.steps?.length) {
@@ -1958,8 +1967,8 @@
       for (const tool of turn.tools) if (tool.status === 'running') tool.status = turn.error ? 'error' : 'stopped'
     }
     writeHistory(history, key)
-
     if (targetConvId !== conversationId()) return
+    nativeMetrics.refresh(!turn.pending)
     syncTurns()
   }
 
@@ -2372,6 +2381,7 @@
       showLandingStatus('原生会话渲染失败，未发送供应商请求。', true)
       return
     }
+    nativeMetrics.refresh()
     if (clearFromComposer) {
       const ed = findEditor(composer) || findEditor()
       if (ed) clearEditor(ed)
@@ -2452,6 +2462,7 @@
         state.selected = modelByRef(state.selected.ref) || state.selected
         state.reasoning = normalizeEffortForModel(state.reasoning, state.selected)
       }
+      nativeMetrics.refresh()
       reconcileStalePending(state.lastConversationId)
       requestHistoryFromSidecar(state.lastConversationId)
       refreshMenu(true)
@@ -2483,8 +2494,20 @@
         applyTrigger()
         refreshMenu(true)
       }
+      nativeMetrics.refresh()
       requestHistoryFromSidecar(conversationId())
       void inheritForEmptyConversation()
+      return true
+    },
+    metrics(id, cid, index, sample) {
+      const live = state.liveTurns.get(id)
+      if (!live || live.convId !== cid || !state.pending.has(id) || !Number.isSafeInteger(index) || index < 0 || index >= 500) return false
+      const list = live.turn.metrics ||= []
+      if (index > list.length || !Number.isFinite(sample?.input) || !Number.isFinite(sample?.output)) return false
+      if (index > 0) delete list[index - 1]?.breakdown
+      list[index] = sample
+      if (!sample.estimated) flushLiveTurn(id)
+      if (cid === conversationId()) nativeMetrics.refresh(false)
       return true
     },
     hydrateHistory(convId, diskTurns, selectedRef = '') {
@@ -2531,6 +2554,7 @@
         applyTrigger()
         refreshMenu(true)
         syncTurns()
+        nativeMetrics.refresh()
         syncComposerGenerating()
       }
       return true
@@ -2688,11 +2712,13 @@
     state() {
       return { version: VERSION, handoff: { ...nativeConversation.stats }, conversationId: conversationId(), selected: state.selected, reasoning: state.reasoning, pendingReasoning: state.pendingReasoning, mixConfig: { ...state.mixConfig }, models: allModels().length, pending: [...state.pending], bridgeReady: state.bridgeReady, creating: state.creating }
     },
+    metricsHeartbeat: nativeMetrics.heartbeat,
     ping() { ensureBindings(); return true },
     dispose() {
       clearInterval(state.timer)
       if (state.observerTimer) { clearTimeout(state.observerTimer); state.observerTimer = null }
       if (state.landingTimer) { clearTimeout(state.landingTimer); state.landingTimer = null }
+      nativeMetrics.dispose()
       nativeConversation.dispose()
       for (const t of state.historySyncTimers.values()) clearTimeout(t)
       state.historySyncTimers.clear()
@@ -3073,6 +3099,7 @@
   state.timer.unref?.()
   globalThis.__agySupplier = hostApi
   globalThis.__agySupplierHost = {
+    metrics: (id, cid, index, sample) => hostApi.metrics(id, cid, index, sample),
     delta: (id, text, convId) => hostApi.delta(id, text, convId),
     reasoning: (id, text, convId) => hostApi.reasoning(id, text, convId),
     toolEvent: (id, ev, convId) => hostApi.toolEvent(id, ev, convId),

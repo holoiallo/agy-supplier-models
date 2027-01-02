@@ -1,3 +1,4 @@
+import { usageOf } from './telemetry.mjs'
 import { createHmac, randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -186,6 +187,15 @@ export function loadCatalog({
 }
 
 export function publicCatalog(providers = loadCatalog()) {
+  let windows = {}
+  if (providers.some(p => p.id === 'codefuse')) {
+    try { windows = JSON.parse(readFileSync(join(homedir(), '.codefuse/engine/codex/model-context-windows.json'), 'utf8')) || {} } catch {}
+  }
+  const limit = (p, model) => {
+    const meta = p.modelMeta?.[model]
+    const value = Number(meta?.contextWindow ?? meta?.context_window ?? (p.id === 'codefuse' ? windows[model] : undefined))
+    return Number.isSafeInteger(value) && value > 0 ? { contextWindow: value } : {}
+  }
   return providers.map(p => ({
     id: p.id,
     name: p.name,
@@ -195,6 +205,7 @@ export function publicCatalog(providers = loadCatalog()) {
       label: `${p.name} / ${model}`,
       provider: p.name,
       model,
+      ...limit(p, model),
       reasoningEfforts: modelReasoningEfforts(p, model),
     })),
   }))
@@ -629,6 +640,8 @@ export async function streamCompletion({
   system,
   reasoning = '',
   onDelta,
+  onUsage,
+  onRequest,
   onReasoning,
   onActivity,
   onConnected,
@@ -639,11 +652,13 @@ export async function streamCompletion({
 }) {
   const provider = findModel(ref, providers)
   const { url, headers } = endpointFor(provider, { sessionId })
+  const body = bodyFor(provider, messages, system, reasoning)
+  onRequest?.(body)
   const startedAt = Date.now()
   const res = await fetch(url, {
     method: 'POST',
     headers,
-    body: JSON.stringify(bodyFor(provider, messages, system, reasoning)),
+    body: JSON.stringify(body),
     signal,
   })
   if (!res.ok) {
@@ -663,6 +678,7 @@ export async function streamCompletion({
     const data = await res.json()
     const items = Array.isArray(data) ? data : [data]
     for (const item of items) {
+      onUsage?.(usageOf(item))
       const errMsg = extractError(provider, item)
       if (errMsg) throw new Error(errMsg)
       requireCompleteResponse(provider, item)
@@ -695,6 +711,7 @@ export async function streamCompletion({
     } catch {
       return
     }
+    onUsage?.(usageOf(payload))
     const errMsg = extractError(provider, payload)
     if (errMsg) throw new Error(errMsg)
     requireCompleteResponse(provider, payload)
@@ -1015,6 +1032,8 @@ export async function streamTurnWithTools({
   tools = [],
   promptCacheKey = '',
   onDelta,
+  onUsage,
+  onRequest,
   onReasoning,
   onToolDelta,
   onActivity,
@@ -1031,6 +1050,7 @@ export async function streamTurnWithTools({
   const provider = typeof ref === 'object' && ref?.protocol ? ref : resolveModelRef(ref, providers)
   const { url, headers } = endpointFor(provider, { sessionId })
   const body = turnBodyFor(provider, messages, system, reasoning, tools, true, { promptCacheKey })
+  onRequest?.(body)
   const startedAt = Date.now()
 
   const idleAc = new AbortController()
@@ -1076,6 +1096,7 @@ export async function streamTurnWithTools({
     const contentType = (res.headers.get('content-type') || '').toLowerCase()
     if (!contentType.includes('text/event-stream')) {
       const data = await res.json()
+      onUsage?.(usageOf(data))
       const parsed = parseTurnJson(provider, data, providers)
       if (parsed.reasoning) { clearFirstTokenTimer(); onReasoning?.(parsed.reasoning, parsed.reasoning) }
       if (parsed.text) { clearFirstTokenTimer(); onDelta?.(parsed.text, parsed.text) }
@@ -1110,6 +1131,7 @@ export async function streamTurnWithTools({
       if (!raw || raw === '[DONE]') return
       let payload
       try { payload = JSON.parse(raw) } catch { return }
+      onUsage?.(usageOf(payload))
       const errMsg = extractError(provider, payload)
       if (errMsg) throw new Error(redactText(errMsg, providers))
 

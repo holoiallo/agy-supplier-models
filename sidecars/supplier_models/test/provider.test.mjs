@@ -290,6 +290,22 @@ describe('provider.mjs streaming, reasoning, and error handling', () => {
     assert.equal(full, 'final answer')
   })
 
+  it('forwards final Responses usage on both streaming paths without leaking payloads', async () => {
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"type":"response.output_text.delta","delta":"ok"}\n\n')
+      res.end('data: {"type":"response.completed","response":{"usage":{"input_tokens":1200,"input_tokens_details":{"cached_tokens":1024},"output_tokens":24},"output":[]}}\n\n')
+    }
+    for (const call of [streamCompletion, streamTurnWithTools]) {
+      let body
+      const usage = {}
+      await call({ ref: 'p1::m1', messages: [{role:'user',content:'hi'}], providers: mkProviders('openai-responses'),
+        onRequest: value => { body = value }, onUsage: data => Object.assign(usage, data) })
+      assert.equal(body.input.length, 1)
+      assert.deepEqual(usage, { input: 1200, output: 24, cached: 1024 })
+    }
+  })
+
   it('does not duplicate output_text on OpenAI Responses SSE response.completed and extracts non-streaming reasoning', async () => {
     handler = (_req, res) => {
       res.writeHead(200, { 'content-type': 'text/event-stream' })

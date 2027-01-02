@@ -1,3 +1,4 @@
+import { cleanContext } from './telemetry.mjs'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -52,6 +53,12 @@ export function compactTurns(turns) {
     if (typeof turn.trajectoryId === 'string') out.trajectoryId = turn.trajectoryId
     if (typeof turn.predecessor === 'string') out.predecessor = turn.predecessor
     if (typeof turn.nativeCountAtSend === 'number') out.nativeCountAtSend = turn.nativeCountAtSend
+    if (Array.isArray(turn.metrics)) out.metrics = turn.metrics.slice(-500).filter(Boolean).map((m, i, list) => ({
+      ...(Number.isSafeInteger(m.cached) && m.cached >= 0 && m.cached <= m.input && { cached: m.cached }),
+      ...(i === list.length - 1 && m.breakdown && { breakdown: cleanContext(m.breakdown) }),
+      ...Object.fromEntries(['input', 'output', 'elapsed', 'generation', 'ttft', 'tps'].filter(k => Number.isFinite(m[k]) && m[k] >= 0).map(k => [k, m[k]])),
+      estimated: !!m.estimated, speedEstimated: !!m.speedEstimated,
+    }))
     if (turn.pending) out.pending = true
     if (turn.stopped) out.stopped = true
     if (turn.error) out.error = String(turn.error)

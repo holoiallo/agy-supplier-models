@@ -116,7 +116,9 @@ export function createNativeConversation({ composer, service, conversationId, hi
     const viewport = composer()?.closest?.('[data-testid="conversation-view"]')
       ?.querySelector?.('[data-testid="autoscroll-viewport"]')
     if (!viewport || typeof requestAnimationFrame !== 'function') return
-    if (previous?.viewport === viewport && previous.request === request && !previous.finishing) {
+    const host = viewport.parentElement
+    if (!host) return
+    if (previous?.viewport === viewport && previous.host === host && previous.request === request && !previous.finishing) {
       previous.schedule()
       return
     }
@@ -140,12 +142,27 @@ export function createNativeConversation({ composer, service, conversationId, hi
         top = viewport.scrollTop
       })
     }
+    // The native arrow is a sibling, not a child of the viewport. Keep it
+    // suppressed across transient layout gaps without changing its own DOM.
+    const marker = 'data-agy-supplier-following'
+    function updateArrow() {
+      if (paused.has(request)) host.removeAttribute(marker)
+      else host.setAttribute(marker, '')
+    }
     function pause() {
       top = viewport.scrollTop
       paused.add(request)
+      updateArrow()
       if (paused.size > 100) paused.delete(paused.values().next().value)
     }
-    function resume() { paused.delete(request); schedule() }
+    function resume() {
+      if (paused.delete(request)) updateArrow()
+      schedule()
+    }
+    function returnToBottom(event) {
+      const button = event.target.closest?.('button.agy-scroll-bottom')
+      if (button?.parentElement === host && valid()) resume()
+    }
     // Native layout can move scrollTop backwards during Markdown reflow.
     // Only explicit input, not the scroll event by itself, changes intent.
     function scroll(event) {
@@ -201,6 +218,7 @@ export function createNativeConversation({ composer, service, conversationId, hi
     function dispose() {
       if (owner.follow !== follow) return
       owner.follow = null
+      host.removeAttribute(marker)
       if (follow.finishing) paused.delete(request)
       clearTimeout(follow.timer)
       if (frame !== null) cancelAnimationFrame(frame)
@@ -208,12 +226,14 @@ export function createNativeConversation({ composer, service, conversationId, hi
       children?.disconnect()
       listeners.abort()
     }
-    const follow = owner.follow = { request, viewport, schedule, dispose }
+    const follow = owner.follow = { request, viewport, host, schedule, dispose }
     const listeners = new AbortController()
     const options = { passive: true, capture: true, signal: listeners.signal }
     for (const [type, fn] of Object.entries({ scroll, wheel, click, keydown: key, pointerdown: down })) {
       viewport.addEventListener(type, fn, options)
     }
+    host.addEventListener('click', returnToBottom, options)
+    updateArrow()
     window.addEventListener('pointerup', up, options)
     window.addEventListener('pointercancel', up, options)
     resize?.observe(viewport)

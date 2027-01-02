@@ -1,3 +1,4 @@
+import { meterRequest } from './telemetry.mjs'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, extname, join } from 'node:path'
@@ -90,11 +91,11 @@ const MAX_LOCAL_IMAGE_BYTES = 4 * 1024 * 1024
 
 const PROVIDER_RETRYABLE_RE = /(?:连接超时|首 token 超时|单轮请求超时|流式响应空闲超时|仅返回保活|fetch failed|network|socket|ECONNRESET|ETIMEDOUT|502|503|504|429)/i
 
-async function streamTurnWithBoundedRetry(options, { maxAttempts = 2, canRetry = () => true, onRetry } = {}) {
+async function streamTurnWithBoundedRetry(stream, options, { maxAttempts = 2, canRetry = () => true, onRetry } = {}) {
   let lastError
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      return await streamTurnWithTools(options)
+      return await stream(options)
     } catch (error) {
       lastError = error
       const text = String(error?.message || error || '')
@@ -385,7 +386,7 @@ export function createSupplierInjector({
   const runtime = renderSupplierRuntime(preferredLocale)
   const expectedSetting = JSON.stringify(normalizePreferredLocale(preferredLocale))
   const expectedHash = JSON.stringify(runtimeSourceHash())
-  const runtimeMarker = `globalThis.__agySupplier?.localeSetting === ${expectedSetting} && globalThis.__agySupplier?.runtimeHash === ${expectedHash} ? globalThis.__agySupplier.version : null`
+  const runtimeMarker = `globalThis.__agySupplier?.localeSetting === ${expectedSetting} && globalThis.__agySupplier?.runtimeHash === ${expectedHash} ? (globalThis.__agySupplier.metricsHeartbeat?.(), globalThis.__agySupplier.version) : null`
 
   async function install(entry) {
     await entry.cdp.send('Runtime.enable', {}).catch(() => {})
@@ -600,6 +601,15 @@ export function createSupplierInjector({
       scheduleFlush()
     }
 
+    let sampleIndex = 0
+    const publish = (sample, final) => {
+      if (finished || controller.signal.aborted) return
+      const index = sampleIndex
+      if (final) sampleIndex++
+      flushChain = flushChain.then(() => evaluate(entry, `globalThis.__agySupplierHost?.metrics?.(${JSON.stringify(id)},${JSON.stringify(convId)},${index},${JSON.stringify(sample)})`)).catch(() => {})
+    }
+    const measuredTurn = meterRequest(streamTurnWithTools, publish)
+    const measuredCompletion = meterRequest(streamCompletion, publish)
     const emitToolEvent = async ev => {
       flushChunks()
       await flushChain.catch(() => {})
@@ -614,7 +624,7 @@ export function createSupplierInjector({
 
       if (toolsMode === 'off') {
         try {
-          await streamCompletion({
+          await measuredCompletion({
             sessionId: convId,
             ref,
             messages,
@@ -630,7 +640,7 @@ export function createSupplierInjector({
         } catch (err) {
           if (hasImages && !answer && isImagesUnsupportedError(err?.message || err)) {
             pushDelta(`> ${noticeText('当前模型不支持图片输入，已自动回退为纯文本回答。')}\n\n`)
-            await streamCompletion({
+            await measuredCompletion({
               sessionId: convId,
               ref,
               messages: textOnlyMessages(),
@@ -734,7 +744,7 @@ export function createSupplierInjector({
 
           let res
           try {
-            res = await streamTurnWithBoundedRetry({
+            res = await streamTurnWithBoundedRetry(measuredTurn, {
               sessionId: convId,
               ref: provider,
               messages: protocolMessages,
@@ -768,7 +778,7 @@ export function createSupplierInjector({
             }
             if (turn === 1 && !answer && isToolsUnsupportedError(err?.message || err)) {
               const fallbackMsgs = imagesStripped ? textOnlyMessages() : messages
-              await streamCompletion({
+              await measuredCompletion({
                 sessionId: convId,
                 ref,
                 messages: fallbackMsgs,
@@ -859,7 +869,7 @@ export function createSupplierInjector({
           let wrapSepAdded = false
           const needWrapSep = answer.length > 0
           try {
-            await streamTurnWithBoundedRetry({
+            await streamTurnWithBoundedRetry(measuredTurn, {
               sessionId: convId,
               ref: provider,
               messages: protocolMessages,
@@ -1080,6 +1090,9 @@ export function createSupplierInjector({
         }
         entry.aborts.clear()
         entry.requestMeta.clear()
+        if (entry.injected) {
+          void evaluate(entry, `globalThis.__agySupplier?.runtimeHash === ${expectedHash} && globalThis.__agySupplier.dispose()`).catch(() => {})
+        }
         setTimeout(() => { try { entry.cdp.close() } catch {} }, 40).unref?.()
       }
       sockets.clear()

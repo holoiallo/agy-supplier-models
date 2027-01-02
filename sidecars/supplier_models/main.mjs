@@ -12,7 +12,7 @@ import { localeExpression, readPreferredLocale } from './i18n.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
-const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|history_store\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|worktree\.mjs|ssh_sync\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
+const CORE_FILES = /^(?:main\.mjs|telemetry\.mjs|native_conversation\.mjs|native_metrics\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|history_store\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|worktree\.mjs|ssh_sync\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
 
 export function snapshotCoreFiles(dir = here) {
   const out = {}
